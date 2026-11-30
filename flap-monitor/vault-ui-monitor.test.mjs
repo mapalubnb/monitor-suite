@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ARTIFACT_BINDING_TOPIC, VAULT_TOKEN_TOPIC, decodeVaultUiLog, initializeVaultUi, acceptVaultUiRange,
-  removeVaultUiLog, drainVaultUi, enrichVaultUi, auditVaultUi, vaultUiStatus, buildVaultUiCard } from './vault-ui-monitor.mjs';
+import { ARTIFACT_BINDING_TOPIC, VAULT_UI_TOPICS, decodeVaultUiLog, initializeVaultUi, acceptVaultUiRange,
+  removeVaultUiLog, drainVaultUi, migrateVaultUiState, auditVaultUi, vaultUiStatus } from './vault-ui-monitor.mjs';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/vault-ui-binding.json', import.meta.url)));
 const portal = fixture.address, factory = '0x' + fixture.topics[2].slice(-40);
 const w = n => (typeof n === 'number' ? n.toString(16) : n.replace(/^0x/, '')).padStart(64, '0');
@@ -12,6 +12,7 @@ const encodedText = s => w(Buffer.byteLength(s)) + Buffer.from(s).toString('hex'
 const bind = (block = 101, index = 1, action = 1, enabled = true, id = 'ui/v1') => ({ ...fixture,
   blockNumber: block, logIndex: index, blockHash: h(block), transactionHash: h(block * 100 + index),
   data: '0x' + w(action) + w(+enabled) + w(128) + w(9) + encodedText(id) });
+const VAULT_TOKEN_TOPIC = '0x1a9fe01bcb4855c926d7757a81014e36cae596a0e3047d297d2cf88ca298a77d';
 const token = (block, index, n = index) => ({ ...bind(block, index), topics: [VAULT_TOKEN_TOPIC, '0x' + w(addr(n)), '0x' + w(addr(n + 1000)), fixture.topics[2]], data: '0x' });
 const init = () => { const s = {}; initializeVaultUi(s, 100); return s; };
 const range = (s, logs, from = 101, to = Math.max(101, ...logs.map(l => Number(l.blockNumber)))) => acceptVaultUiRange(s, logs, from, to, { portal });
@@ -43,147 +44,91 @@ test('完整范围原子保存失败回滚事件与游标', () => {
   const s = init(); assert.throws(() => acceptVaultUiRange(s, [bind()], 101, 101, { portal, persist: () => { throw Error('disk'); } }));
   assert.equal(s.lastBlock, 100); assert.deepEqual(s.events, {});
 });
-test('同块乱序、HTTP/WSS 重复与重启只送一份，UI 更新不重置前三名', async () => {
-  let s = init(); const logs = [token(101, 5), token(101, 3), bind(), token(101, 2), token(101, 4)];
-  range(s, logs); range(s, logs);
-  let t = transport(s); await t.drain(); await t.drain();
-  assert.equal(t.sent.length, 4); assert.equal(t.sent.filter(c => c.title.includes('新代币')).length, 3);
-  assert.ok(t.sent[1].content.includes(addr(2))); assert.ok(t.sent[3].content.includes(addr(4)));
-  s = JSON.parse(JSON.stringify(s)); t = transport(s); await t.drain(); assert.equal(t.sent.length, 0);
-  range(s, [bind(102, 1, 2), token(102, 2, 20)], 102, 102); await t.drain();
-  assert.equal(t.sent.length, 1); assert.ok(t.sent[0].title.includes('绑定更新'));
-});
-test('重连先收到后段时等待缺口补齐，不能把第四个当第一个', async () => {
+
+test('只监听绑定：忽略绑定前后代币，不保存、不发送、不查询代币', async () => {
   const s = init(), t = transport(s);
-  range(s, [bind(105), token(105, 3)], 105, 105); await t.drain(); assert.equal(t.sent.length, 0);
-  range(s, [bind(101), token(101, 2), token(102, 2, 3), token(103, 2, 4)], 101, 104);
-  await t.drain(); await t.drain(); assert.equal(s.lastBlock, 105); assert.equal(t.sent.filter(c => c.title.includes('新代币')).length, 3);
+  range(s, [token(101, 1), bind(101, 2), token(101, 3), token(102, 1)]);
+  assert.deepEqual(VAULT_UI_TOPICS, [ARTIFACT_BINDING_TOPIC]);
+  assert.equal(decodeVaultUiLog(token(101, 1), portal), null);
+  assert.equal(Object.keys(s.events).length, 1);
+  await t.drain(); await t.drain(); assert.equal(t.sent.length, 1);
+  const calls = [];
+  await auditVaultUi(s, { rpc: async (m, p) => { calls.push(m); return { hash: h(Number(p[0])) }; } });
+  assert.deepEqual(calls, ['eth_getBlockByNumber']);
+  assert.doesNotMatch(t.sent[0].content, /代币|前三|前 3|历史补查|TaxInfo|Binance|GMGN/);
+  assert.ok(t.sent[0].content.includes(factory)); assert.match(t.sent[0].content, /ui\/v1/);
+  assert.ok(!('histories' in s)); assert.ok(!('metadata' in s));
 });
-test('停用和清除不占新代币名额，恢复后继续原名额', async () => {
-  const s = init(), t = transport(s);
-  range(s, [bind(), token(101, 2), bind(102, 1, 3, false), token(102, 2, 2), bind(103, 1, 4, false), token(103, 2, 3), bind(104, 1, 3, true), token(104, 2, 4)]);
-  await t.drain(); await t.drain(); await t.drain();
-  const cards = t.sent.filter(c => c.title.includes('新代币'));
-  assert.equal(cards.length, 2); assert.match(cards[1].content, /第 2\/3/); assert.ok(cards[1].content.includes(addr(4)));
+test('绑定、更新、停用、启用和清除保留，乱序、重复和重启不重复推送', async () => {
+  const s = init(), t = transport(s), logs = [bind(101, 1), bind(102, 1, 2, true, 'ui/v2'), bind(103, 1, 3, false), bind(104, 1, 3, true), bind(105, 1, 4, false)];
+  range(s, [...logs].reverse()); range(s, logs);
+  await t.drain(); await t.drain(); assert.equal(t.sent.length, 5);
+  assert.match(t.sent[1].content, /ui\/v2/); assert.match(t.sent[2].content, /已停用/); assert.match(t.sent[4].content, /已清除/);
+  const resumed = transport(JSON.parse(JSON.stringify(s))); await resumed.drain(); assert.equal(resumed.sent.length, 0); assert.equal(resumed.patched.length, 0);
 });
-test('只推工厂级 UI；代币和金库级绑定不误当工厂', async () => {
+test('缺口先到后段，补齐后按区块顺序发送绑定', async () => {
+  const s = init(), t = transport(s); range(s, [bind(105)], 105, 105); await t.drain(); assert.equal(t.sent.length, 0);
+  range(s, [bind(101)], 101, 104); await t.drain(); assert.equal(t.sent.length, 2); assert.equal(s.lastBlock, 105);
+});
+test('只推工厂级 UI，忽略 Token 与 Vault scope', async () => {
   const s = init(); range(s, [1, 2].map((scope, i) => ({ ...bind(101, i), topics: [ARTIFACT_BINDING_TOPIC, h(scope), fixture.topics[2], fixture.topics[3]] })));
   const t = transport(s); await t.drain(); assert.equal(t.sent.length, 0);
 });
-test('发送失败保留同一投递 ID，编辑失败重试原卡、不新建', async () => {
-  const s = init(); range(s, [bind()]); const ids = []; let time = 1, calls = 0;
+test('旧状态迁移删除代币任务和已发/待发代币卡记录，保留绑定卡 ID 与游标', async () => {
+  const s = init(); range(s, [bind()]); const t = transport(s); await t.drain();
+  const binding = Object.values(s.events)[0], notice = s.notices[binding.key];
+  delete s.schemaVersion;
+  const oldToken = { ...binding, key: 'old-token', kind: 'token', token: addr(8) };
+  s.events[oldToken.key] = oldToken;
+  s.histories = { [factory]: { error: 'archive unavailable', cursor: 10 } }; s.metadata = { old: { error: 'metadata error' } }; s.enrichTurn = 'history';
+  s.notices['old-token'] = { messageId: 'old-token-card', plan: { event: oldToken, binding, ordinal: 1 }, error: 'token patch error' };
+  s.notices.pendingToken = { plan: { event: oldToken, binding, ordinal: 2 }, error: 'token send error' };
+  const retained = { activationBlock: s.activationBlock, lastBlock: s.lastBlock, ranges: s.ranges, notice: structuredClone(notice) };
+  let writes = 0; migrateVaultUiState(s, () => writes++); migrateVaultUiState(s, () => writes++);
+  assert.equal(writes, 1); assert.equal(s.schemaVersion, 2); assert.equal(Object.keys(s.events).length, 1); assert.equal(Object.keys(s.notices).length, 1);
+  assert.deepEqual(s.notices[binding.key], retained.notice); assert.equal(s.activationBlock, retained.activationBlock); assert.equal(s.lastBlock, retained.lastBlock); assert.deepEqual(s.ranges, retained.ranges);
+  assert.ok(!('histories' in s)); assert.ok(!('metadata' in s)); assert.ok(!('enrichTurn' in s));
+  assert.equal(vaultUiStatus(s).error, ''); await t.drain(); assert.equal(t.sent.length, 1); assert.equal(t.patched.length, 0);
+});
+test('旧状态写盘失败原子回滚，自动投递前迁移不会漏发旧绑定或补发代币', async () => {
+  const e = decodeVaultUiLog(bind(), portal), tok = { ...e, kind: 'token', key: 'old-token' };
+  const s = { activationBlock: 100, lastBlock: 101, latestBlock: 101, events: { [e.key]: e, oldToken: tok }, notices: {}, ranges: [], histories: {}, metadata: {} };
+  const before = structuredClone(s);
+  assert.throws(() => migrateVaultUiState(s, () => { throw Error('disk'); })); assert.deepEqual(s, before);
+  const t = transport(s); await t.drain(); assert.equal(t.sent.length, 1); assert.equal(s.schemaVersion, 2);
+});
+test('发送失败沿原 ID 重试，重组只编辑原绑定卡', async () => {
+  const s = init(); const log = bind(); range(s, [log]); const ids = []; let time = 1, calls = 0;
   const options = { now: () => time, send: async (_c, id) => { ids.push(id); if (++calls === 1) throw Error('network'); return 'one'; }, patch: async () => { throw Error('patch'); } };
   await drainVaultUi(s, options); assert.equal(vaultUiStatus(s).pending, 1);
   time += 30001; await drainVaultUi(s, options); assert.deepEqual(ids, [ids[0], ids[0]]);
-  s.histories[factory].complete = true; await drainVaultUi(s, options); assert.equal(ids.length, 2);
+  removeVaultUiLog(s, { ...log, removed: true }, { portal }); await drainVaultUi(s, options);
   assert.equal(Object.values(s.notices)[0].messageId, 'one'); assert.match(vaultUiStatus(s).error, /patch/);
-  time += 30001; let patched = 0; await drainVaultUi(s, { ...options, patch: async id => { assert.equal(id, 'one'); patched++; } });
-  assert.equal(patched, 1); assert.equal(vaultUiStatus(s).error, '');
+  time += 30001; let patched = 0;
+  await drainVaultUi(s, { ...options, patch: async (id, card) => { assert.equal(id, 'one'); assert.match(card.content, /链重组/); patched++; } });
+  assert.equal(patched, 1); assert.equal(ids.length, 2);
+  range(s, [log], 101, 101); await drainVaultUi(s, options); assert.equal(ids.length, 2);
 });
-test('removed 撤销原卡、恢复名额；迟到重复日志不会复活孤块', async () => {
-  const s = init(), t = transport(s), b = bind(); range(s, [b, token(102, 1)]); await t.drain();
-  removeVaultUiLog(s, { ...b, removed: true }, { portal }); await t.drain(); assert.equal(t.patched.length, 2);
-  assert.ok(t.patched.every(c => c.content.includes('链重组')));
-  range(s, [b], 101, 101); await t.drain(); assert.equal(t.sent.length, 2);
-});
-test('HTTP 回扫发现缺失及区块哈希审计均可撤销事件', async () => {
+test('HTTP 缺失及区块哈希审计均可撤销，RPC 失败不撤销有效事件', async () => {
   const s = init(), t = transport(s); range(s, [bind()]); await t.drain(); range(s, [], 101, 101); await t.drain(); assert.equal(t.patched.length, 1);
-  const s2 = init(); range(s2, [bind()]); await auditVaultUi(s2, { rpc: async () => ({ hash: h(999) }) });
-  assert.equal(Object.values(s2.events)[0].revoked, true);
+  const s2 = init(); range(s2, [bind()]); await auditVaultUi(s2, { rpc: async () => { throw Error('429'); } });
+  assert.equal(Object.values(s2.events)[0].revoked, false); assert.match(vaultUiStatus(s2).error, /429/);
+  await auditVaultUi(s2, { now: () => Date.now() + 31000, rpc: async () => ({ hash: h(999) }) }); assert.equal(Object.values(s2.events)[0].revoked, true);
 });
-test('审计 RPC 失败只显示异常，不撤销有效绑定', async () => {
-  const s = init(); range(s, [bind()]); await auditVaultUi(s, { rpc: async () => { throw Error('429'); } });
-  assert.equal(Object.values(s.events)[0].revoked, false); assert.match(vaultUiStatus(s).error, /429/);
+test('旧版富化绑定卡只精简原卡，代币内容与任务不再出现', async () => {
+  const s = init(); range(s, [bind()]); const t = transport(s); await t.drain();
+  const n = Object.values(s.notices)[0]; n.version = 'old-enriched-card'; delete s.schemaVersion;
+  s.histories = {}; s.metadata = {}; await t.drain();
+  assert.equal(t.sent.length, 1); assert.equal(t.patched.length, 1); assert.equal(t.patched[0].id, 'message-1');
+  assert.doesNotMatch(t.patched[0].content, /代币|补查/);
 });
-test('历史补查查工厂创建边界后分页，旧代币不触发新币卡，后台补充原卡', async () => {
-  const s = init(), t = transport(s); range(s, [bind()]); await t.drain();
-  const old = token(99, 1, 8), requests = [];
-  const rpc = async (method, params) => {
-    requests.push([method, params]);
-    if (method === 'eth_getCode') return Number(params[1]) < 98 ? '0x' : '0x01';
-    if (method === 'eth_getLogs') return [old];
-    throw Error('no metadata in history test');
-  };
-  for (let i = 0; i < 15 && !s.histories[factory].complete; i++) await enrichVaultUi(s, { rpc, portal });
-  assert.equal(s.histories[factory].complete, true);
-  const filter = requests.find(([m]) => m === 'eth_getLogs')[1][0]; assert.equal(filter.fromBlock, '0x62');
-  assert.deepEqual(filter.topics, [VAULT_TOKEN_TOPIC, null, null, fixture.topics[2]]);
-  await t.drain(); assert.equal(t.sent.length, 1); assert.equal(t.patched.length, 1); assert.match(t.patched[0].content, /已查到 1 个/);
-  assert.ok(t.patched[0].content.includes(addr(8)));
-});
-test('历史节点不支持 archive 时不假报零代币，重启仍保留补查进度', async () => {
-  const s = init(); range(s, [bind()]); await enrichVaultUi(s, { portal, rpc: async () => { throw Error('archive unavailable'); } });
-  const copy = JSON.parse(JSON.stringify(s)); assert.equal(copy.histories[factory].phase, 'recent');
-  const t = transport(copy); await t.drain(); assert.match(t.sent[0].content, /非完整数量/); assert.match(t.sent[0].content, /恢复后补充原卡/);
-});
-test('历史截断或错工厂响应不推进分页', async () => {
-  const s = init(); range(s, [bind()]); Object.assign(s.histories[factory], { phase: 'logs', cursor: 90 });
-  await enrichVaultUi(s, { portal, rpc: async () => [{ ...token(99, 2), topics: [VAULT_TOKEN_TOPIC, h(1), h(2), h(3)] }] });
-  assert.equal(s.histories[factory].cursor, 90); assert.match(s.histories[factory].error, /范围不一致/);
-});
-test('历史列表 <=10 全部、>10 最近3，完整地址、清理富文本注入', () => {
-  const s = init(); range(s, [bind(120)], 101, 120); const b = Object.values(s.events)[0];
-  for (let n = 1; n <= 11; n++) { const e = decodeVaultUiLog(token(100 + n, 2, n), portal); s.events[e.key] = e; }
-  s.histories[factory].complete = true;
-  let card = buildVaultUiCard(s, { event: b, binding: b }); assert.match(card.content, /已查到 11 个/);
-  assert.ok(card.content.includes(addr(11))); assert.ok(!card.content.includes(`\n${addr(8)}\n`)); assert.equal((card.content.match(/TaxInfo/g) || []).length, 3);
-  const first = Object.values(s.events).find(e => e.token === addr(11)); delete s.events[first.key];
-  card = buildVaultUiCard(s, { event: b, binding: b }); assert.equal((card.content.match(/TaxInfo/g) || []).length, 10);
-  s.metadata[`${addr(10)}:${b.key}`] = { name: '<at id=all>**injected**', symbol: 'T', scope: 1 };
-  card = buildVaultUiCard(s, { event: b, binding: b }); assert.ok(!card.content.includes('<at')); assert.ok(!card.content.includes('**')); assert.match(card.content, /专属 UI 覆盖/);
-});
-test('名称和有效 UI 来自只读解析，覆盖优先级准确，重复调度单飞', async () => {
-  const s = init(); range(s, [bind(), token(101, 2)]); s.histories[factory].complete = true;
-  let calls = 0;
-  const rpc = async (_method, params) => { calls++; const data = params[0].data;
-    if (data === '0x06fdde03' || data === '0x95d89b41') return '0x' + w(32) + encodedText('test');
-    return '0x' + w(96) + w(2) + w(addr(1002)) + w(1) + w(1) + w(128) + w(99) + encodedText('private-ui');
-  };
-  await Promise.all([enrichVaultUi(s, { rpc, portal }), enrichVaultUi(s, { rpc, portal })]);
-  assert.equal(calls, 3); const t = transport(s); await t.drain(); assert.match(t.sent[1].content, /专属 UI 覆盖工厂 UI/);
-});
-
-test('archive 失败改用近期分段日志；部分结果不冒充完整，达到边界后退避', async () => {
-  const s = {}; initializeVaultUi(s, 300000); range(s, [bind(300001)], 300001, 300001);
-  let requests = 0;
-  await enrichVaultUi(s, { portal, rpc: async () => { throw Error('missing trie node'); } });
-  assert.equal(s.histories[factory].phase, 'recent');
-  await enrichVaultUi(s, { portal, rpc: async (method, [filter]) => {
-    requests++; assert.equal(method, 'eth_getLogs'); assert.ok(Number(filter.toBlock) - Number(filter.fromBlock) < 3000);
-    return [token(300000, 2, 22)];
-  } });
-  assert.equal(requests, 1); assert.equal(s.histories[factory].complete, undefined);
-  const t = transport(s); await t.drain(); assert.match(t.sent[0].content, /已查到 1 个（历史补查中/); assert.match(t.sent[0].content, /查询暂时受限/);
-  const h = s.histories[factory]; h.recentCursor = h.recentFloor; s.enrichTurn = 'history';
-  await enrichVaultUi(s, { portal, now: () => 100, rpc: async () => [] });
-  assert.equal(h.complete, undefined); assert.equal(s.histories[factory].phase, 'verify'); assert.equal(s.histories[factory].nextAt, 3600100);
-});
-test('可验证的部署边界只查一次，不依赖 archive 状态', async () => {
-  const s = init(); range(s, [bind()]); let fetches = 0, calls = 0;
-  const options = { portal, fetchDeployment: async () => { fetches++; return { block: 98, source: 'fixture' }; },
-    rpc: async (method, [filter]) => { calls++; assert.equal(method, 'eth_getLogs'); assert.equal(filter.fromBlock, '0x62'); return []; } };
-  await enrichVaultUi(s, options); await enrichVaultUi(s, options);
-  assert.equal(fetches, 1); assert.equal(calls, 1); assert.equal(s.histories[factory].complete, true);
-});
-test('名称失败不会遮蔽成功的 UI 优先级核验', async () => {
-  const s = init(); range(s, [bind(), token(101, 2)]); s.histories[factory].complete = true;
-  await enrichVaultUi(s, { portal, rpc: async (_m, [call]) => {
-    if (call.data === '0x06fdde03') throw Error('no name');
-    if (call.data === '0x95d89b41') return '0x' + w(32) + encodedText('T');
-    return '0x' + w(96) + w(3) + w(factory) + w(1) + w(1) + w(128) + w(9) + encodedText('ui/v1');
-  } });
-  const t = transport(s); await t.drain(); assert.match(t.sent[1].content, /本次工厂 UI/); assert.match(vaultUiStatus(s).error, /no name/);
-});
-test('生产扫描接线：原查询复用新增主题，激活后事件进入独立队列', async () => {
-  process.env.FLAP_MONITOR_TEST = '1';
-  const { __testables: t } = await import('./monitor.mjs');
+test('生产查询与 WSS 共用的主题只保留 UI 绑定，原周期不变', async () => {
+  process.env.FLAP_MONITOR_TEST = '1'; const { __testables: t } = await import('./monitor.mjs');
   const s = { registryMonitor: { lastBlock: 99 } }; let head = 100, logs = [], query;
   const options = { sendCardFn: async () => { throw Error('不应发送注册卡'); }, persistStateFn: () => {},
     rpcCallFn: async (method, params) => { if (method === 'eth_blockNumber') return '0x' + head.toString(16); query = params[0]; return logs; } };
-  await t.checkFlapRegistryLogs(s, options);
-  head = 101; logs = [bind()]; await t.checkFlapRegistryLogs(s, options);
-  assert.ok(query.topics[0].includes(ARTIFACT_BINDING_TOPIC)); assert.ok(query.topics[0].includes(VAULT_TOKEN_TOPIC));
+  await t.checkFlapRegistryLogs(s, options); head = 101; logs = [bind()]; await t.checkFlapRegistryLogs(s, options);
+  assert.ok(query.topics[0].includes(ARTIFACT_BINDING_TOPIC)); assert.ok(!query.topics[0].includes(VAULT_TOKEN_TOPIC));
   assert.equal(s.vaultUiMonitor.activationBlock, 100); assert.equal(s.vaultUiMonitor.lastBlock, 101);
-  assert.equal(vaultUiStatus(s.vaultUiMonitor).pending, 1);
-  assert.equal(s.registryMonitor.lastBlock, 101); assert.equal(t.CONFIG.registryMonitor.intervalMs, 1000);
+  assert.equal(vaultUiStatus(s.vaultUiMonitor).pending, 1); assert.equal(t.CONFIG.registryMonitor.intervalMs, 1000);
 });

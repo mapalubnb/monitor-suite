@@ -4,7 +4,7 @@ import { createSafeAiService } from './safe-ai-analysis.mjs';
 import { createSafeEvidenceCollector } from './safe-ai-evidence.mjs';
 import { observedSafeConfig } from './safe-observation.mjs';
 import { createMiniAppMonitor } from './mini-app-monitor.mjs';
-import { VAULT_UI_TOPICS, initializeVaultUi, acceptVaultUiRange, removeVaultUiLog, drainVaultUi, enrichVaultUi, auditVaultUi, vaultUiStatus, fetchVaultFactoryDeployment } from './vault-ui-monitor.mjs';
+import { VAULT_UI_TOPICS, initializeVaultUi, acceptVaultUiRange, removeVaultUiLog, drainVaultUi, migrateVaultUiState, auditVaultUi, vaultUiStatus } from './vault-ui-monitor.mjs';
 import { SAFE_QUEUE_API_BASE_URL } from './safe-queue-api.mjs';
 import { createDeadlineSignal, withDeadline } from '../shared/request-deadline.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
@@ -7362,7 +7362,7 @@ async function startMonitor() {
       ['earlyRealtime', earlyChainJob], ['earlyHistory', earlyHistoryJob], ['earlyFast', earlyFastJob], ['earlyFastAudit', earlyFastAuditJob],
       ...externalJobs, ['registry', registryJob], ['registryHistory', registryHistoryJob],
       ['registryDelivery', registryDeliveryJob], ['registryAudit', registryAuditJob], ['registryPending', registryPendingJob],
-      ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiEnrichment', vaultUiEnrichmentJob],
+      ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiAudit', vaultUiAuditJob],
     ].map(([name, job]) => [name, job.snapshot()]));
     writeFileSync(file + ".tmp", JSON.stringify({ updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), memory: process.memoryUsage(), jobs,
       registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
@@ -7547,19 +7547,18 @@ async function startMonitor() {
     } });
   snapshot.registryMonitor ||= {};
   snapshot.vaultUiMonitor ||= {};
+  migrateVaultUiState(snapshot.vaultUiMonitor, () => saveRegistrySnapshot(snapshot));
   snapshot.vaultUiMonitor.enabled = CONFIG.registryMonitor.enabled && CONFIG.registryMonitor.vaultUiEnabled;
   const vaultUiDeliveryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap 金库 UI 推送] ${error.message}`),
     run: async () => { if (!isShuttingDown) await deliverVaultUiChanges(snapshot); } });
-  const vaultUiEnrichmentJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
-    onError: error => log(`[Flap 金库 UI 补查] ${error.message}`), run: async () => {
+  const vaultUiAuditJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
+    onError: error => log(`[Flap 金库 UI 核验] ${error.message}`), run: async () => {
       if (isShuttingDown) return;
       const options = { rpc: (method, params) => bscRpcCall(method, params, { history: true }),
         portal: CONFIG.registryMonitor.address, persist: () => saveRegistrySnapshot(snapshot),
-        fetchDeployment: fetchVaultFactoryDeployment,
-        onError: error => log(`[Flap 金库 UI 补查] ${error.message}`) };
+        onError: error => log(`[Flap 金库 UI 核验] ${error.message}`) };
       await auditVaultUi(snapshot.vaultUiMonitor, options);
-      await enrichVaultUi(snapshot.vaultUiMonitor, options);
       void vaultUiDeliveryJob.wake();
     } });
   const registryDeliveryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
@@ -7624,8 +7623,8 @@ async function startMonitor() {
   if (CONFIG.registryMonitor.enabled) {
     registryJob.start(); registryHistoryJob.start(); registryDeliveryJob.start(); registryAuditJob.start();
     if (CONFIG.registryMonitor.vaultUiEnabled) {
-      vaultUiDeliveryJob.start(); vaultUiEnrichmentJob.start();
-      log(`[Flap 金库 UI] 启用｜共享 WSS/HTTP ${CONFIG.registryMonitor.intervalMs}ms｜首次头块建立基线｜工厂后续代币上限 3`);
+      vaultUiDeliveryJob.start(); vaultUiAuditJob.start();
+      log(`[Flap 金库 UI] 启用｜共享 WSS/HTTP ${CONFIG.registryMonitor.intervalMs}ms｜首次头块建立基线｜仅工厂 UI 绑定变更`);
     }
     log(`[Flap 金库注册] WSS 直接推送=${CONFIG.registryMonitor.wsEnabled && CONFIG.registryMonitor.confirmations === 0}｜额外确认块=${CONFIG.registryMonitor.confirmations}｜HTTP 补漏=${CONFIG.registryMonitor.intervalMs}ms`);
   }
@@ -7651,7 +7650,7 @@ async function startMonitor() {
     earlyFeeds.stop(); registryFeed?.stop(); headFeed?.stop();
     await registryPendingFeed?.stop();
     await Promise.all([earlyChainJob.stop(), earlyHistoryJob.stop(), earlyFastJob.stop(), earlyFastAuditJob.stop(), registryJob.stop(), registryHistoryJob.stop(),
-      registryDeliveryJob.stop(), registryAuditJob.stop(), registryPendingJob.stop(), vaultUiDeliveryJob.stop(), vaultUiEnrichmentJob.stop(), ...[...externalJobs.values()].map(job => job.stop())]);
+      registryDeliveryJob.stop(), registryAuditJob.stop(), registryPendingJob.stop(), vaultUiDeliveryJob.stop(), vaultUiAuditJob.stop(), ...[...externalJobs.values()].map(job => job.stop())]);
     saveRegistrySnapshot(snapshot);
     if (earlyDeliveryPromise) await earlyDeliveryPromise;
     await Promise.allSettled([...earlySignalNameFlights]);
