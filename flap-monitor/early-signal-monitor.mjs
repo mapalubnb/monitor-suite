@@ -32,7 +32,6 @@ const keys = o => Object.keys(o || {});
 const uniq = a => [...new Set(a.filter(Boolean))];
 const MAX_EVENTS = 12000;
 const MAX_PENDING = 2000;
-const MAX_TOKENS = 500;
 const FEE_SAFE = "0x8a08d98cbb218fceb318ecf3abc1ba43d8a7ab0e";
 const REORG_WINDOW = 128;
 const DAY = 86400000;
@@ -83,6 +82,7 @@ export function loadEarlySignalState(path) {
   }
   migratePoolEvidence(state, new Set(watchedWallets()));
   pruneDiscoveryPools(state);
+  recoverEarlyTokenCapacity(state);
   return state;
 }
 function isRelevantPool(pool, state) {
@@ -120,14 +120,45 @@ function emit(state, event, { silent = false, nowMs = Date.now() } = {}) {
 function trackToken(state, token, reason, nowMs) {
   token = normalizeAddress(token);
   if (!token || BASE_ASSETS.has(token)) return;
-  if (!state.tokens[token] && keys(state.tokens).length >= MAX_TOKENS) {
-    // Preserve the event, but do not let unsolicited dust permanently stall the cursor.
-    state.health.capacity = { lastError: `候选资产达到 ${MAX_TOKENS} 个，新资产仅保留事件，需审查名单` };
-    return;
-  }
+  // Discovery records are not the RPC budget: refreshEarlyAssets already limits
+  // each pass. A lifetime cap silently excludes all later legitimate assets.
   state.tokens[token] ||= { address: token, firstSeenAt: iso(nowMs), reason };
   if (!["已核验 DEX 建池", "已核验池子的流动性变化"].includes(reason)) state.tokens[token].reason = reason;
   state.tokens[token].lastSeenAt = iso(nowMs);
+}
+
+export function recoverEarlyTokenCapacity(state, nowMs = Date.now()) {
+  if (!/^候选资产达到 500 个/.test(state.health.capacity?.lastError || '')) return 0;
+  const config = observedSafeConfig(state, {});
+  const wallets = new Set(watchedWallets(config));
+  const executors = new Set((config.wallets || EXECUTION_WALLETS).map(lower));
+  const missing = new Map();
+  for (const event of Object.values(state.events)) {
+    const token = normalizeAddress(event.token);
+    if (!token || BASE_ASSETS.has(token) || state.tokens[token] || event.observationOnly || event.revertedAt) continue;
+    let reason = '';
+    if (['transfer', 'approval'].includes(event.kind) && event.source === 'chain'
+      && (wallets.has(lower(event.from)) || executors.has(lower(event.to)))) reason = '关联钱包资产流';
+    else if (['cowTrade', 'order'].includes(event.kind) && ['chain', 'cow'].includes(event.source))
+      reason = event.token === event.buyToken ? 'CoW 采购目标' : 'CoW 卖出资产';
+    else if (['wrap', 'redeem'].includes(event.kind) && event.source === 'chain') reason = 'ERC4626 事件，待 asset() 复核';
+    else if (event.kind === 'proposal' && event.source === 'safe') reason = 'Safe 配置提案';
+    else if (['poolCreated', 'liquidityAdded', 'liquidityRemoved'].includes(event.kind) && event.poolRelevance === 'related')
+      reason = event.kind === 'poolCreated' ? '已核验 DEX 建池' : '已核验池子的流动性变化';
+    const seen = Date.parse(event.observedAt);
+    if (!reason || !Number.isFinite(seen)) continue;
+    const previous = missing.get(token);
+    missing.set(token, { reason, first: Math.min(previous?.first ?? seen, seen), last: Math.max(previous?.last ?? seen, seen) });
+  }
+  for (const [token, meta] of missing) {
+    trackToken(state, token, meta.reason, meta.first);
+    state.tokens[token].lastSeenAt = iso(meta.last);
+  }
+  // Repair only retained evidence. Do not rewind history, resurrect archived
+  // pool alerts, reset proposal versions or emit old notifications.
+  state.tokenCapacityRecovery = { recoveredAt: iso(nowMs), recovered: missing.size, source: 'retained-events' };
+  delete state.health.capacity;
+  return missing.size;
 }
 function candidate(state, address, evidence, nowMs) {
   address = normalizeAddress(address);
@@ -486,6 +517,10 @@ export async function scanCowOrders(state, config, fetchFn, nowMs) {
 
 export function syncEarlyProposals(state, safeState, nowMs = Date.now()) {
   for (const record of Object.values(safeState?.proposals || {})) {
+    // Older capacity failures may have already committed proposalVersions.
+    // Restore only missing discovery records without replaying the proposal.
+    for (const action of record.actions || []) if (action.quoteToken && !state.tokens[lower(action.quoteToken)])
+      trackToken(state, action.quoteToken, 'Safe 配置提案', nowMs);
     const fp = [record.status, record.confirmations, record.required, record.nonceBlocked, record.executionCheck?.status, hash(JSON.stringify(record.actions || []))].join(":");
     if (state.proposalVersions[record.key] === fp) continue;
     state.proposalVersions[record.key] = fp;

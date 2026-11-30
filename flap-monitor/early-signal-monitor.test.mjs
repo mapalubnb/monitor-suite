@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEarlySignalState, decodeEarlyReceipt, ingestCowOrders, earlyAssetStage, syncEarlyProposals,
   rewindEarlySignals, scanEarlyChain, refreshEarlyAssets, buildEarlySignalContent, loadEarlySignalState,
-  saveEarlySignalState, acknowledgeEarlySignals, runEarlySignalScan, earlyLogFilters,
+  saveEarlySignalState, acknowledgeEarlySignals, runEarlySignalScan, earlyLogFilters, recoverEarlyTokenCapacity,
   processEarlyReceiptHints, shouldPrioritizeEarlyLog, scanAddressDiscovery } from "./early-signal-monitor.mjs";
 import { extractFlapProposalActions, DEFAULT_FLAP_ADMIN_SAFES } from "./safe-proposal-monitor.mjs";
 import { DEX, EXECUTION_WALLETS, CORE_SAFES, ALLOWANCE_MODULE } from "./early-signal-catalog.mjs";
@@ -421,13 +421,61 @@ test("failed initial chain scan retains null bootstrap cursor", async () => {
   assert.equal(state.pendingChanges.length, 0);
 });
 
-test("candidate capacity preserves new evidence without blocking receipt processing", () => {
+test("candidate discovery continues past 500 while the RPC pass stays bounded", async () => {
   const state = createEarlySignalState();
   for (let i = 1; i <= 500; i++) state.tokens['0x' + i.toString(16).padStart(40, '0')] = { address: i };
   decodeEarlyReceipt(history.liquidityReceipt, state, { nowMs, transaction: history.liquidityTransaction });
-  assert.equal(Object.keys(state.tokens).length, 500);
+  assert.ok(Object.keys(state.tokens).length > 500);
+  assert.ok(state.tokens[TOKEN]);
   assert.ok(state.pendingChanges.some(e => e.token === TOKEN));
-  assert.match(state.health.capacity.lastError, /500/);
+  assert.equal(state.health.capacity, undefined);
+  let batches = 0;
+  await refreshEarlyAssets(state, {}, async calls => {
+    batches++; assert.equal(calls.length, 3);
+    return ['0x', '0x' + '0'.repeat(320), '0x' + '0'.repeat(64)];
+  }, nowMs);
+  assert.equal(batches, 10);
+  assert.equal(state.assetCursor, 10);
+});
+
+test('capacity recovery uses eligible retained evidence, preserving history, timestamps and outbox', () => {
+  const state = createEarlySignalState();
+  const address = n => '0x' + n.toString(16).padStart(40, '0');
+  state.health.capacity = { lastError: '候选资产达到 500 个，新资产仅保留事件，需审查名单' };
+  state.cursor = 100; state.historyEndBlock = 100;
+  state.tokens[address(1)] = { firstSeenAt: 'old', effectiveEnabled: true };
+  const e = { kind: 'transfer', token: address(2), from: CORE_SAFES[0][0], to: address(99), source: 'chain', observedAt: new Date(nowMs).toISOString() };
+  state.events = { old: { ...e, token: address(1) }, valid: e,
+    later: { ...e, observedAt: new Date(nowMs + 10).toISOString() },
+    passive: { ...e, token: address(3), from: address(98), to: CORE_SAFES[0][0], passiveIncoming: true },
+    observation: { ...e, token: address(4), observationOnly: true },
+    reverted: { ...e, token: address(5), revertedAt: e.observedAt },
+    public: { ...e, token: address(6), kind: 'poolCreated', poolRelevance: 'public' },
+    cow: { ...e, token: address(7), buyToken: address(7), kind: 'order', source: 'cow' },
+    vault: { ...e, token: address(8), kind: 'wrap' } };
+  state.publicPoolArchive = { events: { archived: { ...e, token: address(9), poolRelevance: 'related' } } };
+  state.pendingChanges = [e]; state.proposalVersions = { p: 'original' };
+  const before = structuredClone(state);
+  assert.equal(recoverEarlyTokenCapacity(state, nowMs), 3);
+  assert.equal(recoverEarlyTokenCapacity(state, nowMs + 1), 0);
+  assert.deepEqual(state.tokens[address(1)], before.tokens[address(1)]);
+  assert.equal(state.tokens[address(2)].firstSeenAt, e.observedAt);
+  assert.equal(state.tokens[address(2)].lastSeenAt, new Date(nowMs + 10).toISOString());
+  for (const n of [3,4,5,6,9]) assert.equal(state.tokens[address(n)], undefined);
+  for (const key of ['events','publicPoolArchive','pendingChanges','proposalVersions','cursor','historyEndBlock']) assert.deepEqual(state[key], before[key]);
+  assert.equal(state.health.capacity, undefined);
+});
+
+test('unchanged Safe proposal restores a capacity-dropped asset without replay', () => {
+  const state = createEarlySignalState();
+  const safeState = { proposals: { p: { key: 'p', status: 'pending', actions: [{ quoteToken: TOKEN }] } } };
+  syncEarlyProposals(state, safeState, nowMs);
+  const versions = structuredClone(state.proposalVersions);
+  delete state.tokens[TOKEN];
+  syncEarlyProposals(state, safeState, nowMs + 1);
+  assert.ok(state.tokens[TOKEN]);
+  assert.deepEqual(state.proposalVersions, versions);
+  assert.equal(state.pendingChanges.length, 0);
 });
 
 test("CoW cancellation, reopening and expiry each retain their lifecycle event", () => {

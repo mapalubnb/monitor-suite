@@ -4191,9 +4191,10 @@ async function backfillFactoryPoolFeedEvents(
   proxy = CONFIG.factoryPoolMonitor.proxy,
   chunkBlocks = CONFIG.factoryPoolMonitor.wsBackfillChunkBlocks,
   minimumHead = 0,
+  fixedRange = null,
 ) {
-  const latest = Math.max(minimumHead, hexToNumber(await rpcCall("eth_blockNumber", [])));
-  const fromBlock = Math.max(0, latest - Math.max(1, Math.min(5000, blocks)) + 1);
+  const latest = fixedRange?.toBlock ?? Math.max(minimumHead, hexToNumber(await rpcCall("eth_blockNumber", [])));
+  const fromBlock = fixedRange?.fromBlock ?? Math.max(0, latest - Math.max(1, Math.min(5000, blocks)) + 1);
   const initialChunkSize = Math.max(100, Math.min(5_000, Number(chunkBlocks) || 2_000));
   const allEvents = [];
   let completedChunks = 0;
@@ -4233,6 +4234,56 @@ async function backfillFactoryPoolFeedEvents(
   for (const event of ordered) await eventQueue.enqueue(event, "factory-wss-backfill");
   log(`[Flap Factory WSS] 短窗口回扫完成：${completedChunks} 个分块｜读取 ${ordered.length} 条事件`);
   return { fromBlock, latest, eventCount: ordered.length, chunkCount: completedChunks };
+}
+
+function createFactoryPoolBackfillRunner(state, eventQueue, {
+  rpcCall = bscRpcCall, now = Date.now,
+  savePatch = patch => recordFactoryPoolWsBackfill(state, patch),
+  blocks = CONFIG.factoryPoolMonitor.wsBackfillBlocks,
+  chunkBlocks = CONFIG.factoryPoolMonitor.wsBackfillChunkBlocks,
+  proxy = CONFIG.factoryPoolMonitor.proxy,
+} = {}) {
+  let inFlight = false, initialized = false;
+  return async () => {
+    const previous = state.wssHealth?.backfill || {};
+    if (inFlight || initialized && previous.status === 'completed' || now() < (previous.nextAttemptAtMs || 0)) return false;
+    inFlight = true;
+    let progress = { ...previous };
+    const persist = async patch => { await savePatch(patch); progress = { ...progress, ...patch }; };
+    try {
+      const valid = Number.isSafeInteger(progress.fromBlock) && progress.fromBlock >= 0
+        && Number.isSafeInteger(progress.toBlock) && progress.toBlock >= progress.fromBlock
+        && Number.isSafeInteger(progress.nextBlock) && progress.nextBlock >= progress.fromBlock
+        && progress.nextBlock <= progress.toBlock + 1;
+      if (!valid || !initialized && progress.status === 'completed') {
+        const latest = Math.max(state.latestBlock || 0, hexToNumber(await rpcCall('eth_blockNumber', [])));
+        const fromBlock = Math.max(0, latest - Math.max(1, Math.min(5000, blocks)) + 1);
+        await persist({ status: 'running', fromBlock, toBlock: latest, nextBlock: fromBlock,
+          eventCount: 0, chunkBlocks: Math.max(100, Math.min(5000, chunkBlocks)), failures: 0,
+          startedAt: new Date(now()).toISOString(), completedAt: '', nextAttemptAtMs: 0, lastError: '' });
+      }
+      initialized = true;
+      if (progress.nextBlock <= progress.toBlock) {
+        const size = Math.max(100, Math.min(5000, progress.chunkBlocks || chunkBlocks));
+        const end = Math.min(progress.toBlock, progress.nextBlock + size - 1);
+        // Fixed bounds survive failure/restart: never move the window forward
+        // on retries, and commit only after every event in this chunk is queued.
+        const result = await backfillFactoryPoolFeedEvents(eventQueue, end - progress.nextBlock + 1,
+          rpcCall, proxy, size, 0, { fromBlock: progress.nextBlock, toBlock: end });
+        await persist({ nextBlock: end + 1, eventCount: (progress.eventCount || 0) + result.eventCount,
+          failures: 0, nextAttemptAtMs: 0, lastError: '' });
+      }
+      await persist({ status: progress.nextBlock > progress.toBlock ? 'completed' : 'running',
+        completedAt: progress.nextBlock > progress.toBlock ? new Date(now()).toISOString() : '' });
+    } catch (error) {
+      const failures = (progress.failures || 0) + 1;
+      await persist({ status: 'failed', failures, lastError: error.message, completedAt: '',
+        chunkBlocks: Math.max(100, Math.floor((progress.chunkBlocks || chunkBlocks) / 2)),
+        nextAttemptAtMs: now() + Math.min(300_000, 30_000 * 2 ** Math.min(4, failures - 1)) });
+      log(`[Flap Factory WSS] 补扫保留进度，退避重试：${error.message}`);
+    } finally { inFlight = false; }
+    return true;
+  };
 }
 
 function extractStrings(content, ext) {
@@ -7877,11 +7928,12 @@ async function startMonitor() {
   syncFlapContractIntegrityCatalog(contractIntegrityState, snapshot, factoryPoolState);
   const factoryPoolEventQueue = createFactoryPoolEventQueue(factoryPoolState);
   global.__factoryPoolEventQueueDrain = factoryPoolEventQueue.drain;
+  const runFactoryStartupBackfill = createFactoryPoolBackfillRunner(factoryPoolState, factoryPoolEventQueue);
+  let factoryBackfillRequested = false;
   let firstFactoryWsSubscription = Promise.resolve();
   let releaseFactoryStartup;
   const factoryStartupReady = new Promise(resolve => { releaseFactoryStartup = resolve; });
   if (CONFIG.factoryPoolMonitor.enabled && CONFIG.factoryPoolMonitor.wsEnabled && CONFIG.factoryPoolMonitor.wsUrls.length > 0) {
-    let backfillStarted = false;
     let resolveFirstFactoryWsSubscription;
     firstFactoryWsSubscription = new Promise(resolve => { resolveFirstFactoryWsSubscription = resolve; });
     const factoryPoolTopics = [...new Set([
@@ -7908,39 +7960,10 @@ async function startMonitor() {
       onSubscribed: async () => {
         await recordFactoryPoolWsHealth(factoryPoolState, factoryPoolWsFeed.snapshot());
         resolveFirstFactoryWsSubscription();
-        if (backfillStarted) return;
-        backfillStarted = true;
-        // Live logs flow immediately; retain first-run baseline suppression for historical replay.
+        // Existing background scheduler owns replay and retries; no extra timer
+        // or parallel startup RPC competes with the realtime scanner.
         await factoryStartupReady;
-        if (isShuttingDown) return;
-        await recordFactoryPoolWsBackfill(factoryPoolState, {
-          status: "running",
-          fromBlock: null,
-          toBlock: null,
-          eventCount: 0,
-          startedAt: new Date().toISOString(),
-          completedAt: "",
-          lastError: "",
-        });
-        try {
-          const backfill = await backfillFactoryPoolFeedEvents(factoryPoolEventQueue, undefined, undefined, undefined, undefined, factoryPoolState.latestBlock || 0);
-          await recordFactoryPoolWsBackfill(factoryPoolState, {
-            status: "completed",
-            fromBlock: backfill.fromBlock,
-            toBlock: backfill.latest,
-            eventCount: backfill.eventCount,
-            completedAt: new Date().toISOString(),
-            lastError: "",
-          });
-        } catch (error) {
-          backfillStarted = false;
-          await recordFactoryPoolWsBackfill(factoryPoolState, {
-            status: "failed",
-            completedAt: new Date().toISOString(),
-            lastError: error.message,
-          });
-          throw error;
-        }
+        if (!isShuttingDown) factoryBackfillRequested = true;
       },
     });
     global.__factoryPoolWsFeed = factoryPoolWsFeed.start();
@@ -8095,6 +8118,7 @@ async function startMonitor() {
     isFactoryCatchupScanning = true;
     isFactoryBackgroundScanning = true;
     try {
+      if (factoryBackfillRequested && await runFactoryStartupBackfill()) return;
       await checkFlapFactoryPools(factoryPoolState, {
         scanConfig: { scanRealtime: false, scanCatchup: true, scanAssets: false },
         awaitDelivery: false,
@@ -8596,6 +8620,7 @@ export const __testables = {
   createFactoryPoolEventQueue,
   processFactoryPoolFeedEvent,
   backfillFactoryPoolFeedEvents,
+  createFactoryPoolBackfillRunner,
   resetBscRpcHealth,
   bscRpcBatchPreferenceKey,
   rpcControl,

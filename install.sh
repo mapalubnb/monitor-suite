@@ -679,7 +679,10 @@ if [ -f "$SNAP" ]; then
     const backfillStatusMap={idle:'等待',running:'进行中',completed:'已完成',failed:'失败'};
     const backfillCode=wss.backfill?.status||'idle';
     const backfillLabel=wssEnabled?(backfillStatusMap[backfillCode]||backfillCode):'未启用';
-    const backfillStatus=wssEnabled&&backfillCode==='completed'&&Number.isFinite(Number(wss.backfill?.fromBlock))?backfillLabel+'｜范围 '+wss.backfill.fromBlock+' → '+wss.backfill.toBlock+'｜事件 '+(Number(wss.backfill.eventCount)||0)+' 条':backfillLabel;
+    const backfillRange=wss.backfill;
+    const backfillStatus=wssEnabled&&Number.isSafeInteger(backfillRange?.fromBlock)?backfillLabel+'｜范围 '+backfillRange.fromBlock+' → '+backfillRange.toBlock+'｜事件 '+(Number(backfillRange.eventCount)||0)+' 条'
+      +(backfillCode!=='completed'&&Number.isSafeInteger(backfillRange.nextBlock)?'｜下次续扫 '+backfillRange.nextBlock:'')
+      +(backfillCode==='failed'&&backfillRange.nextAttemptAtMs?'｜重试 '+fmtTime(backfillRange.nextAttemptAtMs):''):backfillLabel;
     const wssNeedsAttention=wssEnabled&&(['reconnecting','stopped'].includes(wss.status)||wssSubscribed===0&&wss.status!=='connecting');
     const wssStarting=wssEnabled&&wss.status==='connecting';
     const registryAddress=registry.address||'0x90497450f2a706f1951b5bdda52b4e5d16f34c06';

@@ -1029,6 +1029,55 @@ test("Factory WSS startup backfill automatically splits an RPC-limited range", a
   ]);
 });
 
+test('Factory startup backfill retries fixed bounds after cooldown and resumes after restart', async () => {
+  let now = 1_000, fail = true, headCalls = 0;
+  const state = { wssHealth: { backfill: {} } }, ranges = [];
+  const options = { blocks: 500, chunkBlocks: 200, now: () => now,
+    savePatch: async patch => { Object.assign(state.wssHealth.backfill, patch); },
+    rpcCall: async (method, params) => {
+      if (method === 'eth_blockNumber') { headCalls++; return '0x3e8'; }
+      const range = [Number(params[0].fromBlock), Number(params[0].toBlock)]; ranges.push(range);
+      if (fail && range[0] === 701) throw Error('RPC operation deadline exceeded');
+      return [];
+    } };
+  let run = __testables.createFactoryPoolBackfillRunner(state, { enqueue: async () => {} }, options);
+  assert.equal(await run(), true);
+  assert.equal(state.wssHealth.backfill.nextBlock, 701);
+  await run();
+  assert.equal(state.wssHealth.backfill.status, 'failed');
+  assert.equal(state.wssHealth.backfill.nextBlock, 701);
+  assert.equal(state.wssHealth.backfill.chunkBlocks, 100);
+  assert.equal(await run(), false);
+  run = __testables.createFactoryPoolBackfillRunner(state, { enqueue: async () => {} }, options);
+  now += 30_000; fail = false;
+  await run(); await run(); await run();
+  assert.equal(state.wssHealth.backfill.status, 'completed');
+  assert.equal(state.wssHealth.backfill.lastError, '');
+  assert.equal(state.wssHealth.backfill.nextBlock, 1001);
+  assert.equal(headCalls, 1);
+  assert.deepEqual(ranges, [[501,700],[701,900],[701,800],[801,900],[901,1000]]);
+  assert.equal(await run(), false);
+});
+
+test('Factory backfill is single-flight and does not commit a failed event delivery', async () => {
+  let now = 0, release, blocked = true;
+  const state = { wssHealth: { backfill: {} } };
+  const run = __testables.createFactoryPoolBackfillRunner(state, { enqueue: async () => {
+    if (blocked) { await new Promise(resolve => { release = resolve; }); throw Error('queue write failed'); }
+  } }, { blocks: 100, chunkBlocks: 100, now: () => now,
+    savePatch: async patch => Object.assign(state.wssHealth.backfill, patch),
+    rpcCall: async method => method === 'eth_blockNumber' ? '0x64' : [{ transactionHash: '0x1', blockHash: '0x2', blockNumber: '0x64', logIndex: '0x0' }] });
+  const first = run();
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await run(), false);
+  release(); await first;
+  assert.equal(state.wssHealth.backfill.nextBlock, 1);
+  assert.equal(state.wssHealth.backfill.status, 'failed');
+  blocked = false; now = 30_000; await run();
+  assert.equal(state.wssHealth.backfill.status, 'completed');
+  assert.equal(state.wssHealth.backfill.eventCount, 1);
+});
+
 test("Factory change classifier distinguishes all five business states", () => {
   const active = { configured: true, creationDisabled: false, effectiveEnabled: true };
   const paused = { configured: true, creationDisabled: true, effectiveEnabled: false };
