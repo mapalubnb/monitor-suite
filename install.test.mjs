@@ -90,6 +90,13 @@ function renderFlapStatus(snapshot, factoryState = {}, integrityState = {}, safe
   }
 }
 
+test('fl-status 显示金库 UI 独立游标、积压与补查错误', () => {
+  const output = renderFlapStatus({}, {}, {}, {}, {}, { vaultUi: { enabled: true, factories: 2, lastBlock: 123,
+    lag: 60, pending: 3, historyPending: 1, error: 'archive unavailable' } });
+  assert.match(output, /金库 UI 模块：启用 · 工厂 2 · 游标 123 · 延迟 60 块/);
+  assert.match(output, /UI 待发：3 · 历史补查 1/); assert.match(output, /archive unavailable/);
+});
+
 test("PM2 status parser accepts ANSI-prefixed JSON", () => {
   const helper = extractHeredoc("_pm2-proc-info", "HELPER_EOF").replace(/^#!.*\n/, "");
   const pm2Data = [{

@@ -4,6 +4,7 @@ import { createSafeAiService } from './safe-ai-analysis.mjs';
 import { createSafeEvidenceCollector } from './safe-ai-evidence.mjs';
 import { observedSafeConfig } from './safe-observation.mjs';
 import { createMiniAppMonitor } from './mini-app-monitor.mjs';
+import { VAULT_UI_TOPICS, initializeVaultUi, acceptVaultUiRange, removeVaultUiLog, drainVaultUi, enrichVaultUi, auditVaultUi, vaultUiStatus, fetchVaultFactoryDeployment } from './vault-ui-monitor.mjs';
 import { SAFE_QUEUE_API_BASE_URL } from './safe-queue-api.mjs';
 import { createDeadlineSignal, withDeadline } from '../shared/request-deadline.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
@@ -144,6 +145,7 @@ const CONFIG = {
     .split(",").map(s => s.trim()).filter(Boolean)
     .concat(process.env.FLAP_FACTORY_ARCHIVE_RPC_URL || []).filter(Boolean))],
   registryMonitor: {
+    vaultUiEnabled: process.env.FLAP_VAULT_UI_MONITOR !== 'false',
     pendingEnabled: process.env.FLAP_REGISTRY_PENDING_ENABLED !== 'false',
     pendingMode: process.env.FLAP_REGISTRY_PENDING_MODE === 'observe' ? 'observe' : 'live',
     pendingWsUrls: (process.env.FLAP_REGISTRY_PENDING_WS_URLS || '').split(/[\s,]+/).filter(Boolean),
@@ -157,6 +159,7 @@ const CONFIG = {
     watchedEventTopics: new Set([
       "0xd8cf270eb9827992a063745f0afaa72431f8c63fc46736f8b484862dcc709787",
       "0x566b7414cab715cde3c8bcc93daec35325367d6c648327d19a1867d1006af3b3",
+      ...(process.env.FLAP_VAULT_UI_MONITOR !== 'false' ? VAULT_UI_TOPICS : []),
     ]),
   },
   factoryPoolMonitor: {
@@ -923,7 +926,7 @@ function saveSnapshot(data) {
 }
 function saveRegistrySnapshot(snapshot) {
   if (!existsSync(CONFIG.snapshotFile)) return saveSnapshot(snapshot);
-  getSnapshotStore().update({ registryMonitor: snapshot.registryMonitor, lastCheck: ts() });
+  getSnapshotStore().update({ registryMonitor: snapshot.registryMonitor, ...(snapshot.vaultUiMonitor ? { vaultUiMonitor: snapshot.vaultUiMonitor } : {}), lastCheck: ts() });
 }
 
 /* ── 飞书消息（SDK 统一通道） ── */
@@ -3262,6 +3265,15 @@ function formatVaultContractLinks(value) {
 
 let registryScanQueue = Promise.resolve();
 let registryHistoryQueue = Promise.resolve();
+function deliverVaultUiChanges(snapshot) {
+  if (!CONFIG.registryMonitor.vaultUiEnabled || !snapshot.vaultUiMonitor) return Promise.resolve();
+  return drainVaultUi(snapshot.vaultUiMonitor, {
+    persist: () => saveRegistrySnapshot(snapshot),
+    onError: error => log(`[Flap 金库 UI 推送] ${error.message}`),
+    send: (card, deliveryId) => sendCardViaApi(card.title, card.content, card.template, undefined, { ...alertMentionCardOptions(), deliveryId }),
+    patch: (id, card) => patchCard(id, card.title, card.content, card.template),
+  });
+}
 function deliverRegistryChanges(snapshot, { sendCardFn = sendCardViaApi, patchCardFn = patchCard,
   persistStateFn = sendCardFn === sendCardViaApi ? saveRegistrySnapshot : () => {}, titlePrefix = '' } = {}) {
   const state = snapshot.registryMonitor;
@@ -3305,6 +3317,11 @@ async function scanFlapRegistryLogs(snapshot, { history = false, sendCardFn = se
     const safeLatest = Math.max(0, latest - CONFIG.registryMonitor.confirmations);
     state.latestBlock = latest;
     state.safeLatestBlock = safeLatest;
+    if (CONFIG.registryMonitor.vaultUiEnabled) {
+      const ui = snapshot.vaultUiMonitor ||= {};
+      initializeVaultUi(ui, safeLatest, () => persistStateFn(snapshot));
+      ui.latestBlock = safeLatest;
+    }
     if (!state.lastBlock) state.lastBlock = Math.max(0, safeLatest - CONFIG.registryMonitor.bootstrapLookbackBlocks);
     recoverLiveCursor(state, { head: safeLatest, cursorKey: "lastBlock" });
     state.lagBlocks = Math.max(0, safeLatest - state.lastBlock);
@@ -3320,6 +3337,11 @@ async function scanFlapRegistryLogs(snapshot, { history = false, sendCardFn = se
     toBlock: numberToHex(end),
   }], { history }));
   const logs = window.value;
+  if (CONFIG.registryMonitor.vaultUiEnabled && snapshot.vaultUiMonitor) {
+    acceptVaultUiRange(snapshot.vaultUiMonitor, logs || [], fromBlock, window.end, {
+      portal: CONFIG.registryMonitor.address, persist: () => persistStateFn(snapshot),
+    });
+  }
 
   const candidates = [];
   for (const item of logs || []) {
@@ -7116,6 +7138,7 @@ async function runCheck() {
   if (vfResult.sent) hasNotifiedChange = true;
   try {
     const registryResult = await checkFlapRegistryLogs(snapshot, { titlePrefix: "手动检测 — " });
+    await deliverVaultUiChanges(snapshot);
     if (registryResult.changed) hasDetectedChange = true;
     if (registryResult.sent) hasNotifiedChange = true;
   } catch (err) {
@@ -7339,9 +7362,10 @@ async function startMonitor() {
       ['earlyRealtime', earlyChainJob], ['earlyHistory', earlyHistoryJob], ['earlyFast', earlyFastJob], ['earlyFastAudit', earlyFastAuditJob],
       ...externalJobs, ['registry', registryJob], ['registryHistory', registryHistoryJob],
       ['registryDelivery', registryDeliveryJob], ['registryAudit', registryAuditJob], ['registryPending', registryPendingJob],
+      ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiEnrichment', vaultUiEnrichmentJob],
     ].map(([name, job]) => [name, job.snapshot()]));
     writeFileSync(file + ".tmp", JSON.stringify({ updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), memory: process.memoryUsage(), jobs,
-      registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(),
+      registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
       publicPoolArchive: { count: Object.keys(earlySignalState.publicPoolArchive?.events || {}).length,
         summarySentAt: earlySignalState.publicPoolSummary?.sentAt, summaryError: earlySignalState.publicPoolSummary?.lastError },
       earlyScanTimings: earlySignalState.scanTimings || {}, cowTransport: earlySignalState.cowTransport || {},
@@ -7522,6 +7546,22 @@ async function startMonitor() {
       } finally { saveRegistrySnapshot(snapshot); }
     } });
   snapshot.registryMonitor ||= {};
+  snapshot.vaultUiMonitor ||= {};
+  snapshot.vaultUiMonitor.enabled = CONFIG.registryMonitor.enabled && CONFIG.registryMonitor.vaultUiEnabled;
+  const vaultUiDeliveryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
+    onError: error => log(`[Flap 金库 UI 推送] ${error.message}`),
+    run: async () => { if (!isShuttingDown) await deliverVaultUiChanges(snapshot); } });
+  const vaultUiEnrichmentJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
+    onError: error => log(`[Flap 金库 UI 补查] ${error.message}`), run: async () => {
+      if (isShuttingDown) return;
+      const options = { rpc: (method, params) => bscRpcCall(method, params, { history: true }),
+        portal: CONFIG.registryMonitor.address, persist: () => saveRegistrySnapshot(snapshot),
+        fetchDeployment: fetchVaultFactoryDeployment,
+        onError: error => log(`[Flap 金库 UI 补查] ${error.message}`) };
+      await auditVaultUi(snapshot.vaultUiMonitor, options);
+      await enrichVaultUi(snapshot.vaultUiMonitor, options);
+      void vaultUiDeliveryJob.wake();
+    } });
   const registryDeliveryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap 金库注册推送] ${error.message}`), run: async () => {
       if (isShuttingDown) return;
@@ -7537,6 +7577,13 @@ async function startMonitor() {
     } });
   const receiveRegistryLog = event => {
     if (isShuttingDown) return;
+    if (CONFIG.registryMonitor.vaultUiEnabled && VAULT_UI_TOPICS.includes(String(event.topics?.[0]).toLowerCase())) {
+      try { removeVaultUiLog(snapshot.vaultUiMonitor, event, { portal: CONFIG.registryMonitor.address, persist: () => saveRegistrySnapshot(snapshot) }); }
+      catch (error) { log(`[Flap 金库 UI WSS] ${error.message}`); }
+      void registryJob.wake();
+      void vaultUiDeliveryJob.wake();
+      return;
+    }
     if (CONFIG.registryMonitor.confirmations > 0 && !event.removed) { void registryJob.wake(); return; }
     const record = ingestRegistryLog(snapshot.registryMonitor, event, {
       portal: CONFIG.registryMonitor.address, persist: () => saveRegistrySnapshot(snapshot) });
@@ -7576,6 +7623,10 @@ async function startMonitor() {
   if (CONFIG.registryMonitor.enabled && CONFIG.registryMonitor.pendingEnabled) registryPendingJob.start();
   if (CONFIG.registryMonitor.enabled) {
     registryJob.start(); registryHistoryJob.start(); registryDeliveryJob.start(); registryAuditJob.start();
+    if (CONFIG.registryMonitor.vaultUiEnabled) {
+      vaultUiDeliveryJob.start(); vaultUiEnrichmentJob.start();
+      log(`[Flap 金库 UI] 启用｜共享 WSS/HTTP ${CONFIG.registryMonitor.intervalMs}ms｜首次头块建立基线｜工厂后续代币上限 3`);
+    }
     log(`[Flap 金库注册] WSS 直接推送=${CONFIG.registryMonitor.wsEnabled && CONFIG.registryMonitor.confirmations === 0}｜额外确认块=${CONFIG.registryMonitor.confirmations}｜HTTP 补漏=${CONFIG.registryMonitor.intervalMs}ms`);
   }
   const registryFeed = CONFIG.registryMonitor.enabled && CONFIG.registryMonitor.wsEnabled ? createFactoryPoolWsFeed({
@@ -7600,7 +7651,7 @@ async function startMonitor() {
     earlyFeeds.stop(); registryFeed?.stop(); headFeed?.stop();
     await registryPendingFeed?.stop();
     await Promise.all([earlyChainJob.stop(), earlyHistoryJob.stop(), earlyFastJob.stop(), earlyFastAuditJob.stop(), registryJob.stop(), registryHistoryJob.stop(),
-      registryDeliveryJob.stop(), registryAuditJob.stop(), registryPendingJob.stop(), ...[...externalJobs.values()].map(job => job.stop())]);
+      registryDeliveryJob.stop(), registryAuditJob.stop(), registryPendingJob.stop(), vaultUiDeliveryJob.stop(), vaultUiEnrichmentJob.stop(), ...[...externalJobs.values()].map(job => job.stop())]);
     saveRegistrySnapshot(snapshot);
     if (earlyDeliveryPromise) await earlyDeliveryPromise;
     await Promise.allSettled([...earlySignalNameFlights]);

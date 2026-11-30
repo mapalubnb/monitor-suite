@@ -656,6 +656,7 @@ if [ -f "$SNAP" ]; then
     const visibleFactories=visibleFactoryItems.length;
     const enabledVisibleFactories=visibleFactoryItems.filter(v=>v&&v.enabled).length;
     const registry=s.registryMonitor||{};
+    const vaultUi=runtime.vaultUi||{};
     const integrityCatalog=Object.keys(ci.catalog||{}).length;
     const integrityAssets=Object.keys(ci.trackedAssets||{}).length;
     const integrityWss=ci.wssHealth?.contracts||{};
@@ -703,6 +704,8 @@ if [ -f "$SNAP" ]; then
     if(wssEnabled&&backfillCode==='failed') health.push(warn('Factory 启动补扫受限'));
     if(registry.lastError) health.push(warn('金库注册实时查询异常'));
     if(registry.historyError) health.push(warn('金库注册历史补扫受限'));
+    if(vaultUi.error) health.push(warn('金库 UI 监控或补查异常'));
+    if(vaultUi.enabled&&vaultUi.lag>50) health.push(warn('金库 UI 扫描延迟 '+vaultUi.lag+' 块'));
     if(ci.lastError) health.push(warn('合约完整性检测异常'));
     if(ci.latestBlock&&ci.httpRealtimeLastBlock&&ci.latestBlock-ci.httpRealtimeLastBlock>50) health.push(warn('合约事件实时扫描延迟 '+(ci.latestBlock-ci.httpRealtimeLastBlock)+' 块'));
     if(es.latestBlock&&es.realtimeCursor&&es.latestBlock-es.realtimeCursor>50) health.push(warn('提前信号实时扫描延迟 '+(es.latestBlock-es.realtimeCursor)+' 块'));
@@ -774,6 +777,10 @@ if [ -f "$SNAP" ]; then
     error('实时查询异常',registry.lastError);error('历史查询异常',registry.historyError);
     console.log('已知链上金库：'+knownVaults.length+' 个');
     for(const addr of knownVaults)console.log(mdLink(short(addr),'https://bscscan.com/address/'+addr)+' · '+vaultLink(addr));
+
+    console.log('金库 UI 模块：'+(vaultUi.enabled?'启用':'未启用')+' · 工厂 '+(vaultUi.factories||0)+' · 游标 '+(vaultUi.lastBlock??'未建立')+' · 延迟 '+(vaultUi.lag||0)+' 块');
+    console.log('UI 待发：'+(vaultUi.pending||0)+' · 历史补查 '+(vaultUi.historyPending||0)+' · 扫描 '+fmtTime(vaultUi.lastScanAt));
+    error('金库 UI',vaultUi.error);
 
     section('05｜🛡️ 合约完整性');
     const integrityLag=Math.max(0,(ci.latestBlock||0)-(ci.httpRealtimeLastBlock||ci.latestBlock||0));
