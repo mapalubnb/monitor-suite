@@ -66,6 +66,7 @@ import {
 } from "./factory-pool-monitor.mjs";
 import {
   CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS,
+  contractIntegrityFactoryAddresses,
   acknowledgeContractIntegrityChanges,
   buildContractIntegrityContent,
   readyContractIntegrityChanges,
@@ -7944,16 +7945,17 @@ async function startMonitor() {
     const integrityFactoryTopicSet = new Set(CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS);
     const factoryPoolWsFeed = createFactoryPoolWsFeed({
       urls: CONFIG.factoryPoolMonitor.wsUrls,
-      proxy: CONFIG.factoryPoolMonitor.proxy,
+      proxy: CONFIG.contractIntegrityMonitor.enabled
+        ? contractIntegrityFactoryAddresses(CONFIG.factoryPoolMonitor.proxy) : CONFIG.factoryPoolMonitor.proxy,
       topics: factoryPoolTopics,
       onEvent: event => {
         const topic0 = String(event?.topics?.[0] || "").toLowerCase();
-        if (factoryPoolTopicSet.has(topic0)) void factoryPoolEventQueue.enqueue(event, "factory-wss");
+        if (String(event.address).toLowerCase() === CONFIG.factoryPoolMonitor.proxy.toLowerCase() && factoryPoolTopicSet.has(topic0)) void factoryPoolEventQueue.enqueue(event, "factory-wss");
         if (CONFIG.contractIntegrityMonitor.enabled && integrityFactoryTopicSet.has(topic0)) void processContractIntegrityEvent(event, "factory-wss");
       },
       onRemoved: event => {
         const topic = String(event?.topics?.[0] || "").toLowerCase();
-        if (factoryPoolTopicSet.has(topic)) void factoryPoolEventQueue.enqueue(event, "factory-wss");
+        if (String(event.address).toLowerCase() === CONFIG.factoryPoolMonitor.proxy.toLowerCase() && factoryPoolTopicSet.has(topic)) void factoryPoolEventQueue.enqueue(event, "factory-wss");
         if (CONFIG.contractIntegrityMonitor.enabled && integrityFactoryTopicSet.has(topic)) void processContractIntegrityEvent(event, "factory-wss");
       },
       onStatus: health => recordFactoryPoolWsHealth(factoryPoolState, health),

@@ -5,6 +5,7 @@ import { buildVaultFactoryLaunchUrl } from "./vault-links.mjs";
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 
 import { PROXY_ADMINS } from "./early-signal-catalog.mjs";
+import { DIRECT_LAUNCH_PORTAL, CURVE_AUTH_PORTALS } from './portal-role-catalog.mjs';
 import { VAULT_PORTAL_ADDRESS, GRANT_REVOKER_ROLE, ROLE_ADMIN_CHANGED, GRANT_REVOKED, GRANT_USED,
   PORTAL_MODULE_GETTERS, decodePortalPermissionEvent, permissionEventLines, portalRoleName } from './vault-portal-v116.mjs';
 
@@ -33,6 +34,10 @@ export const CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS = Object.freeze([
 
 const ROLE_GRANTED_TOPIC = CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[3];
 const ROLE_REVOKED_TOPIC = CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[4];
+const DIRECT_PORTAL_ROLE_TOPICS = new Set([ROLE_GRANTED_TOPIC, ROLE_REVOKED_TOPIC, ROLE_ADMIN_CHANGED]);
+export function contractIntegrityFactoryAddresses(factory = FLAP_CORE_CONTRACTS.factory) {
+  return [...new Set([factory, ...CURVE_AUTH_PORTALS].map(normalizeAddress).filter(Boolean))];
+}
 const UPGRADED_TOPIC = CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[0];
 const ADMIN_CHANGED_TOPIC = CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[1];
 const BEACON_UPGRADED_TOPIC = CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[2];
@@ -261,6 +266,7 @@ function staticCatalog() {
       address, label: "Flap 升级 ProxyAdmin", kind: "proxy-admin", proxy: false, source: "builtin", verified: true,
     }])),
     [FLAP_CORE_CONTRACTS.factory]: { address: FLAP_CORE_CONTRACTS.factory, label: "Flap Factory", kind: "factory", proxy: true, source: "builtin", verified: true },
+    [DIRECT_LAUNCH_PORTAL]: { address: DIRECT_LAUNCH_PORTAL, label: 'Flap Direct Launch Portal', kind: 'roleEvents', proxy: false, source: 'builtin', verified: true },
     [FLAP_CORE_CONTRACTS.swapRegistry]: { address: FLAP_CORE_CONTRACTS.swapRegistry, label: "Flap SwapRegistry", kind: "swapRegistry", proxy: true, source: "builtin", verified: true },
     [FLAP_CORE_CONTRACTS.vaultPortal]: { address: FLAP_CORE_CONTRACTS.vaultPortal, label: "Flap Vault Portal", kind: "vaultPortal", proxy: true, source: "builtin", verified: true },
     [FLAP_CORE_CONTRACTS.defaultVaultFactory]: { address: FLAP_CORE_CONTRACTS.defaultVaultFactory, label: "Flap 默认 Vault Factory", kind: "vaultFactory", proxy: false, source: "builtin", verified: true },
@@ -447,7 +453,7 @@ export async function runContractIntegrityStateScan({
   state.latestBlock = Math.max(state.latestBlock || 0, scanBlock);
   const blockTag = numberToHex(scanBlock);
   const scanBatch = calls => runBatch(rpcBatch, calls, beforeBatch ? 8 : 80, beforeBatch);
-  const entries = Object.values(state.catalog).filter(entry => (
+  const entries = Object.values(state.catalog).filter(entry => entry.kind !== 'roleEvents' && (
     excludeCore ? !["factory", "swapRegistry", "vaultPortal"].includes(entry.kind)
       : extended || (isVerifiedCatalogEntry(entry) && ["factory", "swapRegistry", "vaultPortal"].includes(entry.kind))
   ));
@@ -506,6 +512,7 @@ export async function runContractIntegrityStateScan({
 
   const codeTargets = new Set();
   for (const entry of Object.values(state.catalog)) {
+    if (entry.kind === 'roleEvents') continue;
     if (forceCodeAudit || !state.contracts[entry.address]?.codeHash || (extended && ['owner', 'ownerSafe', 'ownerManager'].includes(entry.kind))) codeTargets.add(entry.address);
   }
   for (const derived of newDerived) {
@@ -596,6 +603,12 @@ export function ingestContractIntegrityEvent(state, logEntry, source = "wss", { 
   if (state.pendingChanges.length >= 2000) throw new Error("合约通知积压达到上限，保留游标等待重试");
   const address = normalizeAddress(logEntry?.address);
   if (!address || !state.catalog[address]) return { processed: false, change: null };
+  // Newly covered Portal starts at the first observed head. WSS and history
+  // must obey the same boundary; persisted activation survives restarts.
+  if (address === DIRECT_LAUNCH_PORTAL && (!DIRECT_PORTAL_ROLE_TOPICS.has(String(logEntry.topics?.[0] || '').toLowerCase())
+    || hexToNumber(logEntry.blockNumber) < (state.directPortalRoleActivationBlock ?? Infinity))) {
+    return { processed: false, change: null };
+  }
   const key = eventKey(logEntry);
   if (logEntry.removed) {
     const record = state.recentEvents[key];
@@ -704,10 +717,12 @@ export function readyContractIntegrityChanges(state, now = Date.now()) {
 }
 
 export async function scanContractIntegrityEvents({ state, rpcCall, latestBlock = 0, maxBlocks = 2_000, realtime = false, suppressFactoryUpgrade = false, commit = operation => operation() } = {}) {
+  const head = latestBlock || hexToNumber(await rpcCall('eth_blockNumber', []));
+  if (head > 0) state.directPortalRoleActivationBlock ??= head;
   const cursorKey = realtime ? "httpRealtimeLastBlock" : "httpEventLastBlock";
-  if (realtime) recoverLiveCursor(state, {head: latestBlock || hexToNumber(await rpcCall('eth_blockNumber', [])), cursorKey});
+  if (realtime) recoverLiveCursor(state, {head, cursorKey});
   else activateHistoryGap(state, state, 'httpEventLastBlock', 'eventHistoryEndBlock');
-  const latest = Math.min(latestBlock || hexToNumber(await rpcCall("eth_blockNumber", [])), realtime ? Infinity : state.eventHistoryEndBlock ?? Infinity);
+  const latest = Math.min(head, realtime ? Infinity : state.eventHistoryEndBlock ?? Infinity);
   if (!state[cursorKey]) {
     if (!realtime) {
       state[cursorKey] = latest;
@@ -721,7 +736,7 @@ export async function scanContractIntegrityEvents({ state, rpcCall, latestBlock 
   const toBlock = Math.min(latest, state[cursorKey] + Math.max(1, maxBlocks));
   const otherAddresses = contractIntegritySubscriptionAddresses(state);
   const filters = [
-    { address: FLAP_CORE_CONTRACTS.factory, topics: [CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS], fromBlock: numberToHex(fromBlock), toBlock: numberToHex(toBlock) },
+    { address: contractIntegrityFactoryAddresses(), topics: [CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS], fromBlock: numberToHex(fromBlock), toBlock: numberToHex(toBlock) },
   ];
   if (otherAddresses.length > 0) filters.push({ address: otherAddresses, fromBlock: numberToHex(fromBlock), toBlock: numberToHex(toBlock) });
   const results = await Promise.all(filters.map(filter => rpcCall("eth_getLogs", [filter])));

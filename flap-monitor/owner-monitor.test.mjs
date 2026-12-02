@@ -10,6 +10,27 @@ import { createContractIntegrityState, runContractIntegrityStateScan, contractIn
 const word = n => BigInt(n).toString(16).padStart(64, '0');
 const addr = a => a.slice(2).padStart(64, '0');
 const factory = '0x8e097e40cd5fc5c32d4231a64b50e10e5dce9791';
+
+test('曲线授权关联账户只做观察：从头块启用、主动调用捕获、被动代币收款不升级身份', () => {
+  const account = '0xf5b0aa269ab661a06ee146e761aeed125f0c5d79';
+  assert.ok(observationAddresses().includes(account));
+  assert.ok(!watchedWallets().includes(account));
+  assert.equal(OWNER_CATALOG[account], undefined);
+  const state = createEarlySignalState();
+  establishObservationCoverage(state, {}, 100);
+  establishObservationCoverage(state, {}, 110);
+  assert.equal(state.observationCoverage[account], 100);
+  assert.match(JSON.stringify(earlyLogFilters(state)), new RegExp(account.slice(2)));
+  const receipt = { status: 1, blockNumber: 100, blockHash: '0x' + 'a'.repeat(64), transactionHash: '0x' + 'b'.repeat(64), logs: [] };
+  const transaction = { hash: receipt.transactionHash, blockHash: receipt.blockHash, blockNumber: 100, from: account,
+    to: factory, input: '0x59f0115e', value: '0' };
+  const results = observeAddressTransaction(receipt, transaction, state, {}, new Set(watchedWallets()));
+  assert.equal(results.length, 1);
+  assert.equal(results[0].observationOnly, true);
+  assert.match(results[0].detail, /不代表官方/);
+  assert.deepEqual(observeAddressTransaction({ ...receipt, blockNumber: 99 }, { ...transaction, blockNumber: 99 }, state, {}, new Set()), []);
+  assert.deepEqual(observeAddressTransaction(receipt, { ...transaction, from: factory, to: account, input: '0x', value: '0' }, state, {}, new Set()), []);
+});
 // Same ABI payload as Safe nonce 190 (0x7e6ff4...a4d3), without signatures.
 const batch = inner => '0x69cdc163' + [word(96), word(160), word(224), word(1), addr(factory), word(1), word(0), word(1), word(32), word((inner.length - 2) / 2), inner.slice(2).padEnd(Math.ceil((inner.length - 2) / 64) * 64, '0')].join('');
 

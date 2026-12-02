@@ -1,3 +1,4 @@
+import { curveAuthRoleName } from './portal-role-catalog.mjs';
 // VaultPortal 1.16.0 verified ABI (BNB implementation 0x184a...9c1c).
 // Role identifiers are scoped to this Portal; selectors alone do not establish identity.
 export const VAULT_PORTAL_ADDRESS = '0x90497450f2a706f1951b5bdda52b4e5d16f34c06';
@@ -15,7 +16,7 @@ const roles = {
   '0x7edcee67725a77bfa311b39349d7e96df9b23fbdbdcb328dfc17d77926920c13': '金库管理员（VAULT_ADMIN_ROLE）',
 };
 export function portalRoleName(role, address = VAULT_PORTAL_ADDRESS) {
-  return String(address).toLowerCase() === VAULT_PORTAL_ADDRESS ? roles[String(role).toLowerCase()] || role : role;
+  return String(address).toLowerCase() === VAULT_PORTAL_ADDRESS ? roles[String(role).toLowerCase()] || role : curveAuthRoleName(role, address);
 }
 
 export const PORTAL_MODULE_GETTERS = [

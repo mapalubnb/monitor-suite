@@ -34,6 +34,9 @@ export const OBSERVATION_WALLETS = [...Object.keys(OWNER_CATALOG),
   "0x24160Dfca52F12017338932DEcE5c85c4F971aeB",
   // 2026-11-04: receives bulk asset transfers from 0x81459...; custody/identity unverified.
   "0x897168c207f09c7c2d084c5e2e2cfcb236e346ef",
+  // 2026-12-02: Safe 0x1f96... nonce 112 proposes CURVE_AUTH_SIGNER_ROLE on
+  // both Portals. Observation only; not a Safe owner or trusted execution wallet.
+  "0xf5b0aa269ab661a06ee146e761aeed125f0c5d79",
 ];
 export function observationAddresses(config = {}) {
   return [...new Set([...(config.observationWallets ?? OBSERVATION_WALLETS),

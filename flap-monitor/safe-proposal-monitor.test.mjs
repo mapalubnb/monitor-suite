@@ -36,6 +36,32 @@ const SAFE_TX_HASH = `0x${"97".repeat(32)}`;
 const AWDH = JSON.parse(readFileSync(new URL("./fixtures/safe-awdh-proposal.json", import.meta.url), "utf8"));
 const MULTISEND = "0x9641d764fc13c8b624c04430c7356c1c7c8102e2";
 
+test('nonce 112 两个 Portal 授权均解析为具名角色，非 CALL 与畸形参数不误判', () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/safe-curve-auth-112.json', import.meta.url), 'utf8'));
+  const actions = extractFlapProposalActions(fixture.transaction, { includeOperations: true });
+  assert.equal(actions.length, 2);
+  assert.deepEqual(actions.map(a => a.to), ['0x000042108465206185a077edc3f3fd2b49060000', FACTORY]);
+  for (const action of actions) {
+    assert.equal(action.kind, 'role');
+    assert.equal(action.granted, true);
+    assert.equal(action.account, '0xf5b0aa269ab661a06ee146e761aeed125f0c5d79');
+    assert.match(action.roleName, /CURVE_AUTH_SIGNER_ROLE/);
+    assert.match(describeOperationalAction(action), /曲线授权签名角色/);
+    const tx = { to: action.to, data: action.rawData, operation: 0 };
+    for (const invalid of [{ ...tx, operation: 1 }, { ...tx, data: tx.data + '00' },
+      { ...tx, data: tx.data.slice(0, 74) + '1'.repeat(64) }]) {
+      assert.equal(extractFlapProposalActions(invalid, { includeOperations: true })[0].kind, 'unknown');
+    }
+    const revoke = extractFlapProposalActions({ ...tx, data: '0xd547741f' + tx.data.slice(10) }, { includeOperations: true })[0];
+    assert.equal(revoke.kind, 'role');
+    assert.equal(revoke.granted, false);
+  }
+  assert.deepEqual(extractFlapEnableTargets(fixture.transaction), []);
+  const card = buildSafeProposalContent([{ ...fixture, actions, type: 'pending', confirmations: 1, required: 3 }]);
+  assert.equal((card.match(/曲线授权签名角色/g) || []).length, 2);
+  assert.doesNotMatch(card, /未解析调用|未覆盖的 Factory/);
+});
+
 test('Safe amounts use exact native and token units, including tiny and large values', () => {
   assert.equal(formatOperationalAmount('5000000000000000000', 18), '5');
   assert.equal(formatOperationalAmount('1', 18), '0.000000000000000001');

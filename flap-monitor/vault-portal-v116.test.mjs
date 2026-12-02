@@ -7,6 +7,9 @@ import { createContractIntegrityState, ingestContractIntegrityEvent, buildContra
   runContractIntegrityStateScan } from './contract-integrity-monitor.mjs';
 import { decodeOperationalCall, describeOperationalAction } from './operational-call-codec.mjs';
 import { extractFlapProposalActions } from './safe-proposal-monitor.mjs';
+import { DIRECT_LAUNCH_PORTAL, CURVE_AUTH_PORTALS, CURVE_AUTH_SIGNER_ROLE } from './portal-role-catalog.mjs';
+import { portalRoleName } from './vault-portal-v116.mjs';
+import { scanContractIntegrityEvents, contractIntegrityFactoryAddresses, contractIntegritySubscriptionAddresses } from './contract-integrity-monitor.mjs';
 
 const addr = n => '0x' + n.repeat(40);
 const word = a => '0x' + a.slice(2).padStart(64, '0');
@@ -20,6 +23,64 @@ const log = (topics, index = 179, extras = {}) => ({ address: portal, topics, da
 const roleLog = log([ROLE_ADMIN_CHANGED, role, zero, auditor]);
 const grantLog = log([GRANT_USED, role, word(addr('1')), word(addr('2'))], 180);
 const auditLog = log([auditTopic, word(addr('3')), word(addr('1'))], 181);
+
+test('曲线签名角色名称只用于已核验的两个 Portal', () => {
+  for (const address of CURVE_AUTH_PORTALS) {
+    assert.match(portalRoleName(CURVE_AUTH_SIGNER_ROLE, address), /CURVE_AUTH_SIGNER_ROLE/);
+    assert.match(portalRoleName(zero, address), /DEFAULT_ADMIN_ROLE/);
+    assert.equal(portalRoleName(role, address), role);
+  }
+  assert.equal(portalRoleName(CURVE_AUTH_SIGNER_ROLE, portal), CURVE_AUTH_SIGNER_ROLE);
+  assert.equal(portalRoleName(CURVE_AUTH_SIGNER_ROLE, addr('1')), CURVE_AUTH_SIGNER_ROLE);
+});
+
+test('Direct Portal 角色覆盖不新增状态 getter 或字节码轮询', async () => {
+  const calls = [];
+  await runContractIntegrityStateScan({ state: createContractIntegrityState(), extended: true, forceCodeAudit: true,
+    rpcCall: async method => method === 'eth_chainId' ? '0x38' : '0x100',
+    rpcBatch: async batch => { calls.push(...batch); return batch.map(() => '0x'); },
+  });
+  assert.ok(calls.length > 0);
+  assert.ok(!calls.some(call => JSON.stringify(call.params).includes(DIRECT_LAUNCH_PORTAL)));
+});
+
+test('双 Portal 授予撤销和角色管理事件去重、重启与重组；新范围不回放旧历史', async () => {
+  const state = createContractIntegrityState();
+  const head = 126218746;
+  state.httpRealtimeLastBlock = head - 1;
+  state.httpEventLastBlock = 10;
+  state.eventHistoryEndBlock = 20;
+  const events = CURVE_AUTH_PORTALS.flatMap((address, i) => [
+    log(['0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d', CURVE_AUTH_SIGNER_ROLE, word(addr('1')), word(addr('2'))], 100 + i * 3, { address }),
+    log(['0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b', CURVE_AUTH_SIGNER_ROLE, word(addr('1')), word(addr('2'))], 101 + i * 3, { address }),
+    log([ROLE_ADMIN_CHANGED, CURVE_AUTH_SIGNER_ROLE, zero, role], 102 + i * 3, { address }),
+  ]);
+  const direct = events.find(e => e.address === DIRECT_LAUNCH_PORTAL);
+  assert.equal(ingestContractIntegrityEvent(state, direct).change, null); // no activation yet
+  const filters = [];
+  await scanContractIntegrityEvents({ state, latestBlock: head, realtime: true, rpcCall: async (method, params) => {
+    assert.equal(method, 'eth_getLogs'); filters.push(params[0]);
+    return params[0].topics ? events : [];
+  } });
+  assert.equal(filters.length, 2); // reuse existing two requests, no extra role poll
+  assert.deepEqual(filters[0].address, contractIntegrityFactoryAddresses());
+  assert.ok(filters[0].topics[0].includes(ROLE_ADMIN_CHANGED));
+  assert.ok(!contractIntegritySubscriptionAddresses(state).includes(DIRECT_LAUNCH_PORTAL)); // no full-log subscription
+  assert.equal(state.directPortalRoleActivationBlock, head);
+  assert.equal(state.httpEventLastBlock, 10);
+  assert.equal(state.eventHistoryEndBlock, 20);
+  assert.equal(state.pendingChanges.length, 6);
+  assert.match(buildContractIntegrityContent(state.pendingChanges, state), /CURVE_AUTH_SIGNER_ROLE/);
+  const restored = migrateContractIntegrityState(JSON.parse(JSON.stringify(state)));
+  for (const e of events) assert.equal(ingestContractIntegrityEvent(restored, e, 'wss').duplicate, true);
+  assert.equal(ingestContractIntegrityEvent(restored, { ...direct, blockNumber: '0x' + (head - 1).toString(16), logIndex: '0x1' }).change, null);
+  assert.equal(ingestContractIntegrityEvent(restored, { ...direct, topics: [auditTopic] }).change, null);
+  assert.equal(ingestContractIntegrityEvent(restored, { ...direct, removed: true }).change.type, 'reorg');
+  const newFork = { ...direct, blockHash: '0x' + 'b'.repeat(64) };
+  assert.equal(ingestContractIntegrityEvent(restored, newFork).change.permission.granted, true);
+  await scanContractIntegrityEvents({ state: restored, latestBlock: head + 10, realtime: true, rpcCall: async () => [] });
+  assert.equal(restored.directPortalRoleActivationBlock, head);
+});
 
 test('真实角色迁移事件解码、持久化、双通道去重和角色基线一致', () => {
   const state = createContractIntegrityState();

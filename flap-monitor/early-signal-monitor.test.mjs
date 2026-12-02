@@ -67,8 +67,8 @@ test('重组使归档中的孤块公共池事件失效并保留原证据', () =>
 
 const coverageFixture = JSON.parse(readFileSync(new URL('./fixtures/address-coverage-20261017.json', import.meta.url)));
 test('关联覆盖：所有者与资金观察地址有效，真实 Safe 调拨不提升官方准备状态', () => {
-  assert.equal(new Set(OBSERVATION_WALLETS.map(x => x.toLowerCase())).size, 25);
-  assert.equal(observationAddresses().length, 27);
+  assert.equal(new Set(OBSERVATION_WALLETS.map(x => x.toLowerCase())).size, 26);
+  assert.equal(observationAddresses().length, 28);
   const sample = coverageFixture.samples[0], state = createEarlySignalState();
   const originalCursor = state.cursor;
   establishObservationCoverage(state, {}, Number(sample.receipt.blockNumber));

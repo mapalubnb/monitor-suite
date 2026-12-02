@@ -486,7 +486,7 @@ test("HTTP event fallback advances a compact cursor and preserves pending alerts
     if (method === "eth_blockNumber") return `0x${latest.toString(16)}`;
     if (method === "eth_getLogs") {
       const filter = params[0];
-      if (filter.address !== FLAP_CORE_CONTRACTS.factory) return [];
+        if (!Array.isArray(filter.address) || !filter.address.includes(FLAP_CORE_CONTRACTS.factory)) return [];
       return [{
         address: FLAP_CORE_CONTRACTS.factory,
         topics: [CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[1]],

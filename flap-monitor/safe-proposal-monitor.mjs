@@ -184,6 +184,7 @@ export function extractFlapProposalActions(transaction, { factoryAddress = FLAP_
         if (body.length !== 128 || !quoteToken || !/^0{63}[01]$/.test(body.slice(64))) throw new Error("创建开关参数无效");
         return [{ ...base, kind: "creation", quoteToken, disabled: booleanFromWord(body.slice(64)) }];
       }
+      if (includeOperations && ['0x2f2ff15d', '0xd547741f'].includes(selector)) return [decodeOperationalCall(transaction, path)];
       return [{ ...base, kind: "unknown", quoteToken: "", reason: "未覆盖的 Factory 管理调用" }];
     } catch (error) {
       return [{ ...base, kind: "unknown", quoteToken: "", reason: error.message }];

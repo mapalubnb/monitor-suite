@@ -1,5 +1,15 @@
 # Monitor Suite 📡
 
+## 2026/12/2 曲线授权签名者观察与双 Portal 角色识别（Suite 1.12.120 / Flap 1.10.65）
+
+用户确认加入 0xf5b0aa269ab661a06ee146e761aeed125f0c5d79，仅纳入关联地址观察，不升为 Safe owner、核心执行钱包或官方资金归属。依据为升级 Safe 0x1f96bc88f0794060433be5f3ec9159a9c4f08a3b nonce 112，向旧 Portal 0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0 与 Direct Launch Portal 0x000042108465206185a077edc3f3fd2b49060000 提议授予 CURVE_AUTH_SIGNER_ROLE；加入观察不代表提案已执行。该角色用于签名报价币曲线授权，不等于管理员、升级或提币权限。
+
+修复旧 Factory 专用分支遮蔽 grantRole/revokeRole 的解析问题，严格保留 CALL 和参数长度检查。角色名称仅绑定已核验的两个 Portal；Safe 卡片包含目标合约、角色与完整账户地址。新角色名称也进入原 AI 证据描述，AI 触发、模型、200 字、绿色和其他 AI 关闭规则不变，不重新分析历史提案。
+
+Direct Portal 仅补充 RoleGranted、RoleRevoked、RoleAdminChanged 事件，复用 Factory 的原 HTTP 日志请求与 WSS 订阅（扩展地址数组），不订阅全量发币事件、不增加连接或定时器。原 Factory 事件入口按地址隔离；现有 HTTP/WSS 去重、重组、重试和通知通道沿用。新增角色覆盖持久化启用头块，账户观察沿原独立覆盖基线；不移动历史终点或放弃范围、不回放旧历史。角色事件覆盖从启用块开始，启用前的现有成员不作完整枚举；不新增所有发币交易的离线签名使用扫描。
+
+修改 early-signal-catalog、safe-proposal-monitor、operational-call-codec、vault-portal-v116、新增 portal-role-catalog、contract-integrity-monitor、monitor 接线及回归/nonce 112 样例；版本和本文同步更新。风险为新增账户真实活动及角色事件带来少量业务负载；原每轮预算、频率和降噪不变。无需环境配置变更，仅重启 Flap；部署前备份环境、状态与分片，先验证并推 GitHub 再快进服务器。专项 87/87、本地全量 972/972、语法及差异检查通过；上线验收另记。
+
 ## 2026/11/30 Flap 补扫恢复与候选容量修复（Suite 1.12.119 / Flap 1.10.64）
 
 修复 Factory 启动补扫 RPC 失败后仅依赖 WSS 重连重试的问题：持久化固定区间、已完成分块及下一块，沿原后台调度每次处理一个分块，失败 30 秒至 5 分钟退避并缩小分块，重启续扫，不跳过失败范围。实时扫描仍优先；不新增定时器、WSS 连接或订阅。fl-status 显示断点及重试时间。

@@ -75,7 +75,7 @@ export function decodeOperationalCall(transaction, path = "0") {
       return { ...base, kind: "cowPresign", orderUid, signed: w[1].endsWith("1") };
     }
     if (["0x99a88ec4", "0x9623609d"].includes(selector)) return { ...base, kind: "upgrade", proxy: abiAddress(w[0]), implementation: abiAddress(w[1]) };
-    if (["0x2f2ff15d", "0xd547741f"].includes(selector) && w.length === 2) return { ...base, kind: "role", role: `0x${w[0]}`, account: abiAddress(w[1]), granted: selector === "0x2f2ff15d" };
+    if (["0x2f2ff15d", "0xd547741f"].includes(selector) && w.length === 2) return { ...base, kind: "role", role: `0x${w[0]}`, roleName: portalRoleName(`0x${w[0]}`, to), account: abiAddress(w[1]), granted: selector === "0x2f2ff15d" };
     if (selector === "0xf2fde38b" && w.length === 1) return { ...base, kind: "ownership", account: abiAddress(w[0]) };
     if (selector === "0x610b5925" && w.length === 1) return { ...base, kind: "module", enabled: true, module: abiAddress(w[0]) };
     if (selector === "0xe009cfde" && w.length === 2) return { ...base, kind: "module", enabled: false, module: abiAddress(w[1]) };
@@ -149,7 +149,7 @@ export function describeOperationalAction(a, metadata = {}, { formatOwner = owne
     positionTransfer: `LP NFT ${a.asset} #${a.tokenId} → ${a.recipient}`,
     cowPresign: `CoW 订单${a.signed ? "预签名" : "撤销预签名"}：${a.orderUid}`,
     upgrade: `合约升级 ${a.proxy} → ${a.implementation}`,
-    role: `${a.granted ? "授予" : "撤销"}角色：${portalRoleName(a.role, a.to)}\n角色标识：${a.role}\n账户：${addressLink(a.account)}`,
+    role: `${a.granted ? "授予" : "撤销"}角色：${portalRoleName(a.role, a.to)}\n角色标识：${a.role}\n合约：${addressLink(a.to)}\n账户：${addressLink(a.account)}`,
     grantRoleAdmin: `🔑 角色管理权限迁移\n角色：${portalRoleName(a.role, a.to)}\n新管理角色：${portalRoleName(a.newAdmin, a.to)}\n仅改变管理关系，不直接授予账户权限。`,
     grantRevoke: `🚫 撤销未使用的审计授权\n授权摘要：${a.digest}\n不删除已上链的审计报告。`,
     grantQuery: `🔎 查询审计授权使用状态\n授权摘要：${a.digest}\n只读查询，不改变链上权限。`,
