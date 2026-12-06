@@ -4806,9 +4806,9 @@ async function sendRoundVaultFactoryChange({ snapshot, roundVaultFactoryEntries,
   if (!roundVaultFactoryEntries?.length) return { sent: false, changed: false };
   const { map: currentVFMap, conflicts } = mergeRoundVaultFactoryMaps(roundVaultFactoryEntries);
   const oldVFMap = snapshot.vaultFactories || {};
-  if (!snapshot.mechanismFactoryParserVersion && roundVaultFactoryEntries.some(e => e.parserVersion === 4)) {
+  if (!snapshot.mechanismFactoryParserVersion && roundVaultFactoryEntries.some(e => [4, ASSET_ANALYSIS_SCHEMA_VERSION].includes(e.parserVersion))) {
     snapshot.vaultFactories = currentVFMap;
-    snapshot.mechanismFactoryParserVersion = 4;
+    snapshot.mechanismFactoryParserVersion = ASSET_ANALYSIS_SCHEMA_VERSION;
     saveSnapshotFn(snapshot);
     log('[机制模板] 新解析器完整工厂基线已建立，不补发历史配置');
     return { sent: false, changed: true, initialized: true };

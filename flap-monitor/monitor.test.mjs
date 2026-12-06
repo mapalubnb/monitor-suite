@@ -4410,13 +4410,16 @@ test('真实机制模板配置覆盖22项和第二页长说明，排序不误报
 
 
 test('工厂解析器迁移静默保存完整基线，随后新增仍即时提醒', async () => {
+  for (const parserVersion of [4, __testables.ASSET_ANALYSIS_SCHEMA_VERSION]) {
   const factory = '0x1111111111111111111111111111111111111111';
-  const snapshot = { vaultFactories: {} }; let sends = 0, saves = 0;
-  const options = { snapshot, roundVaultFactoryEntries: [{ url: 'https://flap.sh/bnb/CAstore', parserVersion: 4, map: { [factory]: { factory, name: 'Existing' } } }], sendCardFn: async () => { sends++; return 'id'; }, saveSnapshotFn: () => { saves++; }, appendHistoryFn: () => {} };
+  const snapshot = { vaultFactories: { old: { factory: 'old', name: '旧解析基线' } } }; let sends = 0, saves = 0;
+  const options = { snapshot, roundVaultFactoryEntries: [{ url: 'https://flap.sh/bnb/CAstore', parserVersion, map: { [factory]: { factory, name: 'Existing' } } }], sendCardFn: async () => { sends++; return 'id'; }, saveSnapshotFn: () => { saves++; }, appendHistoryFn: () => {} };
   assert.equal((await __testables.sendRoundVaultFactoryChange(options)).initialized, true);
   assert.equal(sends, 0); assert.equal(saves, 1);
+  assert.equal(snapshot.mechanismFactoryParserVersion, __testables.ASSET_ANALYSIS_SCHEMA_VERSION);
   const added = '0x2222222222222222222222222222222222222222';
   options.roundVaultFactoryEntries[0].map[added] = { factory: added, name: 'New' };
   assert.equal((await __testables.sendRoundVaultFactoryChange(options)).sent, true);
   assert.equal(sends, 1);
+  }
 });
