@@ -19,6 +19,7 @@ import { poolOperationRelevance, migratePoolEvidence } from './pool-relevance.mj
 import { safeReceiptPayment, summarizeEarlyOperations } from './early-operation-summary.mjs';
 
 import { establishObservationCoverage, observeAddressTransaction } from './address-observation.mjs';
+import { classifyTransferNoise, isTransferNoise } from './transfer-noise.mjs';
 
 export const EARLY_SIGNAL_SCHEMA_VERSION = 2;
 const ZERO = "0x" + "0".repeat(40);
@@ -135,7 +136,7 @@ export function recoverEarlyTokenCapacity(state, nowMs = Date.now()) {
   const missing = new Map();
   for (const event of Object.values(state.events)) {
     const token = normalizeAddress(event.token);
-    if (!token || BASE_ASSETS.has(token) || state.tokens[token] || event.observationOnly || event.revertedAt) continue;
+    if (!token || BASE_ASSETS.has(token) || state.tokens[token] || event.observationOnly || event.revertedAt || isTransferNoise(event)) continue;
     let reason = '';
     if (['transfer', 'approval'].includes(event.kind) && event.source === 'chain'
       && (wallets.has(lower(event.from)) || executors.has(lower(event.to)))) reason = '关联钱包资产流';
@@ -227,7 +228,8 @@ export function decodeEarlyReceipt(receipt, state, { config = {}, nowMs = Date.n
   const executors = new Set((config.wallets || EXECUTION_WALLETS).map(lower));
   const feeSafe = FEE_SAFE;
   const txFrom = lower(transaction?.from || receipt.from);
-  const logs = [...(receipt.logs || [])].sort((a, b) => Number(a.logIndex) - Number(b.logIndex));
+  const noise = classifyTransferNoise(receipt, transaction, [...wallets, ...observationAddresses(config)], state);
+  const logs = [...(receipt.logs || [])].filter(l => !noise.has(l)).sort((a, b) => Number(a.logIndex) - Number(b.logIndex));
   const related = wallets.has(txFrom) || logs.some(l => lower(l.topics?.[0]) === TOPICS.Transfer
     && wallets.has(addressTopic(l.topics[1])));
   // A public pair with a known quote asset must never promote its other token.
@@ -240,13 +242,21 @@ export function decodeEarlyReceipt(receipt, state, { config = {}, nowMs = Date.n
       logIndex: Number(log.logIndex || 0),
       blockHash: lower(log.blockHash || receipt.blockHash), transactionHash: lower(receipt.transactionHash),
       source: "chain", chainId: 56, provisional: true };
-    if (emit(state, e, options)) emitted.push(e);
+    if (event.kind === 'transferNoise') emit(state, { ...e, notificationDisposition: 'silent' }, { ...options, silent: true });
+    else if (emit(state, e, options)) emitted.push(e);
   };
   for (const event of observeAddressTransaction(receipt, transaction, state, config, wallets)) {
     add({ blockNumber: receipt.blockNumber, blockHash: receipt.blockHash, transactionHash: receipt.transactionHash, logIndex: event.observationLogIndex ?? -1 }, event);
   }
   // Failed transactions can be observed, but none of their attempted effects are successful events.
   if (Number(receipt.status) === 0) return emitted;
+  for (const [l, reason] of noise) {
+    const from = addressTopic(l.topics[1]), to = addressTopic(l.topics[2]);
+    if (!wallets.has(from) && !wallets.has(to)) continue;
+    add(l, { kind: 'transferNoise', token: lower(l.address), from, to, amount: BigInt(l.data).toString(),
+      reason, transactionFrom: txFrom, transactionTo: lower(transaction?.to || receipt.to),
+      receiptLogCount: receipt.logs.length, raw: l });
+  }
   const cowTrades = decodeCowTrades(logs, wallets, state.orders);
   const cowTransfers = matchCowTransfers(logs, cowTrades, TOPICS.Transfer);
   for (const { log, ...trade } of cowTrades) {

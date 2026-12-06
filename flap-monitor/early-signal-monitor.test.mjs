@@ -1,5 +1,6 @@
 import './safe-4337.test.mjs';
 import test from "node:test";
+import { classifyTransferNoise, POISON_TRANSFER_TOKENS } from './transfer-noise.mjs';
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -920,4 +921,54 @@ test('early log scan caps all filters to available height and catches tail witho
   logHead = 103;
   await assert.rejects(scanEarlyChain(state, config, rpc, nowMs + 2000), /head lag/);
   assert.equal(state.realtimeCursor, 105);
+});
+
+const poisonWallet = '0x81459cd6b1bdf55d01a824350a79a0c201530992';
+const poisonLookalike = '0x89712e9060ae63e33eb571ae8da468c743b646ef';
+function poisonSample(token, count = 100) {
+ const logs = Array.from({length: count}, (_, i) => ({address: token, topics: [TOPICS.Transfer,
+ '0x'+(i===0?poisonWallet.slice(2):BigInt(i).toString(16)).padStart(64,'0'),
+ '0x'+poisonLookalike.slice(2).padStart(64,'0')], data:'0x'+(300000n*10n**18n).toString(16).padStart(64,'0'),logIndex:i}));
+ return {status:1,blockNumber:100,blockHash:'0x'+'a'.repeat(64),transactionHash:'0x'+'b'.repeat(64),
+ from:'0x'+'c'.repeat(40),to:token,logs};
+}
+test('两个已确认投毒资产只留审计，不通知、不新增候选；重启重放幂等', () => {
+ for(const token of POISON_TRANSFER_TOKENS){
+ const state=createEarlySignalState(), receipt=poisonSample(token);
+ assert.deepEqual(decodeEarlyReceipt(receipt,state),[]);
+ assert.equal(state.pendingChanges.length,0);assert.equal(state.tokens[token],undefined);
+ assert.equal(state.candidates[poisonLookalike],undefined);
+ assert.equal(Object.values(state.events).length,1);
+ assert.equal(Object.values(state.events)[0].reason,'confirmed-poison-token');
+ assert.deepEqual(decodeEarlyReceipt(receipt,state),[]);
+ assert.equal(Object.values(state.events).length,1);
+ }
+});
+test('新资产外部多发送方批量日志与仿冒收款地址同时命中才静默', () => {
+ const receipt=poisonSample('0x'+'d'.repeat(40)),state=createEarlySignalState();
+ assert.deepEqual(decodeEarlyReceipt(receipt,state),[]);
+ assert.equal(Object.values(state.events)[0].reason,'external-batch-lookalike-recipient');
+ assert.equal(state.tokens[receipt.to],undefined);
+});
+test('正常主动、代扣、Safe、DEX、已开放资产、缺失发起方及普通批量不误屏蔽', () => {
+ const token='0x'+'d'.repeat(40),known=[poisonWallet,...observationAddresses()];
+ const cases=[
+ r=>({...r,from:poisonWallet}),
+ r=>({...r,logs:r.logs.slice(0,1)}),
+ r=>({...r,logs:[...r.logs,{address:CORE_SAFES[0][0],topics:[TOPICS.ExecutionSuccess],data:'0x'}]}),
+ r=>({...r,to:DEX.v3Positions}),
+ r=>({...r,from:undefined}),
+ r=>({...r,logs:r.logs.map(l=>({...l,topics:[l.topics[0],l.topics[1],'0x'+'e'.repeat(40).padStart(64,'0')]}))}),
+ r=>({...r,logs:r.logs.map(l=>({...l,topics:[l.topics[0],r.logs[0].topics[1],l.topics[2]]}))}),
+ ];
+ for(const change of cases)assert.equal(classifyTransferNoise(change(poisonSample(token)),null,known,{}).size,0);
+ assert.equal(classifyTransferNoise(poisonSample(token),null,known,{tokens:{[token]:{effectiveEnabled:true}}}).size,0);
+ const state=createEarlySignalState(),single=poisonSample(token,1);
+ assert.equal(decodeEarlyReceipt(single,state).filter(e=>e.kind==='transfer').length,1);
+});
+test('投毒混合正常转账只静默投毒部分，其他金额和通知保留',()=>{
+ const bad=[...POISON_TRANSFER_TOKENS][0],good='0x'+'d'.repeat(40),r=poisonSample(bad,1);
+ r.logs.push({...r.logs[0],address:good,logIndex:1});const s=createEarlySignalState();
+ const events=decodeEarlyReceipt(r,s);assert.equal(events.length,1);assert.equal(events[0].token,good);
+ assert.equal(s.pendingChanges.length,1);assert.equal(Object.values(s.events).length,2);
 });

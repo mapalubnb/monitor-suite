@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { POISON_TRANSFER_TOKENS } from './transfer-noise.mjs';
 import assert from 'node:assert/strict';
 import { archiveRoutineEarlySignals, selectEarlyNotification, earlyNotificationPriority } from './early-signal-notifications.mjs';
 import { createEarlySignalState, decodeEarlyReceipt, buildEarlySignalContent as buildEarlyNotificationContent } from './early-signal-monitor.mjs';
@@ -161,4 +162,16 @@ test('compact operation amounts omit raw token integers but preserve status and 
   assert.doesNotMatch(buildEarlyNotificationContent([order], state), /原始.*数量|99999999|111|222/);
   const balance = event('nativeBalance', { address: TOKEN, deltaWei: '-1500000000000000000' });
   assert.match(buildEarlyNotificationContent([balance], state), /-1\.5 BNB/);
+});
+
+test('旧投毒待发在混合交易中独立静默，真实转账保持待发与历史记录',()=>{
+ const token=[...POISON_TRANSFER_TOKENS][0];const bad={id:'poison',transactionHash:'tx',kind:'transfer',token};
+ const good={id:'good',transactionHash:'tx',kind:'transfer',token:'0x'+'a'.repeat(40)};
+ const state={events:{poison:bad,good},pendingChanges:[bad,good],tokens:{}};
+ assert.equal(earlyNotificationPriority([bad],state,Date.now()),'silent');
+ assert.equal(earlyNotificationPriority([bad,good],state,Date.now()),'immediate');
+ assert.deepEqual(selectEarlyNotification(state).changes,[good]);
+ assert.equal(archiveRoutineEarlySignals(state).archived,1);
+ assert.equal(state.events.poison.notificationDisposition,'silent');
+ assert.deepEqual(state.pendingChanges,[good]);assert.equal(archiveRoutineEarlySignals(state).archived,0);
 });

@@ -1,6 +1,7 @@
 import { BASE_ASSETS } from './early-signal-catalog.mjs';
 import { cowGroupUid } from './cow-notifications.mjs';
 import { isPublicPoolEvent } from './public-pool-notifications.mjs';
+import { isTransferNoise } from './transfer-noise.mjs';
 
 const SMALL_DEBIT_WEI = 100_000_000_000_000n; // 0.0001 BNB; record silently; retain raw evidence.
 
@@ -22,6 +23,8 @@ export function nativeBalanceDelta(event) {
 // Default to immediate delivery. Unknown/old state is never evidence that an
 // operation is routine. No raw event is dropped by the notification policy.
 export function earlyNotificationPriority(events, state, nowMs) {
+  events = events.filter(e => !isTransferNoise(e));
+  if (!events.length) return 'silent';
   if (events.every(isPublicPoolEvent)) return 'public';
   if (cowGroupUid(events, state)) return 'cow';
   if (events.every(e => e.kind === 'nativeBalance')) {
@@ -58,8 +61,9 @@ export function archiveRoutineEarlySignals(state, nowMs = Date.now()) {
     changed = true;
   }
   const protectedIds = new Set(state.notificationDelivery?.ids || []);
-  const quiet = earlyTransactionGroups(state.pendingChanges || []).filter(group =>
-    !group.some(e => protectedIds.has(e.id)) && earlyNotificationPriority(group, state, nowMs) === 'silent').flat();
+  const poison = (state.pendingChanges || []).filter(e => isTransferNoise(e) && !protectedIds.has(e.id));
+  const quiet = [...poison, ...earlyTransactionGroups((state.pendingChanges || []).filter(e => !isTransferNoise(e))).filter(group =>
+    !group.some(e => protectedIds.has(e.id)) && earlyNotificationPriority(group, state, nowMs) === 'silent').flat()];
   if (quiet.length) {
     const ids = new Set(quiet.map(e => e.id));
     state.events ||= {};
@@ -74,7 +78,7 @@ export function archiveRoutineEarlySignals(state, nowMs = Date.now()) {
 }
 
 export function selectEarlyNotification(state, nowMs = Date.now(), heldIds = new Set()) {
-  const selected = earlyTransactionGroups((state.pendingChanges || []).filter(e => !heldIds.has(e.id)))
+  const selected = earlyTransactionGroups((state.pendingChanges || []).filter(e => !heldIds.has(e.id) && !isTransferNoise(e)))
     .filter(group => earlyNotificationPriority(group, state, nowMs) === 'immediate').slice(0, 8);
   if (!selected.length) return null;
   const title = selected.every(group => group.some(e => e.kind === 'liquidityRemoved')) ? 'Flap 流动性撤出提醒'
