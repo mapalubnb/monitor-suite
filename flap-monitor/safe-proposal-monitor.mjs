@@ -652,7 +652,7 @@ export async function runSafeProposalScan({
   maxSafesPerRun = Infinity,
   requestIntervalMs = 0,
   captureUnseenExecutions = false,
-  // Opt-in for the standalone Four.meme monitor; Flap keeps its existing policy.
+  // Production Flap/Four.meme opt in; the default preserves legacy callers.
   isolateExecutionFailures = false,
   executionBudgetMs = 3000,
   nowMs = Date.now(),

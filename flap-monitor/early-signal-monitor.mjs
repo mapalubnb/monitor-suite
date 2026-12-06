@@ -1095,7 +1095,7 @@ function prune(state, nowMs) {
     // Historical gaps must not pin every newer public-market record forever.
     const liveCursor = Math.max(state.cursor || 0, state.realtimeCursor || 0);
     const removable = entries.filter(([id, e]) => !protectedIds.has(id)
-      && (!e.blockNumber || e.blockNumber < (e.poolRelevance === 'public' ? liveCursor : state.cursor) - REORG_WINDOW));
+      && (!e.blockNumber || e.blockNumber < (e.poolRelevance === 'public' || state.historyPolicy?.enabled === false ? liveCursor : state.cursor) - REORG_WINDOW));
     for (const [id] of removable.slice(0, entries.length - MAX_EVENTS)) delete state.events[id];
   }
   for (const [uid, order] of Object.entries(state.orders)) if (nowMs - Date.parse(order.lastSeenAt) > 30 * DAY && !["open", "presignaturePending"].includes(order.status)) {
@@ -1107,10 +1107,21 @@ function prune(state, nowMs) {
     if (!state.orders[uid] && !pendingOrders.has(uid) && nowMs - Date.parse(record.lastUpdatedAt) > 30 * DAY) delete state.cowNotifications[uid];
   }
 }
+export function applyEarlyHistoryPolicy(state, config, nowMs = Date.now()) {
+  if (config.historyEnabled !== false || state.historyPolicy?.enabled === false) return false;
+  state.historyPolicy = { enabled: false, at: iso(nowMs), reason: '用户于 2026/12/6 停用钱包资金历史补扫，仅保留实时监控',
+    cursor: state.cursor, endBlock: state.historyEndBlock, previousHealth: structuredClone(state.health?.chain || {}) };
+  // Keep the unfinished cursor, gaps, old events and prior failure as evidence.
+  // Disabled is not a successful scan; never manufacture a success timestamp.
+  state.health ||= {};
+  state.health.chain = { ...state.health.chain, lastError: '', nextAttemptAtMs: 0, disabled: true };
+  return true;
+}
 export async function runEarlySignalScan({ state, config = {}, rpcBatch, fetchFn = globalThis.fetch, safeState, nowMs = Date.now() }) {
   if (!state || typeof rpcBatch !== "function") throw new Error("缺少提前监控状态或 RPC");
+  applyEarlyHistoryPolicy(state, config, nowMs);
   syncEarlyProposals(state, safeState, nowMs);
-  if (config.mode !== "external") await sourcePass(state, config.realtime ? "realtime" : "chain", async () => {
+  if (config.mode !== "external" && (config.realtime || config.historyEnabled !== false)) await sourcePass(state, config.realtime ? "realtime" : "chain", async () => {
     const started = Date.now(), methods = {};
     const measuredRpc = async (calls, options) => {
       const key = [...new Set(calls.map(c => c.method + (c.method === 'eth_getBlockByNumber' && c.params?.[1] === true ? ':full' : '')))].join(',');

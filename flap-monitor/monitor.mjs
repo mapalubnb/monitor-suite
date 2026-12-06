@@ -91,7 +91,7 @@ import {
 
 import { EXECUTION_WALLETS, RELATED_SAFES, OBSERVATION_WALLETS } from "./early-signal-catalog.mjs";
 import { reconcileOperationObservations } from './pending-operations.mjs';
-import { createEarlySignalState, loadEarlySignalState, saveEarlySignalState, runEarlySignalScan,
+import { createEarlySignalState, loadEarlySignalState, saveEarlySignalState, runEarlySignalScan, applyEarlyHistoryPolicy,
   earlyLogFilters, acknowledgeEarlySignals, formatEarlySignalAsset, buildEarlySignalContent } from "./early-signal-monitor.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -849,7 +849,7 @@ function emptyFlapChangeMeta() {
 /* ── 快照读写 ── */
 const CURRENT_SCHEMA_VERSION = 6;
 const CA_STORE_VAULT_SCHEMA_VERSION = 5;
-const ASSET_ANALYSIS_SCHEMA_VERSION = 4;
+const ASSET_ANALYSIS_SCHEMA_VERSION = 5;
 const METADATA_SCHEMA_FIELDS = Object.freeze([
   "creator", "description", "website", "telegram", "twitter", "github", "youtube", "debox", "buy",
   "name", "symbol", "image", "sell",
@@ -2834,14 +2834,18 @@ async function fetchRpcJson(url, payload, timeoutMs, signal, history = false, sc
     throw error;
   } finally { queueDeadline.dispose(); }
 }
+function selectLogRpcUrls({ history, configured = [], fallback = [], archive }) {
+  return [...new Set(history ? [archive, ...configured, ...fallback].filter(Boolean)
+    : configured.length ? configured : fallback)];
+}
 async function queryBscLogs(params, options) {
   const history = options.history === undefined ? bscRpcPreferenceKey("eth_getLogs", params) : options.history ? "eth_getLogs:history" : "eth_getLogs:realtime";
   const configured = CONFIG.rpcPools[history.endsWith(':history') ? 'history' : 'realtime'];
-  const urls = options.rpcUrls || (configured.length ? configured : IS_TEST_MODE ? CONFIG.bscRpcUrls : [...new Set([
-    ...(options.history && process.env.FLAP_FACTORY_ARCHIVE_RPC_URL ? [process.env.FLAP_FACTORY_ARCHIVE_RPC_URL] : []),
+  const urls = options.rpcUrls || selectLogRpcUrls({ history: history.endsWith(':history'), configured,
+    fallback: IS_TEST_MODE ? CONFIG.bscRpcUrls : [...new Set([
     ...(process.env.FLAP_LOG_RPC_URLS || "https://fast.bsc-rpc.com,https://bsc.publicnode.com").split(",").map(s => s.trim()).filter(Boolean),
     ...CONFIG.bscRpcUrls,
-  ])]);
+  ])], archive: process.env.FLAP_FACTORY_ARCHIVE_RPC_URL });
   const errors = [], availableHeads = [];
   let headLag = false;
   const timeoutMs = Math.max(4000, bscRpcTimeoutMs("eth_getLogs", params));
@@ -2852,9 +2856,9 @@ async function queryBscLogs(params, options) {
     const host = new URL(url).hostname;
     const hasAddress = Array.isArray(params[0]?.address) ? params[0].address.length > 0 : Boolean(params[0]?.address);
     const publicAddressRequired = (host === 'publicnode.com' || host.endsWith('.publicnode.com')) && new URL(url).pathname === '/';
-    // PublicNode explicitly rejects >10 addresses with HTTP 403. Route the whole
-    // filter elsewhere; never truncate it or quarantine valid single-address scans.
-    if (publicAddressRequired && Array.isArray(params[0]?.address) && params[0].address.length > 10) {
+    // Realtime keeps its existing routing. History may use complete sequential
+    // address batches; one failed batch rejects the entire window.
+    if (!history.endsWith(':history') && publicAddressRequired && Array.isArray(params[0]?.address) && params[0].address.length > 10) {
       errors.push(host + ': 公共节点最多支持 10 个合约地址，完整查询交备用节点');
       continue;
     }
@@ -2886,10 +2890,17 @@ async function queryBscLogs(params, options) {
         const head = cached && cached.head >= to && Date.now() - cached.at < 10_000 ? cached.head : await logNodeHead(url, timeoutMs);
         if (head < to) throw Object.assign(new Error(`节点尚未同步到查询高度 ${to}，当前 ${head}`), { availableHead: head });
       }
-      const json = await fetchRpcJson(url, { jsonrpc: "2.0", id: 1, method: "eth_getLogs", params }, timeoutMs, undefined, history.endsWith(':history'));
-      if (json?.error) throw new Error(json.error.message || "RPC error");
-      if (!Array.isArray(json?.result)) throw new Error("eth_getLogs 返回非数组");
-      const logs = dedupeBscLogs(json.result);
+      const addressChunks = publicAddressRequired && Array.isArray(params[0]?.address) && params[0].address.length > 10
+        ? Array.from({ length: Math.ceil(params[0].address.length / 10) }, (_, i) => params[0].address.slice(i * 10, i * 10 + 10)) : [null];
+      const results = [];
+      for (const addresses of addressChunks) {
+        const query = addresses ? [{ ...params[0], address: addresses }] : params;
+        const json = await fetchRpcJson(url, { jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: query }, timeoutMs, undefined, history.endsWith(':history'));
+        if (json?.error) throw new Error(json.error.message || "RPC error");
+        if (!Array.isArray(json?.result)) throw new Error("eth_getLogs 返回非数组");
+        results.push(...json.result);
+      }
+      const logs = dedupeBscLogs(results);
       updateBscRpcHealth(healthKey, index, Date.now() - startedAt);
       logRpcCooldowns.delete(key);
       if (logs.length) return logs;
@@ -2916,7 +2927,7 @@ async function queryBscLogs(params, options) {
         if (!(error.availableHead < to)) delete error.availableHead;
       }
       if (Number.isSafeInteger(error.availableHead)) availableHeads.push(error.availableHead);
-      const cooldown = lagging ? 500 : /403|401|archive|header not found|historical/i.test(error.message) ? 300_000 : 10_000;
+      const cooldown = lagging ? 500 : /403|401|archive|header not found|historical|only serves recent|last \d+ blocks/i.test(error.message) ? 300_000 : 10_000;
       if (!lagging) updateBscRpcHealth(healthKey, index, 0, true);
       // A head-specific refusal must not block another end within this bucket.
       if (!lagging || Number.isSafeInteger(error.availableHead)) logRpcCooldowns.set(key, { until: Date.now() + cooldown, message, availableHead: error.availableHead, headLag: lagging });
@@ -4497,6 +4508,27 @@ function extractVaultFactories(jsContent) {
   const importAliases = new Map();
   const moduleStarts = [...jsContent.slice(0, markerMatch.index).matchAll(/\d+:(?:function\([^)]*\)|\([^)]*\)=>)\{/g)];
   const varDeclStart = moduleStarts.at(-1)?.index ?? 0;
+  // Only accept literal bindings in this module's outer scope. Never execute
+  // downloaded JavaScript or borrow a same-named binding from another module.
+  const localLiterals = new Map();
+  const prefix = jsContent.slice(moduleStarts.length ? jsContent.indexOf('{', varDeclStart) + 1 : 0, markerMatch.index);
+  let nesting = 0, literalQuote = null, literalEscape = false;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix[i];
+    if (literalQuote) {
+      if (literalEscape) literalEscape = false;
+      else if (ch === '\\') literalEscape = true;
+      else if (ch === literalQuote) literalQuote = null;
+      continue;
+    }
+    if (!nesting && (i === 0 || /[;,]/.test(prefix[i - 1]))) {
+      const assignment = prefix.slice(i).match(/^\s*(?:(?:let|const|var)\s+)?([\w$]+)\s*=\s*(["'])([^"'\\]*)\2\s*(?=[,;])/);
+      if (assignment) localLiterals.set(assignment[1], assignment[3]);
+    }
+    if ('"\'`'.includes(ch)) literalQuote = ch;
+    else if ('{[('.includes(ch)) nesting++;
+    else if ('}])'.includes(ch)) nesting--;
+  }
   if (varDeclStart < markerMatch.index) {
     const decl = jsContent.slice(varDeclStart, markerMatch.index);
     const importRe = /([\w$]+)\s*=\s*\w+\((\d+)\)/g;
@@ -4542,6 +4574,7 @@ function extractVaultFactories(jsContent) {
     const trimmed = expr.trim();
     const quoted = trimmed.match(/^["']([^"']*)["']$/);
     if (quoted) return quoted[1];
+    if (/^[\w$]+$/.test(trimmed)) return localLiterals.get(trimmed) ?? null;
     const alias = trimmed.match(/^([\w$]+)\.([\w$]+)$/);
     if (alias) {
       const moduleId = importAliases.get(alias[1]);
@@ -5542,6 +5575,8 @@ function extractPageFeatures(html, options = {}) {
 
 function completeMechanismTemplates(features) {
   if (!/\/bnb\/CAstore(?:\?|$)/i.test(features.originalUrl || '')) return;
+  const unresolved = Object.values(features.assetContents || {}).reduce((n, entry) => n + (entry.vaultFactories?.unresolvedFactories || 0), 0);
+  if (unresolved) throw Error(`机制模板存在 ${unresolved} 个未解析工厂地址，保留旧基线`);
   const factories = Object.values(extractVaultFactoryMapFromFeatures(features) || {}).filter(v => v.showInCAStore);
   const strings = features.i18nStrings;
   if (!factories.length || !strings || factories.length < features.caStoreVaults.length)
@@ -6878,6 +6913,7 @@ async function deliverFlapSafeProposalChanges(state, factoryPoolState, {
 
 function earlySignalConfig() {
   return { ...CONFIG.earlySignalMonitor, safes: CONFIG.safeProposalMonitor.safes,
+    historyEnabled: false, // 用户 2026/12/6：钱包资金仅实时；保留旧历史断点，不标记扫描完成。
     factoryAddress: CONFIG.factoryPoolMonitor.proxy,
     safeApiBaseUrl: CONFIG.safeProposalMonitor.apiBaseUrl, safeApiKey: CONFIG.safeProposalMonitor.apiKey,
     safeApiKeys: CONFIG.safeProposalMonitor.apiKeys };
@@ -7223,6 +7259,7 @@ async function runCheck() {
           apiKeys: CONFIG.safeProposalMonitor.apiKeys,
         timeoutMs: CONFIG.safeProposalMonitor.requestTimeoutMs,
           maxSafesPerRun: 1, requestIntervalMs: 5000,
+          isolateExecutionFailures: true, executionBudgetMs: 12000,
       });
       saveSafeProposalState(CONFIG.safeProposalMonitor.stateFile, safeProposalState);
       if (safeResult.changed) hasDetectedChange = true;
@@ -7366,6 +7403,7 @@ async function startMonitor() {
     CONFIG.safeProposalMonitor.safes,
   );
   const earlySignalState = loadEarlySignalState(CONFIG.earlySignalMonitor.stateFile);
+  if (applyEarlyHistoryPolicy(earlySignalState, earlySignalConfig())) saveEarlySignalState(CONFIG.earlySignalMonitor.stateFile, earlySignalState);
   if (CONFIG.earlySignalMonitor.enabled) {
     const archived = archivePublicPoolBacklog(earlySignalState);
     if (archived) {
@@ -7417,7 +7455,7 @@ async function startMonitor() {
       ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiAudit', vaultUiAuditJob],
     ].map(([name, job]) => [name, job.snapshot()]));
     writeFileSync(file + ".tmp", JSON.stringify({ updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), memory: process.memoryUsage(), jobs,
-      registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
+      registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), pageHealth: snapshot.pageHealth || {}, vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
       publicPoolArchive: { count: Object.keys(earlySignalState.publicPoolArchive?.events || {}).length,
         summarySentAt: earlySignalState.publicPoolSummary?.sentAt, summaryError: earlySignalState.publicPoolSummary?.lastError },
       earlyScanTimings: earlySignalState.scanTimings || {}, cowTransport: earlySignalState.cowTransport || {},
@@ -7476,7 +7514,7 @@ async function startMonitor() {
   const earlyHistoryJob = createWakeableJob({ intervalMs: 10_000,
     onError: error => log("[Flap 提前信号补扫] " + error.message),
     run: async () => {
-      if (isShuttingDown) return;
+      if (isShuttingDown || earlySignalConfig().historyEnabled === false) return;
       const previousCursor = earlySignalState.cursor;
       if (!selectReadyHistoryRange(earlySignalState, 'cursor', 'historyEndBlock')) return;
       if (previousCursor !== earlySignalState.cursor) {
@@ -7872,6 +7910,10 @@ async function startMonitor() {
     if (safeProposalPollPromise) return await safeProposalPollPromise;
     safeProposalPollPromise = (async () => {
       const previousError = safeProposalState.lastError || "";
+      const executionErrorText = () => [...new Set(Object.values(safeProposalState.proposals || {})
+        .filter(p => ['pending', 'ready', 'confirming'].includes(p.status) && p.executionError)
+        .map(p => p.executionError))].join('；');
+      const previousExecutionError = executionErrorText();
       try {
         const result = await runSafeProposalScan({
           state: safeProposalState,
@@ -7885,6 +7927,7 @@ async function startMonitor() {
           apiKeys: CONFIG.safeProposalMonitor.apiKeys,
           timeoutMs: CONFIG.safeProposalMonitor.requestTimeoutMs,
           maxSafesPerRun: 1, requestIntervalMs: 5000,
+          isolateExecutionFailures: true, executionBudgetMs: 12000,
           suppressNotifications,
         });
         saveSafeProposalState(CONFIG.safeProposalMonitor.stateFile, safeProposalState);
@@ -7896,6 +7939,9 @@ async function startMonitor() {
         } else if (!safeProposalState.lastError && previousError) {
           log("[Flap Safe 提案] 检测已恢复");
         }
+        const executionError = executionErrorText();
+        if (executionError !== previousExecutionError) log(executionError
+          ? `[Flap Safe 执行补查] ${executionError}` : '[Flap Safe 执行补查] 已恢复');
         if (!suppressNotifications) void scheduleSafeProposalDelivery(titlePrefix);
         return result;
       } catch (error) {
@@ -8247,6 +8293,7 @@ async function startMonitor() {
 
       for (const { url, key, html, error } of pageResults) {
         if (error) {
+          (snapshot.pageHealth ||= {})[url] = { lastError: error.message, checkedAt: ts() };
           if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0, hourlyErrors: [] };
           const fc = failCounts[key];
           fc.count++;
@@ -8309,6 +8356,7 @@ async function startMonitor() {
           }
 
           completeMechanismTemplates(features);
+          (snapshot.pageHealth ||= {})[url] = { lastError: '', lastSuccess: ts() };
           if (failCounts[key]) failCounts[key].count = 0;
           // 退避恢复警告
           if (backoffSkips[key] > 0) {
@@ -8389,6 +8437,7 @@ async function startMonitor() {
             log(`[基线补全] ${url} 已保存 CAstore 机制模板结构，未发现业务变更`);
           }
         } catch (err) {
+          (snapshot.pageHealth ||= {})[url] = { lastError: err.message, checkedAt: ts() };
           if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0, hourlyErrors: [] };
           const fc = failCounts[key];
           fc.count++;
@@ -8624,6 +8673,7 @@ export const __testables = {
   backfillFactoryPoolFeedEvents,
   createFactoryPoolBackfillRunner,
   resetBscRpcHealth,
+  selectLogRpcUrls,
   bscRpcBatchPreferenceKey,
   rpcControl,
   buildVaultFactoryLaunchUrl,

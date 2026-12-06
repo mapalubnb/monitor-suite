@@ -567,7 +567,7 @@ test("execution result rate limits retain confirming state and block further API
     fetchFn: async () => assert.fail("退避中不应查询详情或列表") });
 });
 
-test('默认Flap路径不启用Four.meme的404兜底与独立执行退避', async () => {
+test('未启用独立补查时保留兼容行为', async () => {
   const state = trackedState(), calls = [];
   await runSafeProposalScan({ state, safes: [SAFE], nowMs: 10000, rpcBatch: rpcFixture({ nonce: 13 }), fetchFn: async url => {
     calls.push(url); return url.includes('/multisig-transactions/0x') ? response([], { status: 404 }) : response([]);
@@ -576,6 +576,30 @@ test('默认Flap路径不启用Four.meme的404兜底与独立执行退避', asyn
   assert.equal(state.safes[SAFE].nextAttemptAtMs, 15000);
   assert.match(state.lastError, /404/);
   assert.equal(Object.values(state.proposals)[0].executionNextAttemptAtMs, undefined);
+});
+
+test('Flap 独立补查通过同 nonce 执行记录解决 404，并保留首次时间', async () => {
+  const state = trackedState(), first = Object.values(state.proposals)[0];
+  first.firstSeenAt = '2026-10-11T02:12:58.435Z';
+  state.safes[SAFE].lastError = '执行结果待确认：Safe API HTTP 404';
+  state.safes[SAFE].nextAttemptAtMs = Date.now() + 300000;
+  const winner = { ...proposal(), isExecuted: true, isSuccessful: true, safeTxHash: `0x${'cd'.repeat(32)}`, transactionHash: `0x${'ab'.repeat(32)}` };
+  const result = await runSafeProposalScan({ state, safes: [SAFE], isolateExecutionFailures: true, executionBudgetMs: 12000,
+    rpcBatch: rpcFixture({ nonce: 13 }), fetchFn: async url => url.includes('/multisig-transactions/0x') ? response([], { status: 404 }) : response(url.includes('executed=true') ? [winner] : []) });
+  const resolved = Object.values(state.proposals)[0];
+  assert.equal(resolved.status, 'invalidated'); assert.equal(resolved.resolvedBySafeTxHash, winner.safeTxHash);
+  assert.equal(resolved.firstSeenAt, '2026-10-11T02:12:58.435Z'); assert.equal(state.lastError, '');
+  assert.deepEqual(result.executionErrors, []); assert.equal(state.safes[SAFE].nextAttemptAtMs, 0);
+});
+
+test('Flap 404 无匹配执行记录只退避旧提案，新队列继续查询', async () => {
+  const state = trackedState(); let queries = 0;
+  const fetchFn = async url => { if (url.includes('/multisig-transactions/0x')) return response([], { status: 404 }); queries++; return response([]); };
+  await runSafeProposalScan({ state, safes: [SAFE], isolateExecutionFailures: true, rpcBatch: rpcFixture({ nonce: 13 }), fetchFn });
+  const record = Object.values(state.proposals)[0], before = queries;
+  assert.equal(record.status, 'confirming'); assert.match(record.executionError, /索引/); assert.equal(state.lastError, '');
+  await runSafeProposalScan({ state, safes: [SAFE], isolateExecutionFailures: true, rpcBatch: rpcFixture({ nonce: 13 }), fetchFn });
+  assert(queries > before); assert.equal(Object.values(state.proposals)[0].executionFailures, 1);
 });
 
 test("pending proposal pagination retains nonce filter and refuses cross-origin next URLs", async () => {

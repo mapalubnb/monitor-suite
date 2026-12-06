@@ -12,6 +12,31 @@ const legacyDirectory = fetchText => async url => {
 const word = v => BigInt(v).toString(16).padStart(64, '0');
 const addr = n => '0x' + n.toString(16).padStart(40, '0');
 const block = { number: '0x100', hash: '0x' + 'a'.repeat(64) };
+test('大组件独立限额仍核验 SHA256，元数据大小保护不放宽', async () => {
+  const registration = structuredClone(fixture.registration);
+  const texts = { manifest: JSON.stringify(fixture.manifest), metadata: '{}', i18n: '{}', component: 'x'.repeat(2_698_756) };
+  const rehash = () => { for (const [name, text] of Object.entries(texts)) registration.artifact.assetHashes[name + 'Sha256'] = createHash('sha256').update(text).digest('hex'); };
+  const fetchText = async url => texts[Object.keys(texts).find(name => registration.artifact.assets[name + 'Url'] === url)];
+  rehash(); await readAppArtifact(registration, fetchText);
+  texts.component += 'x'; await assert.rejects(readAppArtifact(registration, fetchText), /component.*SHA256/);
+  texts.component = 'x'.repeat(8_000_001); rehash(); await assert.rejects(readAppArtifact(registration, fetchText), /component.*上限/);
+  texts.component = 'small'; texts.metadata = 'x'.repeat(2_000_001); rehash(); await assert.rejects(readAppArtifact(registration, fetchText), /metadata.*上限/);
+});
+
+test('当前目录移除的旧异常归档，成功注册清理 slug 和 appId，旧基线保留', async () => {
+  const registration = structuredClone(fixture.registration); registration.slug = 'sample'; registration.appId = 'sample-id';
+  const texts = { manifest: JSON.stringify({ ...fixture.manifest, slug: registration.slug, artifactId: registration.appId }), metadata: '{}', i18n: '{}', component: 'code' };
+  for (const [name, text] of Object.entries(texts)) registration.artifact.assetHashes[name + 'Sha256'] = createHash('sha256').update(text).digest('hex');
+  const old = { config: { catalog: { slug: 'retired' } }, lastSuccess: 'old' };
+  let saved = { catalog: [{ slug: 'sample', name: '示例' }], apps: { retired: old, 'sample-id': { config: { catalog: { slug: 'sample' } } } },
+    errors: { retired: { message: '旧异常', failures: 3 }, sample: { message: '资源失败', failures: 3 }, 'sample-id': { message: '重复键', failures: 2 } } };
+  const sent = [];
+  const monitor = createMiniAppMonitor({ initial: saved, persist: s => { saved = structuredClone(s); },
+    fetchText: async url => url.includes('/api/apps-directory') ? JSON.stringify({ total: 1, items: [{ slug: 'sample', displayTitle: { zh: '示例' } }], nextCursor: null }) : url.includes('/apps/sample') ? flight({ registration }) : texts[Object.keys(texts).find(name => registration.artifact.assets[name + 'Url'] === url)],
+    deliver: async p => { sent.push(p); return 'id'; } });
+  await monitor.run(); assert.deepEqual(saved.errors, {}); assert.deepEqual(saved.apps.retired, old);
+  assert.equal(saved.retiredErrors.retired.message, '旧异常'); assert.equal(monitor.status().retiredErrors, 1); assert.equal(sent.length, 0);
+});
 test('新站小程序未定义名称回退为 slug', () => {
   const [row] = parseAppList(flight({ apps: [{ appId: 'stonks', slug: 'stonkspad', name: '$undefined', displayTitle: '$undefined' }] }));
   assert.equal(row.name, 'stonkspad'); assert.equal(row.displayTitle, undefined);

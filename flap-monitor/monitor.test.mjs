@@ -4333,13 +4333,49 @@ test('PublicNode address limit routes the entire filter elsewhere and preserves 
   const addresses = Array.from({ length: 11 }, (_, i) => '0x' + (i + 1).toString(16).padStart(40, '0'));
   try {
     const filter = { address: addresses, fromBlock: '0x1', toBlock: '0x2' };
-    await __testables.executeBscGetLogsRequest([filter], { history: true, rpcUrls: ['https://bsc.publicnode.com', 'https://wide.test'] });
+    await __testables.executeBscGetLogsRequest([filter], { history: true, rpcUrls: ['https://wide.test'] });
     assert.equal(calls.length, 1); assert.equal(calls[0].url, 'https://wide.test');
     assert.deepEqual(calls[0].request.params[0].address, addresses);
     await __testables.executeBscGetLogsRequest([{ ...filter, address: addresses.slice(0, 10) }], { history: true, rpcUrls: ['https://bsc.publicnode.com'] });
     assert.equal(calls[1].url, 'https://bsc.publicnode.com');
     assert.equal(calls[1].request.params[0].address.length, 10);
   } finally { globalThis.fetch = original; __testables.resetBscRpcHealth(); }
+});
+
+test('历史日志保留显式归档和公共备用，实时配置不扩展', () => {
+  const options = { configured: ['https://recent.test'], fallback: ['https://recent.test', 'https://archive.test'], archive: 'https://private.test' };
+  assert.deepEqual(__testables.selectLogRpcUrls({ ...options, history: true }), ['https://private.test', 'https://recent.test', 'https://archive.test']);
+  assert.deepEqual(__testables.selectLogRpcUrls({ ...options, history: false }), options.configured);
+});
+
+test('PublicNode 历史多地址分批完整覆盖，部分失败不返回成功窗口', async () => {
+  const original = globalThis.fetch, calls = []; __testables.resetBscRpcHealth();
+  const addresses = Array.from({ length: 21 }, (_, i) => '0x' + (i + 1).toString(16).padStart(40, '0'));
+  let fail = false;
+  globalThis.fetch = async (url, options) => {
+    const filter = JSON.parse(options.body).params[0]; calls.push(filter);
+    return { ok: true, json: async () => fail && filter.address.length === 1 ? { error: { message: 'archive unavailable' } } : { result: [] } };
+  };
+  try {
+    const params = [{ address: addresses, fromBlock: '0x1', toBlock: '0x2', topics: ['0xtopic'] }];
+    const opts = { history: true, rpcUrls: ['https://bsc.publicnode.com'] };
+    assert.deepEqual(await __testables.executeBscGetLogsRequest(params, opts), []);
+    assert.deepEqual(calls.flatMap(f => f.address), addresses);
+    assert(calls.every(f => f.fromBlock === '0x1' && f.toBlock === '0x2' && f.topics[0] === '0xtopic'));
+    fail = true; __testables.resetBscRpcHealth();
+    await assert.rejects(__testables.executeBscGetLogsRequest(params, opts), /archive unavailable/);
+  } finally { globalThis.fetch = original; __testables.resetBscRpcHealth(); }
+});
+
+test('Buffett 模块局部常量可解析，不借用其他模块或嵌套局部地址', () => {
+  const factory = '0xDCd9Ee9294f27982C938a545C10947abee012221';
+  const js = `1:(e,t,r)=>{let u="0x${'1'.repeat(40)}";},2:(e,t,r)=>{let u="${factory}",p="old";const a={vaultTypes:[{name:"Buffett",factory:u,enabled:!0,showInCAStore:!0},{name:"other",factory:"0x${'2'.repeat(40)}"}]};}`;
+  const result = __testables.extractVaultFactories(js);
+  assert.equal(result.unresolvedFactories, 0); assert.equal(result.factories[0].factory, factory);
+  const missing = __testables.extractVaultFactories(js.replace(`let u="${factory}",p="old";`, `function inner(){let u="${factory}";}`));
+  assert.equal(missing.unresolvedFactories, 1); assert.equal(missing.factories.length, 1);
+  const f = { originalUrl: 'https://flap.sh/bnb/CAstore?lang=zh', assetContents: { one: { vaultFactories: missing } } };
+  assert.throws(() => __testables.completeMechanismTemplates(f), /未解析工厂地址/);
 });
 
 

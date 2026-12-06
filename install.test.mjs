@@ -508,3 +508,11 @@ test('fm-status将Four.meme执行补查重试与提案主通道分别显示', ()
   assert.match(text, /独立重试，不暂停新提案查询/); assert.match(text, /旧提案 nonce 151/);
   assert.match(text, /执行历史补扫重试/); assert.match(text, /提案轮询：5s/);
 });
+
+test('Flap 状态分别显示小程序、页面和执行补查错误以及主动停用历史', () => {
+ const output = renderFlapStatus({}, {}, {}, {proposals:{a:{status:'confirming',nonce:150,executionError:'执行索引暂缺'}}},
+   {cursor:100,historyEndBlock:200,historyPolicy:{enabled:false}},
+   {miniApps:{catalog:11,lastSuccess:'最近',errors:{tapex:{message:'component SHA256 不匹配'}},retiredErrors:3},pageHealth:{'https://flap.sh/bnb/CAstore':{lastError:'未解析工厂地址'}}});
+ assert.match(output,/Safe 执行补查异常 1 项/); assert.match(output,/小程序采集异常/); assert.match(output,/页面采集异常 1 项/);
+ assert.match(output,/SHA256 不匹配/); assert.match(output,/已停用/); assert.match(output,/执行索引暂缺/); assert.match(output,/3 项已归档/);
+});

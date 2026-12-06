@@ -715,6 +715,13 @@ if [ -f "$SNAP" ]; then
     if(fp.catchupError) health.push(warn('Factory 历史补扫受限'));
     if(ci.eventHistoryError) health.push(warn('历史合约日志补扫受限'));
     if(sp.lastError) health.push(warn('Safe 提案检测异常'));
+    const executionPending=Object.values(sp.proposals||{}).filter(p=>p.executionError&&['pending','ready','confirming'].includes(p.status));
+    if(executionPending.length)health.push(warn('Safe 执行补查异常 '+executionPending.length+' 项'));
+    const miniErrors=Object.entries(runtime.miniApps?.errors||{}), detailErrors=Object.entries(runtime.miniApps?.detailErrors||{});
+    if(runtime.miniApps?.lastError||miniErrors.length)health.push(warn('小程序采集异常'));
+    if(detailErrors.length)health.push(warn('机制模板详情异常'));
+    const pageErrors=Object.entries(runtime.pageHealth||{}).filter(([,v])=>v.lastError);
+    if(pageErrors.length)health.push(warn('页面采集异常 '+pageErrors.length+' 项'));
 
     const pageStats=keys.map(k=>{
       const f=pages[k]||{};
@@ -814,12 +821,17 @@ if [ -f "$SNAP" ]; then
     }
     if(sp.apiNextAttemptAtMs>Date.now())console.log('下次尝试：'+fmtTime(sp.apiNextAttemptAtMs));
     error('最近异常',sp.lastError);
+    for(const p of executionPending.slice(0,3))error('执行补查 nonce '+p.nonce,p.executionError);
 
     section('07｜🔎 底池提前信号');
     console.log('实时扫描：'+(es.realtimeCursor??'未建立')+' · 最新 '+(es.latestBlock??'未知')+' · 候选资产 '+Object.keys(es.tokens||{}).length+' · 待推送 '+(es.pendingChanges||[]).length);
-    console.log('历史补扫：'+(es.cursor??'未建立')+' / '+(es.historyEndBlock??'未知')+' · 待补 '+gaps(es.realtimeGaps));
+    console.log(es.historyPolicy?.enabled===false?'钱包资金历史：用户已停用；保留断点 '+(es.cursor??'未建立')+' / '+(es.historyEndBlock??'未知')+' · 实时缺口 '+gaps(es.realtimeGaps):'历史补扫：'+(es.cursor??'未建立')+' / '+(es.historyEndBlock??'未知')+' · 待补 '+gaps(es.realtimeGaps));
     if(runtime.publicPoolArchive?.count)console.log('公共池历史归档：'+runtime.publicPoolArchive.count+' 条 · 摘要 '+(runtime.publicPoolArchive.summarySentAt?fmtTime(runtime.publicPoolArchive.summarySentAt):'待送达'));
     if(Number.isInteger(runtime.miniApps?.catalog))console.log('小程序目录：'+runtime.miniApps.catalog+' 项 · '+(runtime.miniApps.lastError||runtime.miniApps.lastSuccess||'待检查'));
+    for(const [key,e] of miniErrors.slice(0,3))error('小程序 '+key,e.message||e);
+    for(const [key,e] of detailErrors.slice(0,3))error('机制模板 '+key,e.message||e);
+    for(const [url,e] of pageErrors.slice(0,3))error('页面 '+url,e.lastError);
+    if(runtime.miniApps?.retiredErrors)console.log('已移除小程序历史异常：'+runtime.miniApps.retiredErrors+' 项已归档');
     const cowHealth=Object.entries(es.health||{}).filter(([name])=>name.startsWith('cow:')).map(([,h])=>h);
     const cowTimes=cowHealth.map(h=>Date.parse(h.lastSuccessAt||'')).filter(Number.isFinite);
     if(cowHealth.length)console.log('CoW 订单：'+cowHealth.length+' 个地址｜最近成功范围 '+(cowTimes.length?fmtTime(Math.min(...cowTimes))+' — '+fmtTime(Math.max(...cowTimes)):'暂无'));

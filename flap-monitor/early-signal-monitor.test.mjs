@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createEarlySignalState, decodeEarlyReceipt, ingestCowOrders, earlyAssetStage, syncEarlyProposals,
+import { createEarlySignalState, decodeEarlyReceipt, ingestCowOrders, earlyAssetStage, syncEarlyProposals, applyEarlyHistoryPolicy,
   rewindEarlySignals, scanEarlyChain, refreshEarlyAssets, buildEarlySignalContent, loadEarlySignalState,
   saveEarlySignalState, acknowledgeEarlySignals, runEarlySignalScan, earlyLogFilters, recoverEarlyTokenCapacity,
   processEarlyReceiptHints, shouldPrioritizeEarlyLog, scanAddressDiscovery } from "./early-signal-monitor.mjs";
@@ -971,4 +971,41 @@ test('投毒混合正常转账只静默投毒部分，其他金额和通知保�
  r.logs.push({...r.logs[0],address:good,logIndex:1});const s=createEarlySignalState();
  const events=decodeEarlyReceipt(r,s);assert.equal(events.length,1);assert.equal(events[0].token,good);
  assert.equal(s.pendingChanges.length,1);assert.equal(Object.values(s.events).length,2);
+});
+
+test('用户停用历史不移动断点或删除证据，实时仍发起扫描', async () => {
+  const state = createEarlySignalState();
+  state.cursor = 100; state.historyEndBlock = 200; state.realtimeCursor = 250;
+  state.realtimeGaps = [{ from: 201, to: 220 }];
+  state.health.chain = { lastError: 'old RPC failure', lastSuccessAt: 'old', failures: 5 };
+  const initial = structuredClone(state);
+  assert.equal(applyEarlyHistoryPolicy(state, { historyEnabled: false }, 1000), true);
+  assert.equal(applyEarlyHistoryPolicy(state, { historyEnabled: false }, 2000), false);
+  assert.equal(state.historyPolicy.previousHealth.lastError, initial.health.chain.lastError);
+  assert.equal(state.health.chain.lastSuccessAt, 'old');
+  await runEarlySignalScan({ state, config: { mode: 'chain', historyEnabled: false }, rpcBatch: async () => assert.fail('已停用历史不得发 RPC') });
+  assert.equal(state.cursor, 100); assert.equal(state.historyEndBlock, 200); assert.equal(state.realtimeCursor, 250);
+  assert.deepEqual(state.realtimeGaps, initial.realtimeGaps);
+  let calls = 0;
+  await runEarlySignalScan({ state, config: { mode: 'chain', historyEnabled: false, realtime: true }, rpcBatch: async () => { calls++; throw Error('realtime attempted'); } });
+  assert(calls > 0); assert.match(state.health.realtime.lastError, /realtime attempted/);
+});
+
+test('CoW 429 全局退避遵守 Retry-After，下一轮不继续轮询其他账户', async () => {
+  const { scanCowOrders } = await import('./early-signal-monitor.mjs');
+  const state = createEarlySignalState(); let calls = 0;
+  const config = { wallets: [OWNER, '0x' + '34'.repeat(20)], safes: [], scheduledSource: true, cowClock: () => 1000, cowSleep: async () => {} };
+  await scanCowOrders(state, config, async () => { calls++; return new Response('{}', { status: 429, headers: { 'retry-after': '60' } }); }, 1000);
+  assert.equal(calls, 1); assert.equal(state.cowTransport.nextAttemptAtMs, 61000);
+  await scanCowOrders(state, config, async () => assert.fail('全局退避中不得继续查询'), 11000);
+  await scanCowOrders(state, config, async () => { calls++; return new Response('[]', { status: 200 }); }, 62000);
+  assert.equal(state.cowTransport.failures, 0); assert.equal(state.cowTransport.lastError, ''); assert.equal(calls, 3);
+});
+
+test('历史停用后沿实时重组窗口执行既有留存上限，保护待发事件', async () => {
+  const state = createEarlySignalState(); state.cursor = 10; state.historyEndBlock = 20; state.realtimeCursor = 10000;
+  state.events = Object.fromEntries(Array.from({ length: 12002 }, (_, i) => [String(i), { id: String(i), kind: 'transfer', blockNumber: 100 }]));
+  state.pendingChanges = [state.events['0']];
+  await runEarlySignalScan({ state, config: { mode: 'chain', historyEnabled: false }, rpcBatch: async () => assert.fail('禁止历史 RPC') });
+  assert.equal(Object.keys(state.events).length, 12000); assert(state.events['0']); assert.equal(state.cursor, 10);
 });

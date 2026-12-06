@@ -130,7 +130,9 @@ export async function readAppArtifact(registration, fetchText, cache = new Map()
     const digest = artifact.assetHashes[name + 'Sha256'];
     if (!/^[a-f0-9]{64}$/.test(digest || '')) throw Error('小程序资源缺少 SHA256');
     const text = await fetchText(artifactUrl(artifact.assets[name + 'Url']));
-    if (Buffer.byteLength(text) > 2_000_000 || hash(text) !== digest) throw Error('小程序资源大小或 SHA256 不匹配');
+    const limit = name === 'component' ? 8_000_000 : 2_000_000;
+    if (Buffer.byteLength(text) > limit) throw Error(`小程序 ${name} 资源超过 ${limit} 字节上限`);
+    if (hash(text) !== digest) throw Error(`小程序 ${name} 资源 SHA256 不匹配`);
     texts[name] = text;
   }
   const manifest = JSON.parse(texts.manifest);
@@ -285,6 +287,15 @@ export function createMiniAppMonitor({ initial = {}, persist, fetchText, rpc, de
           for (const row of old) if (!rows.some(item => sameApp(item, row))) await notify('应用目录移除', row.displayTitle?.zh || row.name);
         }
         box.state.catalog = rows;
+        const activeKeys = new Set(rows.flatMap(row => [row.slug, row.appId]).filter(Boolean));
+        // Old app baselines are historical evidence, but their retired failures
+        // must not describe today's catalog as unhealthy.
+        for (const [key, error] of Object.entries(box.state.errors || {})) {
+          const slug = box.state.apps?.[key]?.config?.catalog?.slug;
+          if (activeKeys.has(key) || slug && activeKeys.has(slug)) continue;
+          (box.state.retiredErrors ||= {})[key] = { ...error, retiredAt: formatBeijingTime(new Date()), reason: '不在当前目录' };
+          delete box.state.errors[key];
+        }
       });
       for (const row of rows) {
         try {
@@ -297,6 +308,7 @@ export function createMiniAppMonitor({ initial = {}, persist, fetchText, rpc, de
             const config = { ...artifact, enabled: registration.enabled, artifactEnabled: registration.artifact.enabled, catalog };
             // 资源仍核验并保存最新基线，描述、资源与配置变化不再推送。
             apps[registration.appId] = { ...old, config, lastSuccess: formatBeijingTime(new Date()), lastError: '' };
+            if (box.state.errors) delete box.state.errors[registration.appId];
             if (!row.appId) box.state.catalog = box.state.catalog.map(item => item.slug === row.slug ? catalog : item);
           });
           if (row.slug === 'agent-bonding-curve' && registration.enabled && registration.artifact.enabled) {
@@ -353,5 +365,5 @@ export function createMiniAppMonitor({ initial = {}, persist, fetchText, rpc, de
   }
   return { run: () => flight ||= pass().finally(() => { flight = null; }), wait: () => flight,
     setTemplates: rows => { templates = rows.filter(row => address(row.factory) && row.sourceUrl === `https://flap.sh/bnb/CAstore/vault/${row.factory}?lang=zh`); },
-    status: () => ({ lastSuccess: box.state.lastSuccess, lastError: box.state.lastError, errors: box.state.errors || {}, detailErrors: box.state.detailErrors || {}, templateDetails: Object.keys(box.state.templateDetails || {}).length, catalog: (box.state.catalog || []).length, apps: Object.keys(box.state.apps || {}).length, pending: (box.state._notificationOutbox || []).length }) };
+    status: () => ({ lastSuccess: box.state.lastSuccess, lastError: box.state.lastError, errors: box.state.errors || {}, retiredErrors: Object.keys(box.state.retiredErrors || {}).length, detailErrors: box.state.detailErrors || {}, templateDetails: Object.keys(box.state.templateDetails || {}).length, catalog: (box.state.catalog || []).length, apps: Object.keys(box.state.apps || {}).length, pending: (box.state._notificationOutbox || []).length }) };
 }
