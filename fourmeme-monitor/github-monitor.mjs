@@ -8,7 +8,8 @@ import { cardStatus, cardTime } from './card-style.mjs';
 const repoHeading = (name, url = `https://github.com/${name}`) => `## 📦 [${name}](${url})`;
 const plain = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-export const GITHUB_DISCOVERY_OWNERS = ["four-meme-community", "flap-sh"];
+export const GITHUB_DISCOVERY_OWNERS = ["four-meme-community", "flap-sh", "bnb-chain"];
+const FUTURE_ONLY_OWNERS = new Set(["bnb-chain"]);
 
 export const GITHUB_REPOSITORIES = [
   "four-meme-community/four-meme-ai",
@@ -243,7 +244,7 @@ export function retireGithubDetails(snapshot) {
 
 function freshState(snapshot) {
   const repos = {};
-  for (const name of new Set([...GITHUB_REPOSITORIES, ...Object.keys(snapshot.githubRepos || {}).filter(name => GITHUB_DISCOVERY_OWNERS.includes(name.split("/")[0]))])) {
+  for (const name of new Set([...GITHUB_REPOSITORIES, ...Object.keys(snapshot.githubRepos || {}).filter(name => GITHUB_DISCOVERY_OWNERS.includes(name.split("/")[0]) && !FUTURE_ONLY_OWNERS.has(name.split("/")[0]))])) {
     repos[name] = { name, head: name === GITHUB_REPOSITORIES[0] ? snapshot.githubSha || "" : "", branch: name === GITHUB_REPOSITORIES[0] ? "main" : "" };
   }
   return { version: 1, repos, lastHeadAt: 0, lastDiscoveryAt: 0 };
@@ -395,7 +396,7 @@ export function createGithubMonitor({ store, api, now = Date.now, wake = () => {
   async function discover() {
     return guarded("discovery", async signal => {
       const found = new Map();
-      // Publish only after both accounts are fully read. A failed account/page
+      // Publish only after all accounts are fully read. A failed account/page
       // must not make its previous repositories look deleted. Existing v1
       // snapshots acquire the new account through this same discovery path.
       for (const owner of GITHUB_DISCOVERY_OWNERS) {
@@ -410,14 +411,25 @@ export function createGithubMonitor({ store, api, now = Date.now, wake = () => {
       await change(async state => {
         const previousCatalog = state.catalog || store.state.githubRepos;
         const catalog = {};
+        // Persist the first complete listing atomically with the catalog/outbox.
+        // Stable IDs keep old repositories silent across renames and reappearance.
+        state.discoveryBaselines ||= {};
+        for (const owner of FUTURE_ONLY_OWNERS) {
+          state.discoveryBaselines[owner] ||= {
+            establishedAt: now(),
+            excludedNodeIds: [...found.values()].filter(repo => repo.full_name.split("/")[0].toLowerCase() === owner && !Object.values(state.repos).some(item => item.nodeId === repo.node_id || item.name === repo.full_name)).map(repo => repo.node_id),
+          };
+        }
+        const excludedIds = new Set(Object.values(state.discoveryBaselines).flatMap(item => item.excludedNodeIds));
         for (const repo of found.values()) {
+          const existing = Object.values(state.repos).find(item => item.nodeId === repo.node_id || item.name === repo.full_name);
+          if (FUTURE_ONLY_OWNERS.has(repo.full_name.split("/")[0].toLowerCase()) && excludedIds.has(repo.node_id) && !existing) continue;
           catalog[repo.full_name] = { node_id: repo.node_id, full_name: repo.full_name, description: repo.description || "", default_branch: repo.default_branch || "", archived: Boolean(repo.archived), disabled: Boolean(repo.disabled) };
           const before = previousCatalog && (previousCatalog[repo.full_name] || Object.values(previousCatalog).find(item => item.node_id === repo.node_id));
           if (before) {
             const fields = ["description", "default_branch", "archived", "disabled"].filter(field => before[field] !== undefined && before[field] !== catalog[repo.full_name][field]);
             if (fields.length) await store.enqueue({ title: "GitHub 仓库信息变更", content: `${repoHeading(repo.full_name, repo.html_url)}\n${cardStatus('changed', `信息更新 ${fields.length} 项`)}\n${fields.map(field => `${field}：${String(before[field])} → ${String(catalog[repo.full_name][field])}`).join("\n")}\n${cardTime(now())}（发现时间）`, url: repo.html_url, cardOpts: { showDetailLink: false }, template: "turquoise", skipAi: true });
           }
-          const existing = Object.values(state.repos).find(item => item.nodeId === repo.node_id || item.name === repo.full_name);
           if (existing) {
             if (existing.name !== repo.full_name) delete state.repos[existing.name];
             const reappeared = previousCatalog && !Object.values(previousCatalog).some(item => item.node_id === repo.node_id);
@@ -428,7 +440,7 @@ export function createGithubMonitor({ store, api, now = Date.now, wake = () => {
           }
         }
         for (const [name, before] of Object.entries(previousCatalog || {})) {
-          if (!catalog[name] && !found.has(before.node_id)) await store.enqueue({ title: "GitHub 仓库列表变化", content: `${repoHeading(name)}\n${cardStatus('warning', '从公开仓库列表消失')}\n可能为删除、转私有或转移，保留监控基线。\n${cardTime(now())}（发现时间）`, url: `https://github.com/${name}`, cardOpts: { showDetailLink: false }, template: "yellow", skipAi: true });
+          if (!(FUTURE_ONLY_OWNERS.has(name.split("/")[0].toLowerCase()) && excludedIds.has(before.node_id)) && !catalog[name] && !found.has(before.node_id)) await store.enqueue({ title: "GitHub 仓库列表变化", content: `${repoHeading(name)}\n${cardStatus('warning', '从公开仓库列表消失')}\n可能为删除、转私有或转移，保留监控基线。\n${cardTime(now())}（发现时间）`, url: `https://github.com/${name}`, cardOpts: { showDetailLink: false }, template: "yellow", skipAi: true });
         }
         state.catalog = catalog;
         state.lastDiscoveryAt = now();

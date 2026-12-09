@@ -31,6 +31,84 @@ async function changedFixture(options = {}) {
   return context;
 }
 
+test('GitHub bnb-chain 217 仓库静默建基线，重启后只接入新增并继续监控提交', async () => {
+  let c = fixture();
+  await c.monitor.pollHeads();
+  const existing = { full_name: GITHUB_REPOSITORIES[4], node_id: 'node4' };
+  let repos = [existing, ...Array.from({ length: 216 }, (_, i) => ({ full_name: `bnb-chain/old-${i}`, node_id: `bnb-${i}` }))];
+  const list = async path => {
+    if (!path.includes('/users/bnb-chain/')) return { data: [] };
+    const page = Number(new URL(path, 'https://api.github.com').searchParams.get('page'));
+    return { data: repos.slice((page - 1) * 100, page * 100), hasNext: page * 100 < repos.length };
+  };
+  c.api.rest = list;
+  await c.monitor.discover();
+  assert.equal(Object.keys(c.persisted.githubMonitor.repos).length, 8);
+  assert.equal(c.persisted.githubMonitor.repos[existing.full_name].head, 'old');
+  assert.equal(c.persisted.githubMonitor.discoveryBaselines['bnb-chain'].excludedNodeIds.length, 216);
+  assert.equal(c.persisted._notificationOutbox?.length || 0, 0);
+  c = fixture(c.persisted);
+  c.api.rest = list;
+  repos = [existing, { ...repos[1], full_name: 'bnb-chain/renamed-old', description: 'changed' }];
+  await c.monitor.discover(); // old entries disappear without noise
+  const added = { full_name: 'bnb-chain/new-project', node_id: 'bnb-new' };
+  repos.push(added, { full_name: 'bnb-chain/old-5', node_id: 'bnb-5' });
+  await c.monitor.discover();
+  await c.monitor.discover();
+  assert.equal(Object.keys(c.persisted.githubMonitor.repos).length, 9);
+  assert.equal(c.persisted._notificationOutbox.length, 1);
+  assert.match(c.persisted._notificationOutbox[0].payload.content, /bnb-chain\/new-project/);
+  c.heads.set(added.full_name, { id: added.node_id, nameWithOwner: added.full_name, defaultBranchRef: { name: 'main', target: { oid: 'first' } } });
+  await c.monitor.pollHeads();
+  assert.equal(c.persisted._notificationOutbox.length, 1);
+  c.change(added.full_name, 'second');
+  await c.monitor.pollHeads();
+  assert.equal(c.persisted._notificationOutbox.length, 2);
+  assert.equal(c.persisted._notificationOutbox[1].payload.github.repo, added.full_name);
+  assert.equal(c.persisted._notificationOutbox[1].payload.skipAi, true);
+});
+
+test('GitHub bnb-chain 后续分页或持久化失败不提交基线，恢复后新增通知原子去重', async () => {
+  const c = fixture();
+  await c.monitor.pollHeads();
+  let failPage = true;
+  let added = false;
+  c.api.rest = async path => {
+    if (!path.includes('/users/bnb-chain/')) return { data: [] };
+    if (path.endsWith('page=1')) return { data: [{ full_name: 'bnb-chain/old', node_id: 'old-bnb' }], hasNext: true };
+    if (failPage) throw Error('bnb page timeout');
+    return { data: added ? [{ full_name: 'bnb-chain/new', node_id: 'new-bnb' }] : [] };
+  };
+  const before = structuredClone(c.persisted);
+  await assert.rejects(c.monitor.discover(), /bnb page timeout/);
+  assert.deepEqual(c.persisted, before);
+  failPage = false;
+  c.failPersist = true;
+  await assert.rejects(c.monitor.discover(), /disk full/);
+  assert.deepEqual(c.store.state, before);
+  c.failPersist = false;
+  await c.monitor.discover();
+  added = true;
+  const baseline = structuredClone(c.persisted);
+  c.failPersist = true;
+  await assert.rejects(c.monitor.discover(), /disk full/);
+  assert.deepEqual(c.store.state, baseline);
+  c.failPersist = false;
+  await c.monitor.discover();
+  await c.monitor.discover();
+  assert.equal(c.persisted._notificationOutbox.length, 1);
+});
+
+test('GitHub 旧目录中的 bnb-chain 历史仓库不会绕过首次基线进入提交轮询', async () => {
+  const c = fixture({ githubRepos: { 'bnb-chain/legacy': { full_name: 'bnb-chain/legacy', node_id: 'legacy' } } });
+  await c.monitor.pollHeads();
+  assert.equal(c.persisted.githubMonitor.repos['bnb-chain/legacy'], undefined);
+  c.api.rest = async path => ({ data: path.includes('/users/bnb-chain/') ? [{ full_name: 'bnb-chain/legacy', node_id: 'legacy' }] : [] });
+  await c.monitor.discover();
+  assert.equal(c.persisted.githubMonitor.repos['bnb-chain/legacy'], undefined);
+  assert.equal(c.persisted._notificationOutbox?.length || 0, 0);
+});
+
 test("GitHub 旧五仓库状态接入flap-sh，保留游标，新仓库翻页纳入且只提醒一次", async () => {
   const old = fixture();
   await old.monitor.pollHeads();
@@ -44,6 +122,7 @@ test("GitHub 旧五仓库状态接入flap-sh，保留游标，新仓库翻页纳
   const paths = [];
   context.api.rest = async path => {
     paths.push(path);
+    if (path.includes('/users/bnb-chain/')) return { data: [catalog[4]] };
     if (path.includes('/users/four-meme-community/')) return { data: catalog.slice(0, 4) };
     return path.endsWith('page=1') ? { data: catalog.slice(5), hasNext: true } : { data: [extra] };
   };
@@ -66,7 +145,7 @@ test("GitHub 旧五仓库状态接入flap-sh，保留游标，新仓库翻页纳
 
 test("GitHub 第二账号失败不提交半份目录、不误报其他账号移除", async () => {
   const context = fixture();
-  context.api.rest = async path => ({ data: GITHUB_REPOSITORIES.filter(n => n.startsWith(path.includes('/users/flap-sh/') ? 'flap-sh/' : 'four-meme-community/')).map(full_name => ({ full_name, node_id: full_name })) });
+  context.api.rest = async path => ({ data: GITHUB_REPOSITORIES.filter(n => n.startsWith(path.split('/')[2] + '/')).map(full_name => ({ full_name, node_id: full_name })) });
   await context.monitor.discover();
   const before = structuredClone(context.persisted);
   context.api.rest = async path => {
@@ -144,7 +223,7 @@ test("GitHub 仓库发现完整翻页、自动纳入，下轮监测提交", asyn
   const context = fixture();
   await context.monitor.pollHeads();
   const name = "four-meme-community/new-repo";
-  context.api.rest = async path => path.includes('/users/flap-sh/') ? { data: [] } : ({ data: path.endsWith("page=1") ? [] : [{ node_id: "new-id", full_name: name }], hasNext: path.endsWith("page=1") });
+  context.api.rest = async path => !path.includes('/users/four-meme-community/') ? { data: [] } : ({ data: path.endsWith("page=1") ? [] : [{ node_id: "new-id", full_name: name }], hasNext: path.endsWith("page=1") });
   await context.monitor.discover();
   context.heads.set(name, { id: "new-id", nameWithOwner: name, defaultBranchRef: { name: "master", target: { oid: "first" } } });
   await context.monitor.pollHeads();
@@ -169,7 +248,7 @@ test("GitHub 仓库列表翻页失败不发布不完整结果", async () => {
 test("GitHub 更名按 node ID 迁移，不丢失基线", async () => {
   const context = fixture();
   await context.monitor.pollHeads();
-  context.api.rest = async path => ({ data: path.includes('/users/flap-sh/') ? [] : [{ node_id: "node0", full_name: "four-meme-community/renamed" }] });
+  context.api.rest = async path => ({ data: !path.includes('/users/four-meme-community/') ? [] : [{ node_id: "node0", full_name: "four-meme-community/renamed" }] });
   await context.monitor.discover();
   assert.equal(context.persisted.githubMonitor.repos["four-meme-community/renamed"].head, "old");
   assert.equal(context.persisted.githubMonitor.repos[GITHUB_REPOSITORIES[0]], undefined);
@@ -244,7 +323,7 @@ test("GitHub 保留仓库元数据变化，pushed_at 不重复发项目提醒", 
   const context = fixture();
   let description = "old";
   let pushed = "old";
-  context.api.rest = async path => ({ data: path.includes('/users/flap-sh/') ? [] : [{ node_id: "node0", full_name: GITHUB_REPOSITORIES[0], description, pushed_at: pushed }] });
+  context.api.rest = async path => ({ data: !path.includes('/users/four-meme-community/') ? [] : [{ node_id: "node0", full_name: GITHUB_REPOSITORIES[0], description, pushed_at: pushed }] });
   await context.monitor.discover();
   pushed = "new";
   await context.monitor.discover();
@@ -473,7 +552,7 @@ test('GitHub 仓库隔离状态重启保留，全部不可见时不伪造成功�
 test('GitHub 完整目录重现立即恢复探测，持续目录不反复清除隔离',async()=>{
   const c=fixture();await c.monitor.pollHeads();
   const bad=GITHUB_REPOSITORIES[0];
-  c.api.rest=async path=>({data:GITHUB_REPOSITORIES.filter(n=>n.startsWith(path.includes('flap-sh')?'flap-sh/':'four-meme-community/')).map(n=>({full_name:n,node_id:c.heads.get(n).id}))});
+  c.api.rest=async path=>({data:GITHUB_REPOSITORIES.filter(n=>n.startsWith(path.split('/')[2]+'/')).map(n=>({full_name:n,node_id:c.heads.get(n).id}))});
   await c.monitor.discover();
   c.api.heads=async names=>({data:Object.fromEntries(names.map((n,i)=>['repo'+i,n===bad?null:c.heads.get(n)]))});
   await c.monitor.pollHeads();await c.monitor.pollHeads();
