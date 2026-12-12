@@ -51,8 +51,9 @@ export function createFourmemeSafeMonitor({ store, rpcBatch, fetchFn = fetch, no
   wake = () => {}, stopped = () => false, onRequest = () => {}, enabled = true,
   apiKeys = [], credentialSource = 'fourmeme', intervalMs = 10_000, activeIntervalMs = 5_000,
   timeoutMs = 5_000, roundTimeoutMs = 30_000, identityIntervalMs = 60_000,
-  scan = runSafeProposalScan } = {}) {
+  scan = runSafeProposalScan, readSharedPool } = {}) {
   let current = null;
+  let poolReadFailed = false;
   const read = () => store.state.fourmemeSafe || createSafeProposalState([FOURMEME_SAFE]);
   const period = () => Object.values(read().proposals || {}).some(p => ACTIVE.has(p.status)) ? activeIntervalMs : intervalMs;
   const assertActive = task => {
@@ -82,6 +83,20 @@ export function createFourmemeSafeMonitor({ store, rpcBatch, fetchFn = fetch, no
     }, timeoutMs, task.signal, 'Four.meme Safe RPC 超时');
     try {
       const result = await withAbortSignal(async () => {
+        // The setup command atomically replaces the root file. Refresh before
+        // the engine computes eligibility, even when every old key is cooling.
+        if (credentialSource === 'shared-existing' && readSharedPool) {
+          try {
+            const raw = readSharedPool().match(/^FLAP_SAFE_API_KEYS=(.*)$/m)?.[1]?.trim() || '';
+            const keys = normalizeSafeApiKeys(raw.replace(/^(["'])(.*)\1$/, '$2'));
+            if (!keys.length || keys.some(key => /["'\\#\x00-\x1f\x7f]/.test(key))) throw Error();
+            apiKeys = keys;
+            poolReadFailed = false;
+          } catch {
+            poolReadFailed = true;
+            if (!apiKeys.length) throw Error('Safe 共享轮换池读取失败');
+          }
+        }
         if (!apiKeys.length) throw Error('未配置 Safe API 凭证；未发送匿名请求');
         let identityFailure = '';
         if (!draft.identity || now() - draft.identity.checkedAt >= identityIntervalMs) {
@@ -117,6 +132,15 @@ export function createFourmemeSafeMonitor({ store, rpcBatch, fetchFn = fetch, no
             return response;
           } });
         assertActive(task);
+        // A persisted execution retry can outlive the exhausted pool by days.
+        // Resume on the next tick, without clearing account or index backoff.
+        if (scanned.successfulSafes > 0 && draft.apiNextAttemptAtMs <= now() + 5000) {
+          const safe = draft.safes[FOURMEME_SAFE];
+          if (safe.executionHistoryError?.includes('Safe API 轮换池冷却中')) safe.executionHistoryNextAttemptAtMs = 0;
+          for (const record of Object.values(draft.proposals)) {
+            if (record.executionError?.includes('Safe API 轮换池冷却中')) record.executionNextAttemptAtMs = 0;
+          }
+        }
         // Optional amount metadata is bounded; missing decimals remain explicitly
         // unknown. It never gates progress indefinitely or invokes an AI service.
         const assets = [...new Set((draft.pendingChanges || []).flatMap(c => (c.actions || []).map(a => a.asset)))]
@@ -205,6 +229,7 @@ export function createFourmemeSafeMonitor({ store, rpcBatch, fetchFn = fetch, no
     summary() {
       const state = read();
       return { enabled, configured: !!apiKeys.length, credentialSource, intervalMs: period(), aiEnabled: false,
+        apiKeyCount: apiKeys.length, poolReadFailed,
         safe: FOURMEME_SAFE, identity: state.identity, identityError: state.identityError || '',
         currentNonce: state.safes?.[FOURMEME_SAFE]?.currentNonce, lastPollAt: state.lastRunAt,
         executionGap: state.safes?.[FOURMEME_SAFE]?.executionGap || null,

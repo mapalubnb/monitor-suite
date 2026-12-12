@@ -1,5 +1,9 @@
 # Monitor Suite 📡
 
+## 2026/12/12 Four.meme Safe 共享轮换池更新（Suite 1.12.124 / Four.meme 1.5.55）
+
+Four.meme 启动时使用根目录 `.env` 中的 `FLAP_SAFE_API_KEYS` 共享池时，每轮 Safe 检查前会重新读取名单。新增 Key 自动参与轮换，旧 Key 保留各自冷却。临时读失败或空名单沿用上次有效配置，运行指标 `safe.poolReadFailed` 标记异常，`safe.apiKeyCount` 显示加载数量。彻底停用请设置 `FOURMEME_SAFE_MONITOR=false` 并重启。专用凭证和进程注入的池仍按启动配置优先。两边调度、状态、队列独立。
+
 ## 2026/12/9 bnb-chain 新增公开仓库监控（Suite 1.12.123 / Four.meme 1.5.54）
 
 新增 `bnb-chain` 公开仓库发现。首次完整分页静默记录现有仓库的 node ID，仅保留此前已监控仓库；以后新出现的公开仓库自动通知并纳入默认分支提交监控。旧仓库更名、暂时不可见后恢复不冒充新仓库；新公开也可能是转入或私有转公开，不断言刚创建。已有 `bnb-chain/bnb-chain.github.io` 的 SHA 和监控保留，其余历史仓库不批量订阅、不回放历史。

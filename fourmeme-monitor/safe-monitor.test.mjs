@@ -57,6 +57,47 @@ test('Four.meme Safe配置独立，显式关闭和已有凭证回退不修改Fla
   assert.equal(env.FLAP_SAFE_API_KEYS, 'one,two');
 });
 
+test('共享池 12 组全部 429 后追加 3 组，下一轮使用新凭证并保留原冷却和提案', async () => {
+  const old = Array.from({ length: 12 }, (_, i) => 'fixture-old-' + i);
+  let source = 'FLAP_SAFE_API_KEYS=' + old.join(',');
+  const f = fixture({}, { apiKeys: old, credentialSource: 'shared-existing', readSharedPool: () => source });
+  await f.poll();
+  const seen = Object.keys(f.disk.fourmemeSafe.proposals);
+  f.data.status = 429;
+  await f.poll();
+  const cooled = f.disk.fourmemeSafe.apiAccounts;
+  assert.equal(Object.keys(cooled).length, 12);
+  assert.ok(Object.values(cooled).every(x => x.apiNextAttemptAtMs > Date.now()));
+  const requests = f.data.requests.length;
+  source = 'FLAP_SAFE_API_KEYS="' + old.join(',') + ',fixture-new-a,fixture-new-b,fixture-new-c,fixture-new-c"\r\n';
+  f.data.status = 200;
+  assert.equal(await f.poll(), true);
+  assert.equal(f.data.requests.length, requests + 1);
+  assert.equal(f.monitor.summary().apiKeyCount, 15);
+  assert.equal(f.disk.fourmemeSafe.apiAccountIds.length, 15);
+  for (const [id, record] of Object.entries(cooled)) assert.deepEqual(f.disk.fourmemeSafe.apiAccounts[id], record);
+  assert.deepEqual(Object.keys(f.disk.fourmemeSafe.proposals), seen);
+  assert.doesNotMatch(JSON.stringify([f.disk, f.monitor.summary()]), /fixture-(old|new)/);
+});
+
+test('共享文件暂时读取失败时保留上次有效池，恢复后支持缩减，独立凭证不读共享池', async () => {
+  let source = 'FLAP_SAFE_API_KEYS=fixture-a,fixture-b', reads = 0;
+  const readSharedPool = () => { reads++; if (!source) throw Error('fixture-private'); return source; };
+  const f = fixture({}, { credentialSource: 'shared-existing', readSharedPool });
+  await f.poll();
+  source = '';
+  await f.poll();
+  assert.equal(f.monitor.summary().apiKeyCount, 2);
+  assert.equal(f.monitor.summary().poolReadFailed, true);
+  assert.doesNotMatch(JSON.stringify(f.disk), /fixture-private/);
+  source = 'FLAP_SAFE_API_KEYS=fixture-b';
+  await f.poll();
+  assert.equal(f.disk.fourmemeSafe.apiAccountIds.length, 1);
+  assert.equal(f.monitor.summary().poolReadFailed, false);
+  await fixture({}, { readSharedPool }).poll();
+  assert.equal(reads, 3);
+});
+
 test('Four.meme Safe首次待执行通知、金额、独立字段和AI关闭；重启不重复', async () => {
   const old = { githubMonitor: { jobs: [{ id: 'gap' }] }, actorNotificationLedger: { entries: { old: true } }, flap: { untouched: true } };
   const f = fixture(old); assert.equal(f.monitor.interval(), 10000);
@@ -93,6 +134,30 @@ test('Four.meme执行失败不能标成成功', async () => {
   const f = fixture(); await f.poll(); f.data.nonce = 151; f.data.proposals = [];
   f.data.detail = { ...proposal(), isExecuted: true, isSuccessful: false, transactionHash: TX };
   await f.poll(); assert.match(f.disk._notificationOutbox.at(-1).payload.title, /执行失败/);
+});
+
+test('重启加载新池后唤醒旧池冷却的执行缺口，真实补齐前保留游标', async () => {
+  const old = fixture(); old.data.proposals = []; await old.poll();
+  const state = old.disk.fourmemeSafe;
+  const safe = state.safes[FOURMEME_SAFE];
+  safe.executionHistoryNextAttemptAtMs = Date.now() + 86400000;
+  safe.executionHistoryError = 'Safe 执行补查保留缺口：Safe API 轮换池冷却中';
+  state.apiAccounts[state.apiAccountIds[0]].apiNextAttemptAtMs = safe.executionHistoryNextAttemptAtMs;
+  const f = fixture(old.disk, { apiKeys: ['test-key', 'additional'] });
+  f.data.proposals = []; f.data.nonce = 151;
+  f.data.status = 503;
+  await f.poll();
+  assert.ok(f.monitor.summary().executionHistoryRetryAt > Date.now());
+  f.data.status = 200;
+  f.store.state.fourmemeSafe.apiAccounts[f.disk.fourmemeSafe.apiAccountIds[1]].apiNextAttemptAtMs = 0;
+  f.advance(60000);
+  f.data.history = [{ ...proposal(), isExecuted: true, isSuccessful: true, transactionHash: TX }];
+  assert.equal(await f.poll(), true);
+  assert.deepEqual(f.monitor.summary().executionGap, { from: 150, to: 150 });
+  assert.equal(f.monitor.summary().executionHistoryRetryAt, 0);
+  await f.poll();
+  assert.equal(f.monitor.summary().executionGap, null);
+  assert.deepEqual(f.disk._notificationOutbox.flatMap(n => n.payload.fourmemeSafe?.changes || []).map(c => c.nonce), [150]);
 });
 
 test('Four.meme补抓两次轮询间直接执行的提案，索引缺口不跳过且重启去重', async () => {
