@@ -103,11 +103,18 @@ export function createFourmemeSafeMonitor({ store, rpcBatch, fetchFn = fetch, no
           try {
             const [block] = await call([{ method: 'eth_blockNumber', params: [] }]);
             if (!/^0x[a-f0-9]+$/i.test(block || '')) throw Error('Safe 核验区块无效');
-            const values = await call([
+            const identityCalls = [
               { method: 'eth_call', params: [{ to: FOURMEME_SAFE, data: '0xa0e67e2b' }, block] },
               { method: 'eth_call', params: [{ to: FOURMEME_SAFE, data: '0xe75235b8' }, block] },
               { method: 'eth_getStorageAt', params: [FOURMEME_SAFE, '0x0', block] },
-            ]);
+            ];
+            let values = await call(identityCalls);
+            // A second provider may not yet serve the sampled height. Retry
+            // missing values once at the same block, never mix identities.
+            if (values.some(v => v == null || v === '0x')) {
+              assertActive(task);
+              values = await call(identityCalls);
+            }
             const identity = decodeIdentity(values, block, now());
             if (draft.identity && JSON.stringify([draft.identity.owners, draft.identity.threshold, draft.identity.singleton]) !== JSON.stringify([identity.owners, identity.threshold, identity.singleton])) {
               notices.push(notification('签名配置变更', `${cardStatus('changed', '签名配置已核验')}\n管理 Safe：${FOURMEME_SAFE}\n门槛：${draft.identity.threshold}/${draft.identity.owners.length} → ${identity.threshold}/${identity.owners.length}\n当前成员：\n${identity.owners.join('\n')}\n实现：${draft.identity.singleton} → ${identity.singleton}\n核验区块：${identity.block}`, 'red'));

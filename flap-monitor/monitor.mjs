@@ -9,6 +9,7 @@ import { SAFE_QUEUE_API_BASE_URL } from './safe-queue-api.mjs';
 import { createDeadlineSignal, withDeadline } from '../shared/request-deadline.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
 import { createRpcControl, rpcCacheTtl, createRpcErrorLogger, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
+import { createPageDelivery } from './page-delivery.mjs';
 import { readSnapshot, createSnapshotStore } from "../shared/snapshot-store.cjs";
 import { recoverLiveCursor, activateHistoryGap, selectReadyHistoryRange, deferHistoryRange, readAvailableLogWindow } from "../shared/scan-recovery.mjs";
 import { buildVaultFactoryLaunchUrl } from "./vault-links.mjs";
@@ -62,7 +63,7 @@ import {
   ingestFactoryPoolEvent,
   mergePendingFactoryPoolChanges,
   runFactoryPoolScan,
-  saveFactoryPoolState,
+  saveFactoryPoolState, refreshCandidateVerificationHealth,
 } from "./factory-pool-monitor.mjs";
 import {
   CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS,
@@ -1891,7 +1892,7 @@ function buildFlapFullDiff({ diffTitle = "=== Flap.sh 详细 Diff ===", url = ""
   ].join("\n");
 }
 
-async function sendFlapChangeNotification(notification, { moduleContext = "Flap.sh 页面变更", diffTitle = "=== Flap.sh 详细 Diff ===", titlePrefix = "" } = {}) {
+async function sendFlapChangeNotification(notification, { delivery = {}, moduleContext = "Flap.sh 页面变更", diffTitle = "=== Flap.sh 详细 Diff ===", titlePrefix = "" } = {}) {
   const n = applyBusinessPriorityTitle(notification, { titlePrefix });
   if (n.meta.assetStats && n.meta.i18nDiffs) n.meta.assetStats.i18nDiffs = n.meta.i18nDiffs;
   const briefingInput = buildBriefingInput(n.url, n.changes, n.meta.assetStats, n.meta.caStoreVaultDiffs);
@@ -1900,7 +1901,7 @@ async function sendFlapChangeNotification(notification, { moduleContext = "Flap.
   const fullDiff = buildFlapFullDiff({ diffTitle, url: n.url, changes: n.changes, meta: n.meta });
   const diffFilePath = saveDiffLocally(n.title, fullDiff);
   const aiInput = n.skipAi ? briefingInput : fullDiff;
-  const cardOpts = { diffButtonText: "下载完整 DIFF" };
+  const cardOpts = { ...delivery, diffButtonText: "下载完整 DIFF" };
   const messageId = await sendNotificationMaybeAi({ title: n.title, content: cardContent, template: n.template, moduleContext: n.moduleContext || moduleContext, aiInput, enrichFn: (summary) => {
     if (n.content) return enrichExistingCardContentWithAi(n.content, summary);
     return buildCardBriefing(n.url, summary, n.meta.assetStats, n.meta.textChangeCount, n.meta.i18nChangeCount, n.meta.i18nDiffs, n.meta.textChanges, n.meta.caStoreVaultDiffs);
@@ -2708,13 +2709,15 @@ function bscRpcTimeoutMs(method, params = []) {
 function orderedBscRpcIndexes(preferenceKey, urls = CONFIG.bscRpcUrls, request = {}) {
   const health = bscRpcHealthByKey.get(preferenceKey) || new Map();
   const preferredIndex = preferredBscRpcIndexByKey.get(preferenceKey);
+  const pressure = [];
+  const score = index => pressure[index] ??= rpcControl.pressure(urls[index], request) * 1000;
   return urls.map((_, index) => index).filter(index => !rpcControl.cooldown(urls[index])).sort((left, right) => {
     const leftHealth = health.get(left);
     const rightHealth = health.get(right);
     const leftLatency = leftHealth?.failedAt && Date.now() - leftHealth.failedAt > 60_000 ? null : leftHealth?.latencyMs;
     const rightLatency = rightHealth?.failedAt && Date.now() - rightHealth.failedAt > 60_000 ? null : rightHealth?.latencyMs;
-    const leftScore = (leftLatency ?? (left === preferredIndex ? 250 : 1_000 + left * 10)) + rpcControl.pressure(urls[left], request) * 1000;
-    const rightScore = (rightLatency ?? (right === preferredIndex ? 250 : 1_000 + right * 10)) + rpcControl.pressure(urls[right], request) * 1000;
+    const leftScore = (leftLatency ?? (left === preferredIndex ? 250 : 1_000 + left * 10)) + score(left);
+    const rightScore = (rightLatency ?? (right === preferredIndex ? 250 : 1_000 + right * 10)) + score(right);
     return leftScore - rightScore;
   });
 }
@@ -3527,23 +3530,11 @@ function mergeFactoryPoolCandidate(current = {}, incoming = {}) {
 }
 
 function mergeFactoryPoolVerificationHealth(state) {
-  const candidates = Object.values(state.candidates || {});
-  const pending = candidates.filter(candidate => candidate?.pendingVerification);
-  const failing = pending.filter(candidate => candidate?.lastVerifyError);
-  const latestFailure = [...failing].sort((left, right) =>
-    (right.lastVerifyAttemptAtMs || 0) - (left.lastVerifyAttemptAtMs || 0))[0];
-  const previous = state.verificationHealth || {};
-  state.verificationHealth = {
-    pendingCount: pending.length,
-    failingCount: failing.length,
-    consecutiveFailures: failing.reduce((total, candidate) => total + (candidate.consecutiveVerifyFailures || 0), 0),
-    lastError: latestFailure?.lastVerifyError || "",
-    lastFailureAt: latestFailure?.lastVerifyFailureAt || previous.lastFailureAt || "",
-    lastSuccessAt: failing.length === 0 ? (previous.lastSuccessAt || ts()) : (previous.lastSuccessAt || ""),
-  };
-  state.lastError = failing.length > 0
-    ? `候选复核失败 ${failing.length} 个：${latestFailure.quoteToken}｜${latestFailure.lastVerifyError}`
-    : "";
+  const health = refreshCandidateVerificationHealth(state);
+  if (!health.failingCount) {
+    health.lastSuccessAt ||= ts();
+    state.lastError = '';
+  }
 }
 
 function mergeFactoryPoolScanState(target, incoming) {
@@ -5811,7 +5802,7 @@ function omitStandaloneCaStoreVaultDiffs(notification) {
   };
 }
 
-async function sendCaStoreVaultChangeNotification(notification) {
+async function sendCaStoreVaultChangeNotification(notification, delivery = {}) {
   appendHistory("castore-vault", notification.title, notification.content.slice(0, 500), notification.aiInput || "");
   const messageId = await sendThenEnrichWithAi(
     notification.title,
@@ -5823,7 +5814,7 @@ async function sendCaStoreVaultChangeNotification(notification) {
     null,
     notification.url,
     aiIntroduceCaStoreVault,
-    alertMentionCardOptions(),
+    { ...alertMentionCardOptions(), ...delivery },
   );
   if (!messageId) throw new Error("CAStore 变更消息未送达，保留快照等待重试");
   return messageId;
@@ -7378,6 +7369,19 @@ function buildFlapRestartCard(snapshot, checks, factoryState) {
 async function startMonitor() {
   let snapshot = loadSnapshot() || { pages: {}, vaultFactories: {} };
   const scheduledRuns = new Set();
+  const pageDelivery = createPageDelivery({
+    snapshot, save: saveSnapshot,
+    saveQueue: pageOutbox => getSnapshotStore().update({ pageOutbox }),
+    onError: error => log('[页面待发] 保留记录重试：' + error.message),
+    deliver: async ({ kind, card, mention }, delivery) => {
+      if (kind === 'page') return sendFlapChangeNotification(card, { delivery });
+      if (kind === 'vault') return sendCaStoreVaultChangeNotification(card, delivery);
+      if (kind === 'factory') return sendCardViaApi(card.title, card.content, card.template, undefined,
+        { ...(mention ? alertMentionCardOptions() : {}), ...delivery });
+      if (kind === 'health') return sendFeishu(card.title, card.content, card.template, delivery);
+      throw Error('无法识别页面待发类型');
+    },
+  });
   const scheduledTimers = new Set();
   function scheduleTask(run, delay) {
     if (isShuttingDown) return;
@@ -7394,6 +7398,7 @@ async function startMonitor() {
     for (const timer of scheduledTimers) clearTimeout(timer);
     scheduledTimers.clear();
     await Promise.allSettled([...scheduledRuns]);
+    await pageDelivery.stop();
     saveSnapshot(snapshot);
   };
   const factoryPoolState = loadFactoryPoolState(CONFIG.factoryPoolMonitor.stateFile, CONFIG.factoryPoolMonitor.proxy);
@@ -7444,6 +7449,7 @@ async function startMonitor() {
   });
   global.__startupNotifier = startupNotifier;
   void startupNotifier.refresh();
+  const pageTimings = { attempts: 0, completed: 0 };
   let lastMetricsAt = 0;
   function saveRpcMetrics() {
     if (Date.now() - lastMetricsAt < 10_000) return;
@@ -7455,7 +7461,9 @@ async function startMonitor() {
       ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiAudit', vaultUiAuditJob],
     ].map(([name, job]) => [name, job.snapshot()]));
     writeFileSync(file + ".tmp", JSON.stringify({ updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), memory: process.memoryUsage(), jobs,
-      registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), pageHealth: snapshot.pageHealth || {}, vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
+      pagePending: pageDelivery.size(),
+      scans: { page: pageTimings, factory: factoryPoolState.lastRealtimeRunAt,
+        integrity: contractIntegrityState.lastCoreScanAt, safe: safeProposalState.lastSuccessAt }, registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), pageHealth: snapshot.pageHealth || {}, vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
       publicPoolArchive: { count: Object.keys(earlySignalState.publicPoolArchive?.events || {}).length,
         summarySentAt: earlySignalState.publicPoolSummary?.sentAt, summaryError: earlySignalState.publicPoolSummary?.lastError },
       earlyScanTimings: earlySignalState.scanTimings || {}, cowTransport: earlySignalState.cowTransport || {},
@@ -7468,6 +7476,7 @@ async function startMonitor() {
     // Drain pending notifications even while every data source is backing off.
     void deliverEarly();
     if (safeAi) void safeAi.tick();
+    pageDelivery.wake();
   }, 10_000);
   rpcMetricsTimer.unref();
   const receiptHints = new Map(), priorityTokens = new Set(), externalJobs = new Map();
@@ -7703,6 +7712,7 @@ async function startMonitor() {
       },
       onReplacement: tx => observePendingReplacement(snapshot.registryMonitor, tx, () => saveRegistrySnapshot(snapshot)),
       onHealth: health => {
+        if (health.stalls > (registryPendingHealth.stalls || 0)) log('[Flap pending 注册] 数据流静默，重新订阅，累计 ' + health.stalls + ' 次');
         if (registryPendingHealth.status !== health.status) log(`[Flap pending 注册] ${health.status}｜${health.endpoint || ''}｜模式 ${CONFIG.registryMonitor.pendingMode}`);
         if (health.dropped > (registryPendingHealth.dropped || 0)) log(`[Flap pending 丢弃] ${JSON.stringify({ dropped: health.dropped, recentDrops: health.recentDrops })}`);
         registryPendingHealth = health;
@@ -7960,7 +7970,7 @@ async function startMonitor() {
     if (safeAi) await safeAi.stop();
   };
   // failCounts 改为对象结构，记录失败次数、最近错误信息和时间
-  const failCounts = {};  // key -> { count, lastMsg, lastFailTime, hourlyErrors }
+  const failCounts = {};  // key -> { count, lastMsg, lastFailTime }
   const backoffSkips = {};  // key -> number of polls skipped due to domain backoff
   let pollCount = 0;
   let isPolling = false;
@@ -8025,7 +8035,7 @@ async function startMonitor() {
   let needsInit = false;
   for (const url of CONFIG.urls) {
     const key = urlToKey(url);
-    failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0, hourlyErrors: [] };
+    failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
     if (!snapshot.pages[key]) needsInit = true;
   }
 
@@ -8183,9 +8193,8 @@ async function startMonitor() {
   function scheduleFactoryRealtimeNext(delayMs = CONFIG.factoryPoolMonitor.intervalMs) {
     scheduleTask(async () => {
       const startedAt = Date.now();
-      await factoryPoolRealtimePoll();
-      const elapsed = Date.now() - startedAt;
-      scheduleFactoryRealtimeNext(Math.max(0, CONFIG.factoryPoolMonitor.intervalMs - elapsed));
+      try { await factoryPoolRealtimePoll(); }
+      finally { scheduleFactoryRealtimeNext(Math.max(0, CONFIG.factoryPoolMonitor.intervalMs - (Date.now() - startedAt))); }
     }, delayMs);
   }
 
@@ -8207,8 +8216,8 @@ async function startMonitor() {
   }
   function scheduleFactoryBackgroundNext() {
     scheduleTask(async () => {
-      await factoryPoolBackgroundPoll();
-      scheduleFactoryBackgroundNext();
+      try { await factoryPoolBackgroundPoll(); }
+      finally { scheduleFactoryBackgroundNext(); }
     }, factoryBackgroundTickMs);
   }
   scheduleFactoryRealtimeNext();
@@ -8218,8 +8227,8 @@ async function startMonitor() {
     if (isShuttingDown || !CONFIG.contractIntegrityMonitor.enabled) return;
     scheduleTask(async () => {
       const startedAt = Date.now();
-      await contractIntegrityPoll();
-      scheduleContractIntegrityNext(Math.max(250, CONFIG.contractIntegrityMonitor.coreIntervalMs - (Date.now() - startedAt)));
+      try { await contractIntegrityPoll(); }
+      finally { scheduleContractIntegrityNext(Math.max(250, CONFIG.contractIntegrityMonitor.coreIntervalMs - (Date.now() - startedAt))); }
     }, delayMs);
   }
   scheduleContractIntegrityNext();
@@ -8256,27 +8265,18 @@ async function startMonitor() {
     }
     isPolling = true;
     pollCount++;
+    pageTimings.attempts++;
+    pageTimings.startedAt = Date.now();
 
     try {
       const notifications = [];
       const roundAssetCache = new Map();
       const roundVaultFactoryEntries = [];
 
-      const applyNotificationSnapshotUpdate = (notification) => {
-        const updates = [
-          ...(notification?.snapshotUpdates || []),
-          ...(notification?.snapshotUpdate ? [notification.snapshotUpdate] : []),
-        ];
-        let changed = false;
-        for (const update of updates) {
-          if (!update) continue;
-          const { key, features } = update;
-          snapshot.pages[key] = features;
-          changed = true;
-        }
-        if (changed) saveSnapshot(snapshot);
-        return changed;
-      };
+      // Stage page baselines locally. No network wait between the durable
+      // publication of a new baseline and its corresponding notifications.
+      const updates = [];
+      pageDelivery.wake();
 
       // 并行抓取所有页面（加错开延迟），每个 task 携带自身 url/key，确保失败时也能归因
       const tasks = CONFIG.urls.map((url, i) => sleep(i * 200).then(async () => {
@@ -8294,12 +8294,11 @@ async function startMonitor() {
       for (const { url, key, html, error } of pageResults) {
         if (error) {
           (snapshot.pageHealth ||= {})[url] = { lastError: error.message, checkedAt: ts() };
-          if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0, hourlyErrors: [] };
+          if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
           const fc = failCounts[key];
           fc.count++;
           fc.lastMsg = error.message;
           fc.lastFailTime = Date.now();
-          fc.hourlyErrors.push(Date.now());
           // 追踪退避跳过次数
           if (error.message?.includes("退避") || error.message?.includes("429") || error.message?.includes("403")) {
             backoffSkips[key] = (backoffSkips[key] || 0) + 1;
@@ -8383,8 +8382,7 @@ async function startMonitor() {
           collectRoundVaultFactory(roundVaultFactoryEntries, url, features);
 
           if (!oldFeatures) {
-            snapshot.pages[key] = features;
-            saveSnapshot(snapshot);
+            updates.push({ key, features });
             continue;
           }
 
@@ -8432,18 +8430,16 @@ async function startMonitor() {
               snapshotUpdate: { key, features },
             });
           } else if (shouldRefreshDerivedFeatureBaseline(oldFeatures, features)) {
-            snapshot.pages[key] = features;
-            saveSnapshot(snapshot);
+            updates.push({ key, features });
             log(`[基线补全] ${url} 已保存 CAstore 机制模板结构，未发现业务变更`);
           }
         } catch (err) {
           (snapshot.pageHealth ||= {})[url] = { lastError: err.message, checkedAt: ts() };
-          if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0, hourlyErrors: [] };
+          if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
           const fc = failCounts[key];
           fc.count++;
           fc.lastMsg = err.message;
           fc.lastFailTime = Date.now();
-          fc.hourlyErrors.push(Date.now());
           if (fc.count === CONFIG.failThreshold) {
             log(`[错误] ${url} 处理失败 ${fc.count} 次：${err.message}`);
             notifications.push({
@@ -8462,32 +8458,34 @@ async function startMonitor() {
         }
       }
 
-      await sendRoundVaultFactoryChange({ snapshot, roundVaultFactoryEntries });
-
-      const notificationsToSend = coalesceFlapNotifications(notifications);
-      if (notificationsToSend.length > 0) {
-        for (let ni = 0; ni < notificationsToSend.length; ni++) {
-          const n = notificationsToSend[ni];
-
-          // 退避恢复通知直接发送，不需要 AI 分析
-          if (n.isRecoveryNotice) {
-            const sent = await sendFeishu(n.title, n.content || n.changes.join("\n"), n.template);
-            if (!sent) throw new Error(`飞书通知发送失败：${n.title}`);
-            applyNotificationSnapshotUpdate(n);
-            continue;
-          }
-
-          for (const diff of getStandaloneCaStoreVaultDiffs(n)) {
-            const card = buildCaStoreVaultChangeNotification(diff, snapshot.vaultFactories || {});
-            await sendCaStoreVaultChangeNotification(card);
-          }
-          const pageNotification = omitStandaloneCaStoreVaultDiffs(n);
-          if (!shouldSuppressCaStoreOnlyPageNotification(n) && hasNotificationPayload(pageNotification)) {
-            await sendFlapChangeNotification(pageNotification);
-          }
-          applyNotificationSnapshotUpdate(n);
+      const records = [];
+      const factoryDraft = { vaultFactories: snapshot.vaultFactories, mechanismFactoryParserVersion: snapshot.mechanismFactoryParserVersion };
+      const factoryResult = await sendRoundVaultFactoryChange({
+        snapshot: factoryDraft, roundVaultFactoryEntries, saveSnapshotFn: () => {},
+        sendCardFn: async (title, content, template, _path, options) => {
+          records.push({ kind: 'factory', card: { title, content, template }, mention: Boolean(options) });
+          return 'staged';
+        },
+      });
+      for (const n of coalesceFlapNotifications(notifications)) {
+        const { snapshotUpdate, snapshotUpdates, ...card } = n;
+        if (snapshotUpdate) updates.push(snapshotUpdate);
+        if (snapshotUpdates) updates.push(...snapshotUpdates);
+        if (n.isRecoveryNotice) {
+          records.push({ kind: 'health', card: { title: n.title, content: n.content || n.changes.join("\n"), template: n.template } });
+          continue;
         }
+        for (const diff of getStandaloneCaStoreVaultDiffs(n)) {
+          records.push({ kind: 'vault', card: buildCaStoreVaultChangeNotification(diff, factoryDraft.vaultFactories || {}) });
+        }
+        const page = omitStandaloneCaStoreVaultDiffs(card);
+        if (!shouldSuppressCaStoreOnlyPageNotification(n) && hasNotificationPayload(page)) records.push({ kind: 'page', card: page });
       }
+      pageDelivery.publish(records, updates, factoryResult.changed ? factoryDraft : {});
+      pageTimings.completed++;
+      pageTimings.finishedAt = Date.now();
+      pageTimings.durationMs = pageTimings.finishedAt - pageTimings.startedAt;
+      pageDelivery.wake();
 
       // 记录最后检测时间
       try { writeFileSync(join(__dirname, "lastpoll.txt"), ts(), "utf-8"); } catch (_) {}
@@ -8530,12 +8528,13 @@ async function startMonitor() {
   });
 
   // 带抖动的定时轮询
-  function scheduleNext() {
-    const interval = CONFIG.pollIntervalMs + (Math.random() - 0.5) * 2 * CONFIG.jitterMs;
+  function scheduleNext(elapsed = 0) {
+    const interval = Math.max(250, CONFIG.pollIntervalMs + (Math.random() - 0.5) * 2 * CONFIG.jitterMs - elapsed);
     scheduleTask(async () => {
+      const startedAt = Date.now();
       try { await poll(); }
       catch (err) { log(`[轮询异常] ${err.message}`); }
-      finally { scheduleNext(); }
+      finally { scheduleNext(Date.now() - startedAt); }
     }, interval);
   }
 

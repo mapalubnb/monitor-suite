@@ -348,3 +348,14 @@ test('确认卡片尚未编辑时发生重组，原 pending 卡片仍得到纠�
   } });
   assert.equal(record.patchedStatus, 'withdrawn');
 });
+
+test('有 pong 但无有效 pending 消息时识别静默，重连后有独立宽限期', async () => {
+  const {pendingStreamFailure}=await import('./pending-stream.mjs');
+  const h={status:'subscribed', messages:10000,hashesIgnored:10000};
+  assert.match(pendingStreamFailure(h,1000,70000,70000),/有效/);
+  assert.equal(pendingStreamFailure(h,70000,70000,70001),'');
+  h.lastTransactionAtMs=80000;
+  assert.equal(pendingStreamFailure(h,1000,90000,90000),'');
+  assert.match(pendingStreamFailure(h,1000,90000,136000),/心跳/);
+  assert.match(pendingStreamFailure({status:'connecting'},0,20000,20000),/订阅/);
+});

@@ -18,10 +18,12 @@ export async function verifyCreatorCandidate(contract, candidate, rpc) {
   if (normalized(transaction.from) !== normalized(candidate.creator) || normalized(receipt.from) !== normalized(transaction.from)) throw new Error("创建者与交易/回执发起者不匹配");
   const [block] = await rpc([{ method: "eth_getBlockByNumber", params: [receipt.blockNumber, false] }]);
   if (!block || normalized(block.hash) !== normalized(receipt.blockHash) || block.number !== receipt.blockNumber || !block.transactions?.some(item => normalized(typeof item === "string" ? item : item.hash) === txHash)) throw new Error("创建交易不在核验区块中，保留候选");
+  if (candidate.blockHash && (normalized(candidate.blockHash) !== normalized(block.hash)
+      || candidate.blockNumber !== Number(BigInt(block.number)))) throw Error('创建交易与候选部署区块不匹配');
   return { creator: normalized(transaction.from), txHash, source: candidate.source || "verified_creation", evidence: "direct_creation_receipt", blockNumber: Number(BigInt(receipt.blockNumber)), blockHash: normalized(block.hash), updatedAt: formatBeijingTime() };
 }
 
-export async function discoverCreators({ previous = {}, contracts, known = {}, lookup, rpc, now = Date.now }) {
+export async function discoverCreators({ previous = {}, contracts, known = {}, hints = {}, lookup, rpc, now = Date.now }) {
   const state = structuredClone(previous);
   state.creators ||= {};
   state.pending ||= {};
@@ -30,6 +32,15 @@ export async function discoverCreators({ previous = {}, contracts, known = {}, l
   const targets = new Set(missing.map(item => item.address));
   for (const address of Object.keys(state.pending)) if (!targets.has(address)) delete state.pending[address];
   for (const item of missing) state.pending[item.address] ||= { labels: item.labels || [], firstSeenAt: now(), attempts: 0, nextRetryAt: 0, lastError: "等待创建者来源" };
+  // Discovered deployment transactions are hints only. Proof is re-read
+  // using the normal rate-limited RPC path before any address is watched.
+  for (const { address } of missing) {
+    const pending = state.pending[address], hint = hints[address];
+    if (!hint || pending.candidate || pending.lastHint === hint.txHash) continue;
+    pending.candidate = structuredClone(hint);
+    pending.lastHint = hint.txHash;
+    pending.nextRetryAt = 0;
+  }
   const due = missing.filter(item => (state.pending[item.address].nextRetryAt || 0) <= now());
   if (due.some(item => !state.pending[item.address].candidate)) {
     const local = { creators: { ...known, ...state.creators }, creatorLookup: state.lookup };
@@ -44,7 +55,8 @@ export async function discoverCreators({ previous = {}, contracts, known = {}, l
       state.lookup.lastError = error.message;
     }
   }
-  const selected = due.sort((left, right) => (state.pending[left.address].lastAttemptAt || 0) - (state.pending[right.address].lastAttemptAt || 0)).slice(0, 2);
+  const selected = due.sort((left, right) => Number(Boolean(state.pending[right.address].candidate)) - Number(Boolean(state.pending[left.address].candidate))
+    || (state.pending[left.address].lastAttemptAt || 0) - (state.pending[right.address].lastAttemptAt || 0)).slice(0, 2);
   for (const item of selected) {
     const pending = state.pending[item.address];
     pending.attempts++;

@@ -489,3 +489,48 @@ test('新增地址独立生效区块，旧地址掉线期间历史仍连续补�
   const m = createFourmemeAddressMonitor({ ...f.opts, catalog: cat }); await m.poll();
   assert.equal(f.disk._notificationOutbox.length, 1); assert.equal(f.disk.fourmemeAddresses.catalog[1].activationBlock, 103);
 });
+
+test('长期缺失锚块恢复实时窗口，完整保留原区间和目录；写盘失败及重启安全', async () => {
+  const f = fixture();
+  await f.monitor.poll();
+  const old = f.disk.fourmemeAddresses;
+  f.data.head = 5001;
+  for (let n=4980; n<=5001; n++) f.data.chain.set(n, { number: hex(n), hash: h(n+1000), parentHash: h(n+999), timestamp: hex(1795000000+n), transactions: [] });
+  f.data.chain.delete(100);
+  f.add(4999);
+  const opts = { ...f.opts, feed: () => ({latestHeadBlock:5001}), verifyBoundary: async n => f.data.chain.get(n) };
+  const monitor = createFourmemeAddressMonitor(opts);
+  await assert.rejects(createFourmemeAddressMonitor({ ...opts, verifyBoundary: async n=>({...f.data.chain.get(n),hash:h(1)}) }).poll(), /边界/);
+  assert.equal(f.disk.fourmemeAddresses.cursor,100);
+  f.failWrite = true;
+  await assert.rejects(monitor.poll(), /disk full/);
+  assert.equal(f.disk.fourmemeAddresses.realtimeGaps, undefined);
+  f.failWrite = false;
+  await monitor.poll();
+  const state=f.disk.fourmemeAddresses, gap=state.realtimeGaps[0];
+  assert.deepEqual([state.cursor,gap.from,gap.to,gap.cursor], [5000,101,4980,100]);
+  assert.deepEqual(gap.anchors, old.anchors);
+  assert.deepEqual(gap.catalog, old.catalog);
+  assert.equal(gap.endHash,h(5980));
+  assert.equal(f.disk._notificationOutbox.length,1);
+  const again=fixture(f.disk);
+  again.data.chain=f.data.chain;
+  again.data.head=5001;
+  await again.monitor.poll();
+  assert.deepEqual(again.disk.fourmemeAddresses.realtimeGaps,[gap]);
+  assert.equal(again.disk._notificationOutbox.length,1);
+});
+
+test('旧消息持续抵达不阻止独立头块核验，超大跳变不用单个订阅值', async () => {
+  const {createHeadReader}=await import('./verified-head.mjs');
+  let now=100000, calls=0;
+  const feed={connected:true, lastHeadAt:now,latestHeadBlock:1000, chainTime:1000};
+  const latest=createHeadReader({feed:()=>feed,now:()=>now,read:async()=>{calls++;return 2200;}});
+  assert.deepEqual(await Promise.all([latest(),latest()]),[2200,2200]);
+  assert.equal(calls,1);
+  feed.latestHeadBlock=2201;feed.chainTime=now;
+  assert.equal(await latest(),2201);
+  feed.latestHeadBlock=50000;
+  assert.equal(await latest(),2200);
+  assert.equal(calls,2);
+});

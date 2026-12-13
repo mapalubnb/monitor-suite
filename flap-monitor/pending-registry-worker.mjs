@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import WebSocket from 'ws';
+import { pendingStreamFailure } from './pending-stream.mjs';
 import { decodePendingOperation } from './pending-operations.mjs';
 import { decodePendingRegistration } from './pending-registry.mjs';
 
@@ -35,6 +36,8 @@ function connect() {
   health.status = 'connecting'; health.endpoint = new URL(urls[endpoint % urls.length]).hostname; publish();
   const ws = socket = new WebSocket(urls[endpoint++ % urls.length], { handshakeTimeout: 10000, maxPayload: 262144 });
   started = lastMessage = Date.now();
+  health.connectedAtMs = started;
+  health.lastTransactionAtMs = 0;
   ws.on('open', () => ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_subscribe', params: ['newPendingTransactions', true] })));
   ws.on('pong', () => { lastMessage = Date.now(); });
   ws.on('message', raw => {
@@ -56,6 +59,12 @@ function connect() {
       return;
     }
     if (tx.blockNumber != null || tx.blockHash != null) return;
+    if (/^0x[0-9a-f]{64}$/i.test(tx.hash) && /^0x[0-9a-f]{40}$/i.test(tx.from) && tx.nonce != null) {
+      health.lastTransactionAtMs = workerSeenMs;
+      health.fullTransactions = (health.fullTransactions || 0) + 1;
+      health.silentStreak = 0;
+      health.lastError = '';
+    }
     const from = String(tx.from || '').toLowerCase();
     let nonce; try { nonce = BigInt(tx.nonce).toString(); } catch { return; }
     const key = `${from}:${nonce}`;
@@ -78,7 +87,8 @@ function connect() {
   ws.on('error', error => { health.lastError = error.message; ws.terminate(); });
   ws.on('close', () => {
     health.status = 'reconnecting'; health.subscription = ''; health.reconnects++; publish();
-    const delay = Date.now() - started > 30000 ? 1000 : Math.min(30000, 1000 * 2 ** Math.min(health.reconnects, 5));
+    const delay = health.silentStreak ? Math.min(30000, 1000 * 2 ** Math.min(health.silentStreak - 1, 5))
+      : Date.now() - started > 30000 ? 1000 : Math.min(30000, 1000 * 2 ** Math.min(health.reconnects, 5));
     clearTimeout(retry); retry = setTimeout(connect, delay);
   });
 }
@@ -87,7 +97,14 @@ setInterval(() => {
   for (const [key, at] of seen) if (now - at > 120000) seen.delete(key);
   for (const [key, value] of tracked) if (now - value.at > 1800000) tracked.delete(key);
   if (socket?.readyState === WebSocket.OPEN) {
-    if (now - lastMessage > 45000 || health.status !== 'subscribed' && now - started > 15000) socket.terminate();
+    const failure = pendingStreamFailure(health, started, lastMessage, now);
+    if (failure) {
+      health.lastError = failure;
+      health.silentStreak = (health.silentStreak || 0) + 1;
+      health.stalls = (health.stalls || 0) + 1;
+      health.lastStallAtMs = now;
+      socket.terminate();
+    }
     else socket.ping();
   }
   publish();

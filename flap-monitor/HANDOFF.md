@@ -1,5 +1,11 @@
 # Flap 监控交接
 
+## 2026/12/13 实时覆盖与可靠投递发布记录（Suite 1.12.125）
+
+Flap 1.10.68。pending-registry-worker、pending-stream 按有效交易判断静默，monitor 和 page-delivery 让页面基线跟待发卡片同步提交，复用 shared/transactional-outbox 的续发。补偿页面调度并保护定时器异常恢复，去除无界异常数组。factory-pool-monitor 去重候选健康计算，contract-integrity-monitor、safe-proposal-monitor 紧凑保存，保留所有活动和待发提案，safe-ai-analysis 跳过不变写入。同步状态命令、安装依赖及回归。重启 Flap，注意检查页面积压与 Pending 数据连续性。历史钱包扫描维持停用。
+
+本地隔离 npm run check、逐文件语法及 npm test 1003/1003 通过，含故障、重启、状态渲染与队列回归。不修改配置和既有周期，重启前备份环境、停止后的状态及全部分片。生产实测另记。
+
 ## 2026/12/6 Flap 采集恢复上线验收
 
 业务 49c228f 及兼容性补丁 4fbf56b 均先推 GitHub，再快进服务器；最终 Suite 1.12.122 / Flap 1.10.67。最终本地与服务器隔离全量各 988/988，语法、差异检查通过。真实官网隔离核验提取 54 条工厂配置、24 项机制模板、7048 条语言文本，未解析工厂 0；11 个有效小程序全部成功，TapeX 组件哈希正确，3 项已移除小程序异常归档，没有人工通知。工厂映射按地址去重后 53 个，不等同于配置条数。

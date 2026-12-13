@@ -756,3 +756,12 @@ test("future nonce prevents executable claim and one missing nonce does not bloc
   await pool('url');
   assert.equal(calls.at(-1),'Bearer second');
 });
+
+test('超过500条时活动和待发记录仍全部保留', async () => {
+  const {pruneProposalRecords}=await import('./safe-proposal-monitor.mjs');
+  const proposals=Object.fromEntries(Array.from({length:501},(_,i)=>[i,{status:'pending'}]));
+  const s={proposals:{...proposals,done:{status:'executed'},old:{status:'executed'}},pendingChanges:[{key:'done'}]};
+  pruneProposalRecords(s);
+  assert.equal(Object.keys(s.proposals).length,502);
+  assert.ok(s.proposals.done && !s.proposals.old);
+});

@@ -335,7 +335,7 @@ export function loadContractIntegrityState(path) {
 export function saveContractIntegrityState(path, state) {
   state.schemaVersion = CONTRACT_INTEGRITY_SCHEMA_VERSION;
   const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+  writeFileSync(tmp, JSON.stringify(state), "utf8");
   renameSync(tmp, path);
 }
 

@@ -322,7 +322,7 @@ function firstExistingPath(paths) {
 function mergeActorCheckpoint(snap, baseDir = CONFIG.monitorDir) {
   try {
     const actorPath = join(baseDir, "actor-state.json");
-    if (!existsSync(actorPath)) return snap;
+    if (snap._atomicNotifications || !existsSync(actorPath)) return snap;
     const actor = JSON.parse(readFileSync(actorPath, "utf-8"));
     if (actor?.chainActorMonitor) snap.chainActorMonitor = actor.chainActorMonitor;
   } catch {}
@@ -340,7 +340,9 @@ function buildMonitorContext() {
   if (existsSync(fmSnapPath)) {
     try {
       const stat = statSync(fmSnapPath);
-      const snap = mergeActorCheckpoint(readSnapshot(fmSnapPath), dirname(fmSnapPath));
+      const snap = mergeActorCheckpoint(readSnapshot(fmSnapPath, { fields: new Set(['poolConfig', 'frontendPages', 'apiStructure', 'githubMonitor', 'githubRepos', 'contractFingerprints', 'onchainParams', 'chainActorHistory', 'chainActorMonitor', 'fourmemeAddresses']) }), dirname(fmSnapPath));
+      const addresses = snap.fourmemeAddresses;
+      if (addresses) parts.push('独立地址实时游标 ' + addresses.cursor + '，状态 ' + addresses.health?.status + '，保留历史缺口 ' + (addresses.realtimeGaps?.length || 0) + ' 段');
       parts.push("=== Four.meme 监控快照 ===");
       parts.push(`更新时间: ${formatBeijingTime(stat.mtime)}`);
 

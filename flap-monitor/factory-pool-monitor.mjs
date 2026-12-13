@@ -75,10 +75,6 @@ function hashValue(value) {
   return createHash("sha256").update(String(value || "")).digest("hex");
 }
 
-function normalizeHexWord(value) {
-  return String(value || "").replace(/^0x/i, "").toLowerCase().padStart(64, "0").slice(-64);
-}
-
 export function buildQuoteTokenConfigurationCall(quoteToken) {
   const address = normalizeAddress(quoteToken);
   if (!address) throw new Error(`无效 quoteToken 地址：${quoteToken}`);
@@ -455,7 +451,7 @@ function rememberCandidate(state, item) {
   return true;
 }
 
-function refreshCandidateVerificationHealth(state) {
+export function refreshCandidateVerificationHealth(state) {
   const candidates = Object.values(state.candidates || {});
   const pending = candidates.filter(candidate => candidate?.pendingVerification);
   const failing = pending.filter(candidate => candidate.lastVerifyError);

@@ -57,7 +57,10 @@ export function createAddressRoundRpc({ pool, makePool, request, control, batchS
                 const row = rows.find(r => r.id === p.id);
                 if (!row) throw Error('地址RPC缺少响应');
                 if (row.error) throw Error(row.error.message || '地址RPC失败');
-                if (row.result == null) throw Error('地址RPC头块数据尚未就绪');
+                if (row.result == null) {
+                  const height = p.method === 'eth_getBlockByNumber' ? Number(p.params?.[0]) : NaN;
+                  throw Error('地址RPC数据尚未就绪：' + p.method + (Number.isSafeInteger(height) ? ' 区块 ' + height : ''));
+                }
                 return row.result;
               });
               pinnedPool ||= makePool([url]);

@@ -6,7 +6,7 @@ import { withAbortSignal } from './request-deadline.mjs';
 // snapshot and notifications are persisted by one atomic rename before delivery.
 export function createTransactionalOutbox({ initial = {}, persist, deliver, onError = () => {} }) {
   let root = initial;
-  let draining = false;
+  let draining = false, requestedAgain = false;
   const context = new AsyncLocalStorage();
   const encode = value => JSON.stringify(value);
   const scope = () => {
@@ -81,40 +81,56 @@ export function createTransactionalOutbox({ initial = {}, persist, deliver, onEr
       tx.notifications.length = 0;
     }
   }
+  function makeEntry(payload) {
+    return { id: randomUUID(), payload: JSON.parse(JSON.stringify(payload)), createdAt: Date.now(), attempts: 0, nextAttemptAt: 0, parts: [] };
+  }
+  // External baselines (Flap pages) can share the same synchronous atomic
+  // manifest commit without cloning their full asset store on each scan.
+  function publishBatch(payloads, commit = persist) {
+    if (scope()) throw Error('不可嵌套提交外部快照');
+    const next = { ...root, _notificationOutbox: [...(root._notificationOutbox || []), ...payloads.map(makeEntry)] };
+    commit(next);
+    root = next;
+    if (draining) requestedAgain = true;
+  }
   async function enqueue(payload) {
     if (!scope()) return transaction(() => enqueue(payload));
-    const entry = { id: randomUUID(), payload: JSON.parse(JSON.stringify(payload)), createdAt: Date.now(), attempts: 0, nextAttemptAt: 0, parts: [] };
+    const entry = makeEntry(payload);
     scope().notifications.push(entry);
     return entry.id;
   }
   async function drain(now = Date.now()) {
     scope();
-    if (draining) return;
+    if (draining) { requestedAgain = true; return; }
     draining = true;
     try {
-      // A failed alert must not starve unrelated newer alerts.
-      for (const candidate of [...(root._notificationOutbox || [])]) {
-        if (candidate.nextAttemptAt > now) continue;
-        const update = patch => {
-          const entries = (root._notificationOutbox || []).map(entry => entry.id === candidate.id ? { ...entry, ...patch } : entry);
-          write({ ...root, _notificationOutbox: entries });
-        };
-        try {
-          const id = await deliver(candidate.payload, {
-            deliveryId: candidate.id, sentParts: candidate.parts,
-            cardParts: candidate.cardParts,
-            onPlan: async cardParts => update({ cardParts: structuredClone(cardParts) }),
-            onPartSent: async parts => update({ parts: [...parts] }),
-          });
-          if (!id) throw new Error('通知未返回 message_id');
-          write({ ...root, _notificationOutbox: (root._notificationOutbox || []).filter(entry => entry.id !== candidate.id) });
-        } catch (error) {
-          const attempts = candidate.attempts + 1;
-          update({ attempts, nextAttemptAt: Date.now() + Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8)), lastError: error.message });
-          onError(error);
+      do {
+        requestedAgain = false;
+        // A failed alert must not starve unrelated newer alerts.
+        for (const candidate of [...(root._notificationOutbox || [])]) {
+          if (candidate.nextAttemptAt > now) continue;
+          const update = patch => {
+            const entries = (root._notificationOutbox || []).map(entry => entry.id === candidate.id ? { ...entry, ...patch } : entry);
+            write({ ...root, _notificationOutbox: entries });
+          };
+          try {
+            const id = await deliver(candidate.payload, {
+              deliveryId: candidate.id, sentParts: [...(candidate.parts || [])],
+              cardParts: candidate.cardParts,
+              onPlan: async cardParts => update({ cardParts: structuredClone(cardParts) }),
+              onPartSent: async parts => update({ parts: [...parts] }),
+            });
+            if (!id) throw new Error('通知未返回 message_id');
+            write({ ...root, _notificationOutbox: (root._notificationOutbox || []).filter(entry => entry.id !== candidate.id) });
+          } catch (error) {
+            const attempts = candidate.attempts + 1;
+            update({ attempts, nextAttemptAt: Date.now() + Math.min(300_000, 2_000 * 2 ** Math.min(attempts, 8)), lastError: error.message });
+            onError(error);
+          }
         }
-      }
+        now = Date.now();
+      } while (requestedAgain);
     } finally { draining = false; }
   }
-  return { state, transaction, enqueue, drain, inTransaction: () => !!scope(), flush: () => { if (!scope()) write({ ...root }); }, replace: value => { scope(); root = value; } };
+  return { state, transaction, enqueue, publishBatch, drain, inTransaction: () => !!scope(), flush: () => { if (!scope()) write({ ...root }); }, replace: value => { scope(); root = value; } };
 }

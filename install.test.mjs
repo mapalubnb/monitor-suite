@@ -135,21 +135,11 @@ test("embedded status command JavaScript is syntactically valid", () => {
 });
 
 test("separate Flap deployment copies every runtime module", () => {
-  for (const file of [
-    "monitor.mjs",
-    "factory-pool-monitor.mjs",
-    "compact-factory-pool-state.mjs",
-    "contract-integrity-monitor.mjs",
-    "safe-proposal-monitor.mjs",
-    "quote-token-codec.mjs",
-    "early-signal-monitor.mjs",
-    "realtime-scheduler.mjs",
-    "early-signal-catalog.mjs",
-    "early-signal-topics.mjs",
-    "operational-call-codec.mjs",
-    "package.json",
-  ]) {
-    assert.match(installSource, new RegExp(`cp flap-monitor/${file.replaceAll(".", "\\.")} \\"\\$FLAP_DIR/\\"`));
+  const loops = installSource.match(/for source in flap-monitor\/\*\.mjs; do[\s\S]+?done/g);
+  assert.equal(loops.length, 2);
+  for (const loop of loops) {
+    assert.ok(loop.includes('*.test.mjs) continue'));
+    assert.ok(loop.includes('cp "$source" "$FLAP_DIR/"'));
   }
 });
 
@@ -482,7 +472,7 @@ test('fm-status独立地址包含1秒补扫、目录、缺口和安装依赖', (
   assert.match(text, /归属待独立核验/); assert.match(text, /RPC故障，保留缺口/); assert.match(text, /08｜📦 GitHub/);
   const latest = renderFourmemeStatus({}, { addresses: { enabled: true, confirmations: 0 } });
   assert.match(latest, /头块即扫，不延后/); assert.match(latest, /纯被动代币收款只记录、不推送/);
-  assert.match(installSource, /for source in safe-proposal-monitor operational-call-codec erc4337-codec/);
+  assert.ok(installSource.split('pm2 start "$FOURMEME_DIR/monitor.mjs"')[0].includes('for source in flap-monitor/*.mjs'));
 });
 
 test('fm-status地址区分短暂等待、持续异常和稳定恢复，不将空错误回退到旧状态', () => {
@@ -515,4 +505,12 @@ test('Flap 状态分别显示小程序、页面和执行补查错误以及主动
    {miniApps:{catalog:11,lastSuccess:'最近',errors:{tapex:{message:'component SHA256 不匹配'}},retiredErrors:3},pageHealth:{'https://flap.sh/bnb/CAstore':{lastError:'未解析工厂地址'}}});
  assert.match(output,/Safe 执行补查异常 1 项/); assert.match(output,/小程序采集异常/); assert.match(output,/页面采集异常 1 项/);
  assert.match(output,/SHA256 不匹配/); assert.match(output,/已停用/); assert.match(output,/执行索引暂缺/); assert.match(output,/3 项已归档/);
+});
+
+test('状态报告区分实时健康、历史缺口与纯心跳 Pending',()=>{
+  const a=renderFourmemeStatus({}, {addresses:{enabled:true,gaps:[{from:10,to:90}]}});
+  assert.match(a,/未完成历史区间.*10–90/);
+  const b=renderFlapStatus({}, {}, {}, {}, {}, {registryPending:{status:'subscribed',connectedAtMs:1},pagePending:2});
+  assert.match(b,/Pending 交易流待恢复/);
+  assert.match(b,/页面待发 2 条/);
 });

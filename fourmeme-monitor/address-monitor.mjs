@@ -254,7 +254,7 @@ export function updateAddressHealth(state, { at, head, error, stallMs = 60000, r
     if (at - h.healthySince >= recoveryMs && h.healthyChecks >= 3) {
       h.alerted = false; h.status = 'healthy'; h.lastError = ''; h.failureKind = ''; h.failureSince = null;
       h.recoveredAt = at; h.healthySince = null; h.healthyChecks = 0;
-      return { title: '监控恢复', content: `${cardStatus('healthy', `稳定核验至少 ${Math.floor(recoveryMs / 1000)} 秒 / 游标已推进`)}\n当前游标：${state.cursor} / 头块：${head} / 落后 ${lag} 块\n历史缺口及去重记录保留，连续补扫已恢复。` };
+      return { title: '监控恢复', content: `${cardStatus('healthy', `稳定核验至少 ${Math.floor(recoveryMs / 1000)} 秒 / 游标已推进`)}\n当前游标：${state.cursor} / 头块：${head} / 落后 ${lag} 块\n实时扫描已恢复，保留历史去重。${state.realtimeGaps?.length ? '仍有 ' + state.realtimeGaps.length + ' 段历史缺口待核验。' : ''}` };
     }
     h.status = 'recovering';
   } else {
@@ -267,7 +267,7 @@ export function updateAddressHealth(state, { at, head, error, stallMs = 60000, r
 
 export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now = Date.now, wake = () => {}, stopped = () => false,
   enabled = true, catalog = FOURMEME_ADDRESS_CATALOG, actorCovered = () => [], feed = () => ({}), mergeSafeExecutions = false,
-  keeperTransferPrices, maxBlocks = 32, confirmations = 0, timeoutMs = 12000, roundTimeoutMs = 25000 } = {}) {
+  keeperTransferPrices, verifyBoundary, maxBlocks = 32, confirmations = 0, timeoutMs = 12000, roundTimeoutMs = 25000 } = {}) {
   if (catalog.length === 0 || catalog.some(a => !addressOK(a.address)) || new Set(catalog.map(a => a.address)).size !== catalog.length) throw Error('地址目录无效或重复');
   let task = null, runtime = { head: 0, lastAttemptAt: 0 };
   const read = () => store.state.fourmemeAddresses || { anchors: [], seen: {}, passive: [], health: {}, catalog: [] };
@@ -287,16 +287,36 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
       roundRpc = rpcFactory ? rpcFactory(current) : rpcBatch;
       return await withAbortSignal(async () => {
         const draft = structuredClone(read()), notices = [];
+        // Old anchors can disappear from live-only nodes. Do not ask such a
+        // node for the old anchor before we even know how far behind we are.
+        const stale = draft.cursor !== undefined && (Math.max(feed().latestHeadBlock || 0, runtime.head) - draft.cursor > 2000
+          || now() - (draft.lastProgressAt || draft.health.lastSuccessAt || 0) > 300_000);
         const [headHex, savedAnchor] = await call([{ method: 'eth_blockNumber', params: [] },
-          ...(draft.cursor === undefined ? [] : [{ method: 'eth_getBlockByNumber', params: [hex(draft.cursor), false] }])]);
+          ...(draft.cursor === undefined || stale ? [] : [{ method: 'eth_getBlockByNumber', params: [hex(draft.cursor), false] }])]);
         const head = num(headHex), target = Math.max(0, head - confirmations); runtime.head = head;
+        if (target < (draft.cursor ?? 0)) throw Error('地址RPC落后于已核验游标，保留锚点');
         if (draft.cursor === undefined) {
           const [anchor] = await blocks([target]);
           draft.cursor = target; draft.activatedAt = now(); draft.activationBlock = target;
           draft.lastProgressAt = now();
           draft.anchors = [{ number: target, hash: lower(anchor.hash) }];
+        } else if (target - draft.cursor > 2000) {
+          // Publish the old checkpoint, uncovered interval, new anchor and
+          // verified live window together. A failed window publishes none.
+          const boundary = target - Math.min(20, maxBlocks);
+          const [anchor] = await blocks([boundary]);
+          if (verifyBoundary) {
+            const other = validBlock(await verifyBoundary(boundary), boundary);
+            if (lower(other.hash) !== lower(anchor.hash)) throw Error('地址实时恢复边界不一致，保留游标');
+          }
+          const previous = draft.anchors.at(-1);
+          if (previous?.number !== draft.cursor || !hashOK(previous.hash)) throw Error('地址旧锚点缺失，保留游标');
+          (draft.realtimeGaps ||= []).push({ from: draft.cursor + 1, to: boundary, cursor: draft.cursor,
+            anchors: draft.anchors, endHash: lower(anchor.hash), recordedAt: now(), catalog: draft.catalog });
+          draft.cursor = boundary;
+          draft.anchors = [{ number: boundary, hash: lower(anchor.hash) }];
         } else {
-          const anchor = validBlock(savedAnchor, draft.cursor);
+          const anchor = stale ? (await blocks([draft.cursor]))[0] : validBlock(savedAnchor, draft.cursor);
           if (lower(anchor.hash) !== draft.anchors.at(-1)?.hash) {
             const previous = draft.anchors.filter(a => a.number <= target).reverse();
             const canonical = await blocks(previous.map(a => a.number));
@@ -394,6 +414,7 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
   return { poll, summary() {
     const s = read(), currentFeed = feed(), observedHead = Math.max(runtime.head || s.head || 0, currentFeed.latestHeadBlock || 0);
     return { enabled, intervalMs: 1000, confirmations, aiEnabled: false, catalog: s.catalog.length ? s.catalog : catalog,
+      gaps: (s.realtimeGaps || []).map(({ from, to, cursor, recordedAt }) => ({ from, to, cursor, recordedAt })),
       cursor: s.cursor, head: observedHead, lagBlocks: s.cursor === undefined ? null : Math.max(0, observedHead - confirmations - s.cursor),
       activatedAt: s.activatedAt, activationBlock: s.activationBlock, lastProgressAt: s.lastProgressAt, health: s.health, passiveRecords: s.passive.length, silentTransactions: s.silentTransactions || 0, keeperSmallRebates: s.keeperSmallRebates || 0, passivePolicy: 'flap-passive-token-silent',
       keeperSmallTransfers: s.keeperSmallTransfers || 0, keeperQuotes: keeperTransferPrices?.summary?.(),

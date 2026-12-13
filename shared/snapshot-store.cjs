@@ -69,10 +69,19 @@ function createSnapshotStore(file, { threshold = 65536, now = Date.now } = {}) {
     if (json === undefined) return;
     let cached = encoded.get(key);
     if (cached?.json !== json) {
-      if (Buffer.byteLength(json) < threshold) { next[key] = JSON.parse(json); return; }
+      if (Buffer.byteLength(json) < threshold) {
+        // Small unchanged fields already have an immutable parsed value in
+        // the last published manifest. Never cache a mutable caller object.
+        const value = JSON.parse(json);
+        next[key] = value;
+        if (json.length >= 512) encoded.set(key, { json, value });
+        else encoded.delete(key);
+        return;
+      }
       cached = { json, digest: createHash('sha256').update(json).digest('hex') };
       encoded.set(key, cached);
     }
+    if (!cached.digest) { next[key] = cached.value; return; }
     const blob = path.join(directory, cached.digest + '.json');
     if (!written.has(cached.digest)) {
       fs.mkdirSync(directory, { recursive: true });

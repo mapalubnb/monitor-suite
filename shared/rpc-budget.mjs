@@ -20,11 +20,19 @@ export function createRpcBudget({ directory, limits = {}, now = Date.now, maxWai
     const identity = policy.group || (new URL(url).pathname === '/' ? host : host + new URL(url).pathname + new URL(url).search);
     return { host, policy, file: join(directory, createHash('sha256').update(identity).digest('hex') + '.budget.json') };
   }
+  // Reuse one advisory snapshot during synchronous endpoint ranking only.
+  // The locked admission and release paths always reread the latest file.
+  const ranking = new Map();
   function pressure(url, { cost = 1, history = false, critical = false } = {}) {
     if (!directory) return 0;
     const { policy, file } = settings(url);
     try {
-      const state = JSON.parse(readFileSync(file, 'utf8'));
+      let state = ranking.get(file);
+      if (!state) {
+        state = JSON.parse(readFileSync(file, 'utf8'));
+        if (!ranking.size) queueMicrotask(() => ranking.clear());
+        ranking.set(file, state);
+      }
       const rate = Number(policy.rps ?? 20), burst = Number(policy.burst ?? 40), limit = Number(policy.concurrency ?? 4);
       const leases = (state.leases || []).filter(lease => lease.until > now() && alive(lease.pid));
       const tokens = Math.min(burst, (state.tokens ?? burst) + Math.max(0, now() - (state.at ?? now())) * rate / 1000);

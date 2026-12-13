@@ -169,7 +169,15 @@ export function createSafeAiService({ file, enabled = true, getKey, getProposals
   if (state.schemaVersion !== 1 || !state.jobs || !state.cards || !Number.isFinite(state.activatedAt)) throw Error('Safe AI 状态无效');
   state.excluded ||= {};
   let flight = null, stopped = false;
-  const save = () => { if (file) { writeFileSync(file + '.tmp', JSON.stringify(state)); renameSync(file + '.tmp', file); } };
+  let published = '';
+  const save = () => {
+    if (!file) return;
+    const next = JSON.stringify(state);
+    if (next === published) return;
+    writeFileSync(file + '.tmp', next);
+    renameSync(file + '.tmp', file);
+    published = next;
+  };
   const proposal = id => {
     const rows = Object.values(getProposals() || {}).filter(p => keyOf(p) === id);
     if (!rows.length) return null;

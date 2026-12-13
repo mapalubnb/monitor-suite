@@ -10,6 +10,8 @@ import { deliverSafeExecutionCard } from "./safe-execution-delivery.mjs";
 import { createFourmemeAddressMonitor } from './address-monitor.mjs';
 import { createKeeperTransferPrices } from './keeper-transfer-prices.mjs';
 import { readFourmemeAddressConfig } from './address-catalog.mjs';
+import { createHeadReader } from './verified-head.mjs';
+import { deploymentHints } from './deployment-hints.mjs';
 import { createAddressRoundRpc } from './address-rpc.mjs';
 import { discoverCreators } from "./creator-discovery.mjs";
 import { withDeadline, withAbortSignal } from '../shared/request-deadline.mjs';
@@ -649,6 +651,13 @@ function recordModuleMetric(metrics, name, sample = {}) {
   const bucket = metricBucket(metrics, name);
   const durationMs = Math.max(0, Math.round(Number(sample.durationMs) || 0));
   bucket.runs++;
+  const finished = Date.now();
+  bucket.intervals ||= [];
+  if (bucket.finishedAt) {
+    bucket.intervals.push(finished - bucket.finishedAt);
+    if (bucket.intervals.length > 120) bucket.intervals.shift();
+  }
+  bucket.finishedAt = finished;
   bucket.lastDurationMs = durationMs;
   bucket.lastRunAt = Date.now();
   bucket.requestCount += Math.max(0, Math.round(Number(sample.requestCount) || 0));
@@ -700,6 +709,12 @@ function scheduleRuntimeMetricsWrite() {
           ? Math.round(snapshotWriteMetrics.totalDurationMs / snapshotWriteMetrics.writes)
           : 0,
       },
+      actorBlockFeed: {
+        enabled: CONFIG.actorMonitor.wsEnabled, connected: actorBlockFeedState.connected,
+        mode: actorBlockFeedMode(), latestHeadBlock: actorBlockFeedState.latestHeadBlock,
+        lastHeadAt: actorBlockFeedState.lastHeadAt, httpHead: actorBlockFeedState.httpHead,
+        httpCheckedAt: actorBlockFeedState.httpCheckedAt, feedLag: actorBlockFeedState.feedLag,
+      },
       actorRealtimeBlock: snapshot?.chainActorMonitor?.realtime?.lastBlock || 0,
       actorHistoryBlock: snapshot?.chainActorHistory?.lastBlock || 0,
       actorHistoryError: snapshot?.chainActorHistory?.historyError || "",
@@ -750,6 +765,8 @@ function summarizeModuleMetrics(metrics, name) {
     : 0;
   return {
     runs: bucket.runs || 0,
+    finishedAt: bucket.finishedAt,
+    completionP95Ms: [...(bucket.intervals || [])].sort((a,b) => a-b)[Math.ceil((bucket.intervals?.length || 0)*0.95)-1] || 0,
     lastDurationMs: bucket.lastDurationMs || 0,
     avgDurationMs,
     requestCount: bucket.requestCount || 0,
@@ -992,8 +1009,8 @@ function mergeExternalFrontendRouteState(data = snapshot) {
 let persistedFrontendPages;
 let lastWrittenSnapshotMtime = -1;
 const snapshotJsonCache = new Map();
+const cachedFields = new Set(["frontendPages", "_frontendAssetStore", "_frontendStaticIndex", "_globalI18nResourceWatch"]);
 function encodeSnapshotField(key, value) {
-  const cachedFields = new Set(["frontendPages", "_frontendAssetStore", "_frontendStaticIndex", "_globalI18nResourceWatch"]);
   const cached = snapshotJsonCache.get(key);
   const json = cachedFields.has(key) && cached?.value === value ? cached.json : JSON.stringify(value);
   if (cachedFields.has(key)) snapshotJsonCache.set(key, { value, json });
@@ -1541,10 +1558,15 @@ function createRpcEndpointPool(urls, {
         endpoint.consecutiveFailures = 0;
       }
     }
+    const scores = new Map();
+    const score = url => {
+      if (!scores.has(url)) scores.set(url, pressure(url));
+      return scores.get(url);
+    };
     const candidates = endpoints
       .filter(endpoint => !excludedUrls.has(endpoint.url) && !isBackedOff(endpoint.url) && available(endpoint.url))
       .sort((left, right) => (
-        pressure(left.url) - pressure(right.url)
+        score(left.url) - score(right.url)
         || left.inFlight - right.inFlight
         || left.consecutiveFailures - right.consecutiveFailures
         || left.lastSelectedAt - right.lastSelectedAt
@@ -1696,12 +1718,14 @@ async function requestBscRpcPayload(payload, timeoutMs, {
 }
 
 // --- 单次 RPC ---
-async function bscRpcCall(method, params) {
+async function bscRpcCall(method, params, requireResult = false) {
   const json = await requestBscRpcPayload({ jsonrpc: "2.0", id: 1, method, params }, 8_000, {
+    dedupeKeySuffix: requireResult ? 'creator-proof' : 'json',
     parseResponse: async response => {
       const value = await response.json();
       if (value?.error) throw new Error(`RPC error: ${value.error.message || JSON.stringify(value.error)}`);
       if (!value || !("result" in value)) throw new Error("RPC 返回缺少 result");
+      if (requireResult && value.result == null) throw Error("RPC 暂无历史创建证据");
       if (method === "eth_getBlockByNumber" && !value.result?.hash) throw new Error("RPC 尚未提供请求区块");
       return value;
     },
@@ -5271,7 +5295,9 @@ async function fetchAllFrontendData(oldPages = {}, urls = getFrontendMonitorUrls
   const failedDetails = [];
   const limit = readPositiveIntEnv("FOURMEME_FRONTEND_HTML_CONCURRENCY", 6);
   const tasks = urls.map((url, i) => async () => {
-    await sleep((i % limit) * 300);
+    // Stagger the initial wave only. The shared per-host limiter also
+    // spaces subsequent starts without sleeping inside every worker slot.
+    if (i < limit) await sleep(i * 300);
       const key = urlToKey(url);
       const oldFeatures = oldPages[key] || null;
       const { data, error } = await fetchFrontendData(url, oldFeatures, assetCache);
@@ -5297,7 +5323,7 @@ async function fetchFrontendDiscoverySeedPages(urls = []) {
   if (!urls.length) return pages;
   const limit = readPositiveIntEnv("FOURMEME_FRONTEND_DISCOVERY_SEED_CONCURRENCY", 2);
   const tasks = urls.map((url, i) => async () => {
-    await sleep((i % limit) * 250);
+    if (i < limit) await sleep(i * 250);
     const startedAt = Date.now();
     try {
       const res = await fetchSafe(url, { headers: browserHeaders() });
@@ -8513,9 +8539,9 @@ async function runCreatorDiscoveryCheck() {
     ...previous.creators,
   };
   const next = await discoverCreators({
-    previous, contracts, known,
+    previous, contracts, known, hints: CONFIG.actorMonitor.creatorChainLookupEnabled ? deploymentHints : {},
     lookup: (targets, local) => fetchContractCreatorActors(targets, local),
-    rpc: bscRpcBatch,
+    rpc: calls => Promise.all(calls.map(({method, params}) => bscRpcCall(method, params, true))),
   });
   if (monitorStopping) return;
   await monitorStore.transaction(() => { snapshot.creatorDiscovery = next; });
@@ -8977,17 +9003,17 @@ function actorBlockFeedSnapshot() {
     latestHeadBlock: actorBlockFeedState.latestHeadBlock || 0,
     lastHeadAt: actorBlockFeedState.lastHeadAt ? new Date(actorBlockFeedState.lastHeadAt).toISOString() : "",
     lastError: actorBlockFeedState.lastError || "",
+    httpHead: actorBlockFeedState.httpHead || 0,
+    httpCheckedAt: actorBlockFeedState.httpCheckedAt || 0,
+    feedLag: actorBlockFeedState.feedLag || 0,
     subscriptionId: actorBlockFeedState.subscriptionId || "",
   };
 }
 
-async function fetchLatestBlockForActorCheck() {
-  if (actorBlockFeedMode() === "websocket" && actorBlockFeedState.latestHeadBlock > 0) {
-    return actorBlockFeedState.latestHeadBlock;
-  }
-  const latestHex = await bscRpcCall("eth_blockNumber", []);
-  return hexToNumber(latestHex);
-}
+const fetchLatestBlockForActorCheck = createHeadReader({
+  feed: () => actorBlockFeedState,
+  read: async () => hexToNumber(await bscRpcCall('eth_blockNumber', [])),
+});
 
 function shouldLogActorCatchup(state, lagBefore, lagAfter) {
   if (lagBefore < CONFIG.actorMonitor.lagWarnBlocks && lagAfter < CONFIG.actorMonitor.lagWarnBlocks) {
@@ -9232,6 +9258,7 @@ function handleActorBlockFeedMessage(actorRunner, raw) {
   if (!headHex) return;
   const headBlock = hexToNumber(headHex);
   if (!headBlock || (headBlock === actorBlockFeedState.latestHeadBlock && msg.params.result.hash === actorBlockFeedState.latestHeadHash)) return;
+  actorBlockFeedState.chainTime = Number(msg.params.result.timestamp || 0) * 1000;
   actorBlockFeedState.latestHeadHash = msg.params.result.hash;
 
   actorBlockFeedState.latestHeadBlock = headBlock;
@@ -9264,6 +9291,8 @@ function connectActorBlockFeed(actorRunner) {
 
   ws.on("open", () => {
     actorBlockFeedState.connected = true;
+    actorBlockFeedState.connectedAt = Date.now();
+    actorBlockFeedState.lastHeadAt = 0;
     actorBlockFeedState.lastError = "";
     ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
   });
@@ -9295,7 +9324,12 @@ function startActorBlockFeed(actorRunner) {
     if (ws?.readyState === WebSocket.OPEN) {
       try { ws.ping(); } catch {}
     }
-    if (actorBlockFeedState.connected && actorBlockFeedState.lastHeadAt && Date.now() - actorBlockFeedState.lastHeadAt > 180_000) {
+    const feed = actorBlockFeedState;
+    if (feed.connected && Date.now() - feed.connectedAt > 15000 && feed.feedLag > 32 && Date.now() - feed.httpCheckedAt < 15000
+      && feed.httpHead - feed.latestHeadBlock > 32) {
+      log('[创建者] 订阅高度持续落后于 HTTP，切换连接');
+      ws?.terminate();
+    } else if (feed.connected && Date.now() - (feed.lastHeadAt || feed.connectedAt) > 180_000) {
       actorBlockFeedState.lastError = "180s 内未收到新区块事件";
       log("[创建者] WebSocket 新区块订阅长时间无事件，切换连接");
       try { ws?.terminate(); } catch {}
@@ -9430,6 +9464,7 @@ function clearModuleError(name) {
 /**
  * 创建防重入的模块运行器
  */
+let lastPollWrittenAt = 0;
 function createModuleRunner(name, fn, intervalMs, transactional = true, options = {}) {
   const guard = name === 'frontend' ? createFrontendGuard({
     timeoutMs: 180_000, changed: scheduleRuntimeMetricsWrite,
@@ -9506,8 +9541,8 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
             }
           }
           if (githubCompleted) clearModuleError(name);
-          if (!IS_TEST_MODE) {
-            try { writeFileSync(join(__dirname, "lastpoll.txt"), ts(), "utf-8"); } catch (_) {}
+          if (!IS_TEST_MODE && Date.now() - lastPollWrittenAt >= 1000) {
+            try { writeFileSync(join(__dirname, "lastpoll.txt"), ts(), "utf-8"); lastPollWrittenAt = Date.now(); } catch (_) {}
           }
         } catch (err) {
           if (err.code === 'FRONTEND_DEADLINE') pending = false;
@@ -9526,6 +9561,7 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
             }
           } else if (name === 'addresses' && ['budget_wait', 'cooldown', 'rate_limit', 'head_not_ready'].includes(err.addressFailureKind)) {
             metricSample.backoffCount = 1;
+            if (snapshot.fourmemeAddresses?.health?.status === 'stalled') metricSample.errorCount = 1;
             recordModuleMetric(moduleMetrics, name, metricSample);
             // The address scanner owns persisted incident/recovery cards.
             // Keep actionable diagnostics without the generic skip/recovery pair.
@@ -10208,6 +10244,7 @@ const fourmemeSafeMonitor = createFourmemeSafeMonitor({
 const fourmemeAddressConfig = readFourmemeAddressConfig();
 const fourmemeAddressMonitor = createFourmemeAddressMonitor({
   ...fourmemeAddressConfig, store: monitorStore, rpcBatch: bscRpcBatch,
+  verifyBoundary: height => bscRpcCall('eth_getBlockByNumber', [blockTag(height), false]),
   keeperTransferPrices: IS_TEST_MODE ? undefined : createKeeperTransferPrices(),
   mergeSafeExecutions: fourmemeSafeConfig.enabled && fourmemeSafeConfig.apiKeys.length > 0,
   rpcFactory: round => createAddressRoundRpc({ signal: round.signal, id: round.startedAt, batchSize: RPC_BATCH_SIZE,
@@ -10217,7 +10254,7 @@ const fourmemeAddressMonitor = createFourmemeAddressMonitor({
   }),
   stopped: () => monitorStopping,
   actorCovered: () => CONFIG.actorMonitor.enabled ? Object.keys(snapshot.chainActorMonitor?.realtime?.actors || {}).filter(a => snapshot.chainActorMonitor.realtime.actors[a]?.roles?.includes('creator')) : [],
-  feed: () => ({ connected: actorBlockFeedState.connected, lastHeadAt: actorBlockFeedState.lastHeadAt, latestHeadBlock: actorBlockFeedState.latestHeadBlock, mode: actorBlockFeedMode() }),
+  feed: () => ({ connected: actorBlockFeedState.connected, lastHeadAt: actorBlockFeedState.lastHeadAt, latestHeadBlock: Math.max(actorBlockFeedState.latestHeadBlock, actorBlockFeedState.httpHead || 0), mode: actorBlockFeedMode() }),
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[Four.meme 地址 推送] ${error.message}`)); },
 });
 const frontendRenderClient = createRenderClient();
@@ -10341,7 +10378,7 @@ function startModuleTimers() {
       if (monitorStopping) return;
       const timerId = setTimeout(async () => {
         try {
-          if (m.name === 'frontend') void m.run().catch(err => log(`[frontend] 调度异常：${err.message}`));
+          if (['frontend', 'contract', 'github'].includes(m.name)) void m.run().catch(err => log(`[${m.name}] 调度异常：${err.message}`));
           else await m.run();
         } finally {
           nextDueAt = calculateNextModuleDueAt(nextDueAt, m.intervalMs);

@@ -160,11 +160,12 @@ if [ "$(cd fourmeme-monitor && pwd)" != "$(cd "$FOURMEME_DIR" 2>/dev/null && pwd
     case "$source" in *.test.mjs) continue ;; esac
     cp "$source" "$FOURMEME_DIR/"
   done
-  # Four.meme Safe imports only these side-effect-free Flap libraries.
+  # Install the whole runtime graph before starting Four.meme Safe.
   # Install them before starting Four.meme, even on the separate layout.
   mkdir -p "$FLAP_DIR"
-  for source in safe-proposal-monitor operational-call-codec erc4337-codec safe-api-address owner-catalog early-signal-catalog vault-links factory-pool-monitor quote-token-codec vault-portal-v116; do
-    cp "flap-monitor/$source.mjs" "$FLAP_DIR/"
+  for source in flap-monitor/*.mjs; do
+    case "$source" in *.test.mjs) continue ;; esac
+    cp "$source" "$FLAP_DIR/"
   done
   cp fourmeme-monitor/package.json "$FOURMEME_DIR/"
   cp fourmeme-monitor/feishu-bot.mjs "$FOURMEME_DIR/"
@@ -191,19 +192,10 @@ echo "[5/6] 部署 flap-monitor → ${FLAP_DIR}"
 mkdir -p "$FLAP_DIR"
 # 如果源目录和目标不同才复制
 if [ "$(cd flap-monitor && pwd)" != "$(cd "$FLAP_DIR" 2>/dev/null && pwd)" ]; then
-  cp flap-monitor/monitor.mjs "$FLAP_DIR/"
-  cp flap-monitor/factory-pool-monitor.mjs "$FLAP_DIR/"
-  cp flap-monitor/compact-factory-pool-state.mjs "$FLAP_DIR/"
-  cp flap-monitor/contract-integrity-monitor.mjs "$FLAP_DIR/"
-  cp flap-monitor/abandon-contract-history.mjs "$FLAP_DIR/"
-  cp flap-monitor/safe-proposal-monitor.mjs "$FLAP_DIR/"
-  cp flap-monitor/vault-links.mjs "$FLAP_DIR/"
-  cp flap-monitor/quote-token-codec.mjs "$FLAP_DIR/"
-  cp flap-monitor/early-signal-monitor.mjs "$FLAP_DIR/"
-  cp flap-monitor/realtime-scheduler.mjs "$FLAP_DIR/"
-  cp flap-monitor/early-signal-catalog.mjs "$FLAP_DIR/"
-  cp flap-monitor/early-signal-topics.mjs "$FLAP_DIR/"
-  cp flap-monitor/operational-call-codec.mjs "$FLAP_DIR/"
+  for source in flap-monitor/*.mjs; do
+    case "$source" in *.test.mjs) continue ;; esac
+    cp "$source" "$FLAP_DIR/"
+  done
   cp flap-monitor/package.json "$FLAP_DIR/"
   # 创建 shared 软链接
   ln -sfn "$SHARED_DIR" "$FLAP_DIR/../shared"
@@ -415,7 +407,7 @@ if [ -f "$SNAP" ]; then
     if(am.creatorPageLookupEnabled) modes.push('BscScan页面自动抓取');
     if(am.creatorApiLookupEnabled) modes.push('Etherscan API备用');
     if(modes.length===0) modes.push('仅缓存/手动配置');
-    const feed=am.blockFeed||{};
+    const feed=runtime.actorBlockFeed||am.blockFeed||{};
     const pendingRoutes=Object.values(s._frontendPendingRoutes||{}).filter(r=>r&&r.status==='pending').length;
     const ignoredRoutes=Object.values(s._frontendIgnoredRoutes||{}).filter(r=>r&&r.status==='ignored').length;
     const approvedRoutes=Object.values(s._frontendRouteApprovals||{}).filter(r=>r&&r.status==='approved').length;
@@ -434,6 +426,11 @@ if [ -f "$SNAP" ]; then
 
     const section=title=>{console.log('---');console.log(title)};
     const gaps=items=>(items||[]).map(v=>v.from+'–'+v.to).join('、')||'无';
+    if(runtime.addresses?.health?.status==='stalled')health.push(warn('独立地址实时扫描停滞'));
+    if(runtime.addresses?.gaps?.length)health.push(warn('独立地址保留历史缺口 '+runtime.addresses.gaps.length+' 段'));
+    if(runtime.creatorDiscovery?.missingCount)health.push(warn('创建者待核验 '+runtime.creatorDiscovery.missingCount+' 个合约'));
+    if(feed.feedLag>32)health.push(warn('新区块订阅落后 '+feed.feedLag+' 块'));
+    if(runtime.updatedAt&&Date.now()-Date.parse(runtime.updatedAt)>60000)health.push(warn('运行指标已停止更新'));
     section('02｜📊 监控概览');
     console.log('状态：'+(health.length?warn('需要关注')+'｜'+health.join('｜'):ok('运行正常')));
     console.log('覆盖：底池 '+allPools.length+' · 页面 '+pageEntries.length+' · API '+apiKeys.length+' · 合约 '+fpKeys.length);
@@ -528,6 +525,8 @@ if [ -f "$SNAP" ]; then
     if(safeRuntime.identityError||safeState.identityError) console.log('签名配置复核异常：'+warn(cleanLabel(safeRuntime.identityError||safeState.identityError)));
     if(safeRuntime.apiNextAttemptAt>Date.now()) console.log('重试时间：'+fmtTime(safeRuntime.apiNextAttemptAt));
     if(safeRuntime.activeTask) console.log('本轮开始：'+fmtTime(safeRuntime.activeTask.startedAt)+'｜截止：'+fmtTime(safeRuntime.activeTask.deadlineAt));
+    if(runtime.updatedAt)console.log('运行指标采样：'+fmtTime(runtime.updatedAt));
+    if(feed.httpHead)console.log('创建者 HTTP 参照 '+feed.httpHead+'｜订阅落后 '+(feed.feedLag||0)+' 块｜核验 '+fmtTime(feed.httpCheckedAt));
     section('10｜👛 Four.meme 独立地址');
     const addr=runtime.addresses||{},addrState=s.fourmemeAddresses||{},addrCatalog=addr.catalog||addrState.catalog||[];
     console.log('监控：'+(addr.enabled===false?'已关闭':addr.enabled?'已启用':'等待首次运行')+'｜地址 '+addrCatalog.length+' 个｜AI：关闭');
@@ -538,6 +537,8 @@ if [ -f "$SNAP" ]; then
     console.log('降噪：纯被动代币收款只记录、不推送（同Flap）｜静默累计 '+(addr.silentTransactions??addrState.silentTransactions??0)+' 笔｜保留最近 '+(addr.passiveRecords??addrState.passive?.length??0)+' 条记录');
     console.log('主动转出、调用、授权、直接BNB转移继续推送｜不含完整内部 BNB trace');
     for(const a of addrCatalog) console.log(cleanLabel(a.label)+'｜'+bscAddress(a.address)+'｜'+cleanLabel(a.evidence));
+    const addrGaps=addr.gaps||addrState.realtimeGaps||[];
+    if(addrGaps.length)console.log('未完成历史区间：'+warn(addrGaps.map(g=>g.from+'–'+g.to).join('、')));
     const addrHealth=addr.health||addrState.health||{};
     console.log('扫描健康：'+({healthy:'正常',waiting:'短暂等待重试',stalled:'持续异常，缺口保留',recovering:'正在稳定恢复'}[addrHealth.status]||'等待检查')+'｜告警：'+(addrHealth.alerted?'异常尚未解除':'无持续异常'));
     if(addrHealth.lastError) console.log('最近重试原因：'+warn(cleanLabel(addrHealth.lastError))+'｜类别 '+({budget_wait:'节点预算等待',cooldown:'节点冷却',rate_limit:'上游限流',head_not_ready:'头块数据未就绪',timeout:'请求超时'}[addrHealth.failureKind]||'读取异常')+(addrHealth.provider?'｜节点 '+cleanLabel(addrHealth.provider):''));
@@ -752,7 +753,15 @@ if [ -f "$SNAP" ]; then
     }
     for(const message of jobWarnings)health.push(warn(message));
     if(runtime.updatedAt&&Date.now()-Date.parse(runtime.updatedAt)>60000)health.push(warn('运行指标已停止更新'));
+    const pendingFeed=runtime.registryPending;
+    if(pendingFeed&&pendingFeed.status!=='disabled'){
+      const age=Date.now()-(pendingFeed.lastTransactionAtMs||pendingFeed.connectedAtMs||0);
+      if(pendingFeed.status!=='subscribed'||age>60000||pendingFeed.lastError)health.push(warn('Pending 交易流待恢复'));
+    }
+    if(runtime.pagePending)health.push(warn('页面待发 '+runtime.pagePending+' 条'));
     section('02｜📊 监控概览');
+    if(runtime.updatedAt)console.log('运行指标采样：'+fmtTime(runtime.updatedAt));
+    if(pendingFeed)console.log('Pending：'+pendingFeed.status+' · 有效交易 '+(pendingFeed.fullTransactions||0)+' · 最近交易 '+(pendingFeed.lastTransactionAtMs?fmtTime(pendingFeed.lastTransactionAtMs):'待接收')+' · 断流 '+(pendingFeed.stalls||0));
     console.log('状态：'+(health.length?warn('需要关注')+'｜'+health.join('｜'):ok('运行正常')));
     console.log('覆盖：页面 '+keys.length+' · 资源 '+totalAssets+' · 金库工厂 '+factoryItems.length+' · 链上金库 '+knownVaults.length);
     console.log('页面：'+(pageStats.map(p=>mdLink(p.label,p.url)).join(' · ')||'暂无快照'));
@@ -1013,10 +1022,12 @@ if [ -f "$FM_SNAP" ]; then
     const published=Object.values(s.openFourTemplates||{}).filter(t=>String(t?.status||'').toUpperCase()==='PUBLISHED').length;
     const ofMods=Object.keys((s.openFourModules||{}).byAddress||{}).length;
     const ofPresets=((s.openFourModules||{}).presetIds||[]).length;
-    const sha=(s.githubSha||'')||'-';
-    const repos=Object.keys(s.githubRepos||{}).length;
+    const sha=s.githubMonitor?.repos?'按仓库追踪':(s.githubSha||'-');
+    const repos=Object.keys(s.githubMonitor?.repos||s.githubRepos||{}).length;
     const contracts=Object.keys(s.contractFingerprints||{}).length;
-    const actors=(s.chainActorMonitor||{}).actionActorCount??Object.values((s.chainActorMonitor||{}).actors||{}).filter(a=>a&&a.actionWatched).length;
+    const actor=s.chainActorMonitor?.realtime||s.chainActorMonitor||{};
+    const actors=actor.actionActorCount??Object.values(actor.actors||{}).filter(a=>a&&a.actionWatched).length;
+    if(s.fourmemeAddresses)console.log('独立地址实时游标 '+s.fourmemeAddresses.cursor+' · '+s.fourmemeAddresses.health?.status+' · 历史缺口 '+(s.fourmemeAddresses.realtimeGaps?.length||0)+' 段');
     const nfts=(s.onchainParams||{}).agentNftCount??'-';
     console.log('Four.meme');
     console.log('底池：'+pools+' 个（'+netStr+'）｜前端 '+pages+' 页面｜API '+apis+' 端点');

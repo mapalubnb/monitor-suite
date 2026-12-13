@@ -131,3 +131,14 @@ test('two modules detecting the same change cannot enqueue duplicate alerts', as
   await assert.rejects(first, /并发快照字段冲突/);
   assert.equal(disk._notificationOutbox.length, 1);
 });
+
+test('发送中唤醒能紧随当前消息投递，无需额外轮询', async () => {
+  const delivered=[];
+  const store=createTransactionalOutbox({persist:()=>{},deliver: async msg=>{
+    delivered.push(msg);
+    if(msg==='first'){await store.enqueue('second');await store.drain();}
+    return 'id';
+  }});
+  await store.enqueue('first');await store.drain();
+  assert.deepEqual(delivered,['first','second']);
+});

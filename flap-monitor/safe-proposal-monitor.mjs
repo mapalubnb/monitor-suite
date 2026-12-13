@@ -299,7 +299,7 @@ export function loadSafeProposalState(path, safes = DEFAULT_FLAP_ADMIN_SAFES) {
 export function saveSafeProposalState(path, state) {
   state.schemaVersion = SAFE_PROPOSAL_SCHEMA_VERSION;
   const temporaryPath = `${path}.tmp`;
-  writeFileSync(temporaryPath, JSON.stringify(state, null, 2), "utf8");
+  writeFileSync(temporaryPath, JSON.stringify(state), "utf8");
   renameSync(temporaryPath, path);
 }
 
@@ -619,7 +619,7 @@ function factoryStatusCalls(records, factoryAddress) {
   ]);
 }
 
-function pruneProposalRecords(state) {
+export function pruneProposalRecords(state) {
   const entries = Object.entries(state.proposals || {});
   if (entries.length <= MAX_PROPOSAL_RECORDS) return;
   const protectedKeys = new Set((state.pendingChanges || []).map(change => change.key));
@@ -630,7 +630,8 @@ function pruneProposalRecords(state) {
     return Date.parse(right[1]?.lastSeenAt || right[1]?.invalidatedAt || "")
       - Date.parse(left[1]?.lastSeenAt || left[1]?.invalidatedAt || "");
   });
-  state.proposals = Object.fromEntries(sorted.slice(0, MAX_PROPOSAL_RECORDS));
+  state.proposals = Object.fromEntries(sorted.filter(([key, row], index) =>
+    index < MAX_PROPOSAL_RECORDS || ACTIVE_STATUSES.includes(row?.status) || protectedKeys.has(key)));
 }
 
 export async function runSafeProposalScan({

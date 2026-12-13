@@ -149,7 +149,7 @@ export function createRpcControl({ directory = '', now = Date.now, concurrency =
   return { cooldown, failure, withEndpoint, coalesce, metrics,
     pressure: (url, request = {}) => budget.pressure(url, request) + (active.get(key(url)) || 0) / concurrency + (waiters.get(key(url))?.length || 0),
     reset() { cooldowns.clear(); checked.clear(); cache.clear(); },
-    summary: () => ({ ...metrics, ...budget.metrics, methods: Object.fromEntries(methods), active: [...active.values()].reduce((n, count) => n + count, 0), inFlight: inflight.size, queued: [...waiters.values()].reduce((n, q) => n + q.length, 0) }),
+    summary: () => ({ ...metrics, responseFailures: [...methods.values()].reduce((n, s) => n + s.failed, 0), ...budget.metrics, methods: Object.fromEntries(methods), active: [...active.values()].reduce((n, count) => n + count, 0), inFlight: inflight.size, queued: [...waiters.values()].reduce((n, q) => n + q.length, 0) }),
   };
 }
 

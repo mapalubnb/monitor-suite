@@ -91,3 +91,14 @@ test("每轮最多核验两项，持久化候选轮转不会饿死后续地址",
   assert.equal(next.pending[contracts[2].address].attempts, 1);
   assert.equal(result.pending[contracts[2].address].attempts, 0);
 });
+
+test('已知部署线索唤醒旧待办，但区块不符不可纳入', async () => {
+  const f=fixture(), prev={pending:{[contract]:{nextRetryAt:99999,attempts:12}}};
+  let pages=0;
+  const opts={...f,previous:prev,now:()=>100,lookup:async()=>{pages++;}};
+  const bad=await discoverCreators({...opts,hints:{[contract]:{...f.candidate,blockNumber:16,blockHash:txHash}}});
+  assert.equal(bad.missingCount,1);
+  assert.match(bad.pending[contract].lastError,/不匹配/);
+  const ok=await discoverCreators({...opts,hints:{[contract]:{...f.candidate,blockNumber:16,blockHash}}});
+  assert.equal(ok.missingCount,0);assert.equal(ok.creators[contract].creator,creator);assert.equal(pages,0);
+});
