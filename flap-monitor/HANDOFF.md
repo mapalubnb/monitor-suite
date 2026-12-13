@@ -1,5 +1,9 @@
 # Flap 监控交接
 
+## 2026/12/14 实时扫描与投递验收（Suite 1.12.125）
+
+主窗 2026/12/13 23:51:14–2026/12/14 00:26:20，211 份采样。业务提交 96d957d 先推 GitHub 再快进服务器，本地和服务器隔离测试各 1003/1003。Pending 增加 444057 条完整交易、2 次重连，页面 1378 轮，平均 1.53 秒。11 个 Safe 的 500 条提案首次时间保留。钱包资金历史仍停用。CoW、Safe 请求和订阅短时异常后恢复，提前信号和完整性补漏尾部延迟仍需观察。配置和任务周期不变，验收文档同步无需再重启。详见[生产验收报告](../docs/monitor-suite-acceptance-2026-12-14.md)。
+
 ## 2026/12/13 实时覆盖与可靠投递发布记录（Suite 1.12.125）
 
 Flap 1.10.68。pending-registry-worker、pending-stream 按有效交易判断静默，monitor 和 page-delivery 让页面基线跟待发卡片同步提交，复用 shared/transactional-outbox 的续发。补偿页面调度并保护定时器异常恢复，去除无界异常数组。factory-pool-monitor 去重候选健康计算，contract-integrity-monitor、safe-proposal-monitor 紧凑保存，保留所有活动和待发提案，safe-ai-analysis 跳过不变写入。同步状态命令、安装依赖及回归。重启 Flap，注意检查页面积压与 Pending 数据连续性。历史钱包扫描维持停用。
