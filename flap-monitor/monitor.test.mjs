@@ -11,6 +11,32 @@ import { ingestRegistryLog, REGISTRY_TOPIC } from './registry-notifications.mjs'
 process.env.FLAP_MONITOR_TEST = "1";
 const { __testables } = await import("./monitor.mjs");
 
+test('合约启动长核验仅等待首次基线，已有基线在后台完成并报告异常', async () => {
+  for (const mode of ['initial', 'restart', 'failure']) {
+    const hasBaseline = mode !== 'initial';
+    let resolve, reject;
+    const task = new Promise((yes, no) => { resolve = yes; reject = no; });
+    const events = [];
+    const startup = __testables.startIntegrityChecks({
+      hasBaseline,
+      poll: options => {
+        assert.deepEqual(options, { suppressNotifications: !hasBaseline, forceExtended: true, forceCodeAudit: true });
+        events.push('poll');
+        return task;
+      },
+      finish: error => events.push(error?.message || 'complete'),
+    }).then(() => events.push('timers'));
+    await Promise.resolve();
+    assert.deepEqual(events, hasBaseline ? ['poll', 'timers'] : ['poll']);
+    if (mode === 'failure') reject(new Error('RPC'));
+    else resolve();
+    await startup;
+    assert.deepEqual(events, hasBaseline
+      ? ['poll', 'timers', mode === 'failure' ? 'RPC' : 'complete']
+      : ['poll', 'complete', 'timers']);
+  }
+});
+
 test('批量区块头与完整区块不共享节点评分，批内顺序不影响分类', () => {
   const header = { method: 'eth_getBlockByNumber', params: ['0x10', false] };
   const full = { method: 'eth_getBlockByNumber', params: ['0x10', true] };

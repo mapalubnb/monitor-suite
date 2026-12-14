@@ -7421,6 +7421,22 @@ function buildFlapRestartCard(snapshot, checks, factoryState) {
   ]);
 }
 
+// The poll itself is shared with the timer and drained on shutdown. Only
+// first-time initialization needs to finish before normal delivery starts.
+async function startIntegrityChecks({ hasBaseline, poll, finish }) {
+  const task = poll({
+    suppressNotifications: !hasBaseline,
+    forceExtended: true,
+    forceCodeAudit: true,
+  });
+  if (!hasBaseline) {
+    await task;
+    finish();
+    return;
+  }
+  void task.then(() => finish(), error => finish(error));
+}
+
 async function startMonitor() {
   let snapshot = loadSnapshot() || { pages: {}, vaultFactories: {} };
   const scheduledRuns = new Set();
@@ -8156,15 +8172,16 @@ async function startMonitor() {
 
 
   if (CONFIG.contractIntegrityMonitor.enabled) {
-    const hasIntegrityBaseline = Object.keys(contractIntegrityState.contracts || {}).length > 0;
-    await contractIntegrityPoll({
-      suppressNotifications: !hasIntegrityBaseline,
-      forceExtended: true,
-      forceCodeAudit: true,
+    await startIntegrityChecks({
+      hasBaseline: Object.keys(contractIntegrityState.contracts || {}).length > 0,
+      poll: contractIntegrityPoll,
+      finish: error => {
+        if (isShuttingDown) return;
+        if (error) log(`[Flap 合约完整性] 启动检测失败：${error.message}`);
+        startupChecks.integrity = error || contractIntegrityState.lastError ? "failed" : "complete";
+        void startupNotifier.refresh();
+      },
     });
-    startupChecks.integrity = contractIntegrityState.lastError ? "failed" : "complete";
-    void startupNotifier.refresh();
-    if (hasIntegrityBaseline) void scheduleContractIntegrityDelivery();
   }
 
   if (CONFIG.safeProposalMonitor.enabled) {
@@ -8654,6 +8671,7 @@ if (!IS_TEST_MODE) {
 }
 
 export const __testables = {
+  startIntegrityChecks,
   reportPageWarnings,
   FLAP_AI_ANALYSIS_ENABLED,
   shouldUseAiForNotification,
