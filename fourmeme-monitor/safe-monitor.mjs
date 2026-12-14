@@ -113,7 +113,7 @@ export function createFourmemeSafeMonitor({ store, rpcBatch, fetchFn = fetch, no
             // missing values once at the same block, never mix identities.
             if (values.some(v => v == null || v === '0x')) {
               assertActive(task);
-              values = await call(identityCalls);
+              values = await call(identityCalls, { strictIdentity: true });
             }
             const identity = decodeIdentity(values, block, now());
             if (draft.identity && JSON.stringify([draft.identity.owners, draft.identity.threshold, draft.identity.singleton]) !== JSON.stringify([identity.owners, identity.threshold, identity.singleton])) {

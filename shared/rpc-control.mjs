@@ -19,10 +19,20 @@ export function createRpcControl({ directory = '', now = Date.now, concurrency =
   const cooldowns = new Map(), checked = new Map(), active = new Map(), activeHistory = new Map(), waiters = new Map(), inflight = new Map(), cache = new Map();
   const metrics = { requested: 0, reused: 0, cooled: 0, failures: 0, upstream429: 0, denied: 0, timeouts: 0, hedgeSkipped: 0 };
   const methods = new Map();
+  const endpointKeys = new Map();
   function key(url, scope = '') {
+    let keys = endpointKeys.get(url);
+    if (keys?.has(scope)) return keys.get(scope);
     const parsed = new URL(url);
     if (parsed.hostname.endsWith('.publicnode.com')) parsed.hostname = 'publicnode.com';
-    return createHash('sha256').update('v2:' + parsed.href + ':' + scope).digest('hex');
+    const id = createHash('sha256').update('v2:' + parsed.href + ':' + scope).digest('hex');
+    if (!keys) {
+      if (endpointKeys.size >= 128) endpointKeys.clear();
+      endpointKeys.set(url, keys = new Map());
+    }
+    if (keys.size >= 64) keys.clear();
+    keys.set(scope, id);
+    return id;
   }
   function scopedCooldown(url, scope = '') {
     const id = key(url, scope);

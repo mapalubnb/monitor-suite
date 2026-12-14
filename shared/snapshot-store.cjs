@@ -101,14 +101,20 @@ function createSnapshotStore(file, { threshold = 65536, now = Date.now } = {}) {
       for (const key of encoded.keys()) if (!(key in data)) encoded.delete(key);
       return publish(next);
     },
-    update(fields) {
+    update(fields, onChange = {}) {
       if (!manifest) {
         manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
         // Migrate the old monolithic file before a partial update.
         if (!manifest._snapshotFields) this.write(manifest);
       }
       const next = { ...manifest, _snapshotFields: { ...manifest._snapshotFields } };
-      for (const [key, value] of Object.entries(fields)) put(next, key, JSON.stringify(value));
+      let changed = false;
+      for (const [key, value] of Object.entries(fields)) {
+        put(next, key, JSON.stringify(value));
+        if (next[key] !== manifest[key] || next._snapshotFields[key] !== manifest._snapshotFields[key]) changed = true;
+      }
+      if (!changed) return false;
+      for (const [key, value] of Object.entries(onChange)) put(next, key, JSON.stringify(value));
       return publish(next);
     },
   };

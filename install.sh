@@ -711,6 +711,9 @@ if [ -f "$SNAP" ]; then
     if(vaultUi.error) health.push(warn('金库 UI 监控异常'));
     if(vaultUi.enabled&&vaultUi.lag>50) health.push(warn('金库 UI 扫描延迟 '+vaultUi.lag+' 块'));
     if(ci.lastError) health.push(warn('合约完整性检测异常'));
+    const staleChecks = [['扩展',ci.lastExtendedScanAt,ci.extendedIntervalMs||60000],['代码',ci.lastCodeAuditAt,ci.codeAuditIntervalMs||600000]]
+      .filter(([,at,interval])=>!Date.parse(at)||Date.now()-Date.parse(at)>interval*2);
+    for(const [label,at] of staleChecks)health.push(warn('合约'+label+'核验'+(at?'超过两周期未完成':'尚未完成')));
     if(ci.latestBlock&&ci.httpRealtimeLastBlock&&ci.latestBlock-ci.httpRealtimeLastBlock>50) health.push(warn('合约事件实时扫描延迟 '+(ci.latestBlock-ci.httpRealtimeLastBlock)+' 块'));
     if(es.latestBlock&&es.realtimeCursor&&es.latestBlock-es.realtimeCursor>50) health.push(warn('提前信号实时扫描延迟 '+(es.latestBlock-es.realtimeCursor)+' 块'));
     if(fp.catchupError) health.push(warn('Factory 历史补扫受限'));
@@ -756,7 +759,7 @@ if [ -f "$SNAP" ]; then
     const pendingFeed=runtime.registryPending;
     if(pendingFeed&&pendingFeed.status!=='disabled'){
       const age=Date.now()-(pendingFeed.lastTransactionAtMs||pendingFeed.connectedAtMs||0);
-      if(pendingFeed.status!=='subscribed'||age>60000||pendingFeed.lastError)health.push(warn('Pending 交易流待恢复'));
+      if(pendingFeed.status!=='subscribed'||age>20000||pendingFeed.lastError)health.push(warn('Pending 交易流待恢复'));
     }
     if(runtime.pagePending)health.push(warn('页面待发 '+runtime.pagePending+' 条'));
     section('02｜📊 监控概览');
@@ -805,7 +808,7 @@ if [ -f "$SNAP" ]; then
     const integrityLag=Math.max(0,(ci.latestBlock||0)-(ci.httpRealtimeLastBlock||ci.latestBlock||0));
     const coreAge=Date.now()-(Date.parse(ci.lastCoreScanAt||'')||0);
     const coreLimit=Math.max(30000,Number(ci.coreIntervalMs||10000)*3);
-    const integrityStatus=ci.lastError||integrityLag>50||ci.lastCoreScanAt&&coreAge>coreLimit?'需要关注':ci.lastCoreScanAt?'运行正常':'尚未建立';
+    const integrityStatus=ci.lastError||staleChecks.length||integrityLag>50||ci.lastCoreScanAt&&coreAge>coreLimit?'需要关注':ci.lastCoreScanAt?'运行正常':'尚未建立';
     console.log('监控状态：'+(integrityStatus==='运行正常'?ok(integrityStatus):warn(integrityStatus)));
     console.log('合约目录：'+integrityCatalog+' 个｜已知资产 '+integrityAssets+' 个｜待发送变更 '+((ci.pendingChanges||[]).length)+' 项');
     console.log('精准地址 WSS：'+(wssStatusMap[integrityWss.status]||integrityWss.status||'尚未建立')+'｜已订阅 '+(Number(integrityWss.subscribedCount)||0)+'/'+(Number(integrityWss.configuredCount)||0));
@@ -814,6 +817,7 @@ if [ -f "$SNAP" ]; then
     if(ci.historyAbandonments?.length) console.log('已放弃旧补扫：'+gaps(ci.historyAbandonments)+' · 未扫描；后续缺口仍自动补扫');
     console.log('核心校验：'+fmtTime(ci.lastCoreScanAt)+' · 扩展 '+fmtTime(ci.lastExtendedScanAt)+' · 代码 '+fmtTime(ci.lastCodeAuditAt));
     if(ci.lastCoreScanAt&&coreAge>coreLimit)console.log(warn('⚠️ 核心校验已 '+Math.floor(coreAge/1000)+' 秒未成功'));
+    for(const [label,h] of Object.entries(ci.scanHealth||{}))if(h.lastError)console.log(warn('核验 '+label+' 连续失败 '+h.failures+' 次 · 最近成功 '+fmtTime(h.lastSuccessAt)));
     error('历史查询',ci.eventHistoryError);error('最近异常',ci.lastError);
 
     section('06｜✍️ Safe 提案');

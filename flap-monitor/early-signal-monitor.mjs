@@ -761,12 +761,23 @@ export async function scanEarlyChain(state, config, rpcBatch, nowMs) {
   config = observedSafeConfig(state, config);
   const filters = earlyLogFilters(state, config);
   const window = await readAvailableLogWindow(Math.max(from, scanCursor), to, async end => {
-    const boundary = await strictRpc(rpcBatch, "eth_getBlockByNumber", [blockTag(end), false]);
+    const readBoundary = () => strictRpc(rpcBatch, "eth_getBlockByNumber", [blockTag(end), false]);
     const logs = [];
+    const readFilter = filter => strictRpc(rpcBatch, "eth_getLogs",
+      [{ ...filter, fromBlock: blockTag(from), toBlock: blockTag(end) }]);
+    // Overlap the live boundary with two reads, retaining the three-request cap.
+    // Settle both paths before retrying a reduced range.
+    const parallel = config.realtime ? Math.min(filters.length, 2) : 0;
+    const first = await Promise.allSettled([readBoundary(), ...filters.slice(0, parallel).map(readFilter)]);
+    for (const result of first) if (result.status === 'rejected') throw result.reason;
+    const boundary = first[0].value;
+    for (const { value } of first.slice(1)) {
+      if (!Array.isArray(value)) throw new Error("eth_getLogs 非数组");
+      logs.push(...value);
+    }
     // Retry every filter at the same reduced height, so no partial window is committed.
-    for (let i = 0; i < filters.length; i += 3) {
-      const pages = await Promise.all(filters.slice(i, i + 3).map(filter =>
-        strictRpc(rpcBatch, "eth_getLogs", [{ ...filter, fromBlock: blockTag(from), toBlock: blockTag(end) }])));
+    for (let i = parallel; i < filters.length; i += 3) {
+      const pages = await Promise.all(filters.slice(i, i + 3).map(readFilter));
       for (const page of pages) {
         if (!Array.isArray(page)) throw new Error("eth_getLogs 非数组");
         logs.push(...page);

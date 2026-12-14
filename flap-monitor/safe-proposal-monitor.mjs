@@ -586,9 +586,15 @@ export function createSafeApiPoolFetch(state, fetchFn, { apiKeys, apiBaseUrl = D
     throw error;
   };
   guarded.waitForTurn = async () => {
-    const wait = Math.max(0, Math.min(...accounts.map(dueAt)) - now());
+    const due = Math.min(...accounts.map(dueAt));
+    const wait = Math.max(0, due - now());
     if (wait > intervalMs) throw Object.assign(new Error('Safe API 轮换池冷却中'), { retryAfterMs: wait });
-    if (wait) await delay(wait);
+    if (wait) {
+      await delay(wait);
+      // Timers can fire just before the requested slot. Never consume quota
+      // early or mistake a rounding difference for pool exhaustion.
+      if (now() < due) await delay(1);
+    }
   };
   return guarded;
 }

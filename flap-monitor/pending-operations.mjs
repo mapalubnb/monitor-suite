@@ -85,6 +85,12 @@ export function reconcileOperationObservations(early, pendingState) {
     const status = event.safeExecutionStatus === 'failed' ? 'failed'
       : r.viaSafe || r.via4337 ? event.safeExecutionStatus : 'executed';
     if (r.confirmedDetail !== event.detail || r.status !== status) {
+      const observed = Date.parse(event.observedAt);
+      const observation = pendingState.pendingObservations?.[r.key];
+      if (observation && Number.isFinite(observed)) {
+        observation.logSeenAt = event.observedAt;
+        observation.pendingLeadMs = observed - Date.parse(r.firstSeenAt);
+      }
       Object.assign(r, { confirmedDetail: event.detail, status,
         confirmedBlockHash: event.blockHash, confirmedBlockNumber: event.blockNumber, settled: false });
       changed = true;

@@ -928,7 +928,7 @@ function saveSnapshot(data) {
 }
 function saveRegistrySnapshot(snapshot) {
   if (!existsSync(CONFIG.snapshotFile)) return saveSnapshot(snapshot);
-  getSnapshotStore().update({ registryMonitor: snapshot.registryMonitor, ...(snapshot.vaultUiMonitor ? { vaultUiMonitor: snapshot.vaultUiMonitor } : {}), lastCheck: ts() });
+  getSnapshotStore().update({ registryMonitor: snapshot.registryMonitor, ...(snapshot.vaultUiMonitor ? { vaultUiMonitor: snapshot.vaultUiMonitor } : {}) }, { lastCheck: ts() });
 }
 
 /* ── 飞书消息（SDK 统一通道） ── */
@@ -3009,7 +3009,7 @@ async function raceBscRpcRequest(payload, preferenceKey, timeoutMs, validateResp
     }
     throw new Error(errors.at(-1) || "没有可用 RPC 结果");
   }
-  try { return await Promise.any([worker(false), worker(true)]); }
+  try { return options.background ? await worker(false) : await Promise.any([worker(false), worker(true)]); }
   catch { throw new Error([...new Set(errors)].join("；") || "所有 BSC RPC 节点均不可用"); }
   finally { settled = true; clearTimeout(hedgeTimer); releaseHedge(); for (const controller of controllers) controller.abort(); }
 }
@@ -3047,7 +3047,7 @@ async function bscRpcBatch(calls = [], options = {}) {
     }));
   }
   if (calls.length === 1) {
-    try { return [await bscRpcCall(calls[0].method, calls[0].params, { ...options, requireResult: options.requireAllResults })]; }
+    try { return [await bscRpcCall(calls[0].method, calls[0].params, { ...options, requireResult: options.requireAllResults || options.rejectRpcErrors })]; }
     catch (error) { if (!options.requireAllResults && /execution reverted/i.test(error.message)) return [null]; throw error; }
   }
   const payload = calls.map((call, i) => ({ jsonrpc: "2.0", id: i + 1, method: call.method, params: call.params || [] }));
@@ -3992,10 +3992,18 @@ function createFactoryPoolWsFeed({
     const ws = new WebSocketImpl(endpoint.url, { handshakeTimeout: 10_000 });
     endpoint.ws = ws;
     endpoint.subscriptionId = "";
+    const clearSubscriptionTimer = () => { clearTimeout(endpoint.subscriptionTimer); endpoint.subscriptionTimer = null; };
     ws.on("open", () => {
       if (endpoint.ws !== ws || stopped || endpoint.stopped) return;
       endpoint.awaitingPong = false;
       endpoint.status = "subscribing";
+      clearSubscriptionTimer();
+      endpoint.subscriptionTimer = setTimeout(() => {
+        if (endpoint.ws !== ws || stopped || endpoint.stopped || endpoint.subscriptionId) return;
+        logFn('[' + label + '] 订阅确认超时，重新连接');
+        try { ws.terminate(); } catch { ws.close(); }
+      }, 15_000);
+      endpoint.subscriptionTimer.unref?.();
       endpoint.connectedAt = nowIso();
       emitStatus();
       const filter = { address: proxy };
@@ -4030,6 +4038,7 @@ function createFactoryPoolWsFeed({
           return;
         }
         if (message.result) {
+          clearSubscriptionTimer();
           endpoint.subscriptionId = message.result;
           endpoint.reconnectAttempts = 0;
           endpoint.status = "subscribed";
@@ -4057,6 +4066,7 @@ function createFactoryPoolWsFeed({
     });
     ws.on("close", (code, reason) => {
       if (endpoint.ws !== ws) return;
+      clearSubscriptionTimer();
       if (endpoint.ws === ws) endpoint.ws = null;
       endpoint.subscriptionId = "";
       endpoint.status = "reconnecting";
@@ -4106,6 +4116,7 @@ function createFactoryPoolWsFeed({
     heartbeatTimer = null;
     for (const endpoint of endpoints) {
       endpoint.stopped = true;
+      clearTimeout(endpoint.subscriptionTimer);
       if (endpoint.reconnectTimer) clearTimeout(endpoint.reconnectTimer);
       endpoint.reconnectTimer = null;
       try { endpoint.ws?.close(); } catch {}
@@ -5871,6 +5882,23 @@ function getFlapPageQuality(url, html, features) {
   return { valid: reasons.length === 0, reasons, warnings };
 }
 
+const qualityWarnings = new Map();
+function reportPageWarnings(url, warnings, at = Date.now(), write = log) {
+  const previous = qualityWarnings.get(url);
+  const text = warnings.join('; ');
+  if (previous && previous.text === text && at - previous.at < 1800000) {
+    previous.skipped++;
+    return;
+  }
+  if (!previous && !text) return;
+  const summary = previous?.skipped ? '（上次相同警告合并 ' + previous.skipped + ' 次）' : '';
+  if (text) {
+    if (qualityWarnings.size >= 256 && !previous) qualityWarnings.delete(qualityWarnings.keys().next().value);
+    qualityWarnings.set(url, { text, at, skipped: 0 });
+  } else qualityWarnings.delete(url);
+  write('[质量] ' + url + (text ? ' 警告：' + text : ' 警告已恢复') + summary);
+}
+
 function assertValidFlapPage(url, html, features) {
   const quality = getFlapPageQuality(url, html, features);
   if (!quality.valid) {
@@ -5878,9 +5906,7 @@ function assertValidFlapPage(url, html, features) {
     err.pageQuality = quality;
     throw err;
   }
-  if (quality.warnings.length > 0) {
-    log(`[质量] ${url} 警告：${quality.warnings.join("; ")}`);
-  }
+  reportPageWarnings(url, quality.warnings);
   return quality;
 }
 
@@ -6688,41 +6714,70 @@ async function runFlapContractIntegrityPass(state, {
     trackedAssetLimit: CONFIG.contractIntegrityMonitor.trackedAssetLimit,
     suppressFactoryImplementationChange: CONFIG.factoryPoolMonitor.enabled,
   };
-  const scanCore = async () => {
-    const result = await stateScanFn({ ...stateOptions, extended: false, forceCodeAudit: false });
+  state.extendedIntervalMs = CONFIG.contractIntegrityMonitor.extendedIntervalMs;
+  state.codeAuditIntervalMs = CONFIG.contractIntegrityMonitor.codeAuditIntervalMs;
+  const health = state.scanHealth ||= {};
+  const syncHealth = () => {
+    state.lastError = Object.entries(health).filter(([, v]) => v.lastError)
+      .map(([name, v]) => name + ': ' + v.lastError).join('；');
+  };
+  async function phase(name, operation) {
+    const h = health[name] ||= { failures: 0, completed: 0 };
+    h.lastAttemptAt = new Date().toISOString();
+    try {
+      const result = await operation();
+      h.completed++;
+      h.lastSuccessAt = new Date().toISOString();
+      h.failures = 0;
+      h.lastError = '';
+      return result;
+    } catch (error) {
+      h.failures++;
+      h.lastError = String(error.message).slice(0, 500);
+      h.lastFailureAt = new Date().toISOString();
+      throw error;
+    } finally { syncHealth(); }
+  }
+  const collect = result => {
     stateResult.changed ||= result.changed;
     stateResult.changes.push(...result.changes);
   };
-  try {
+  const scanCore = async () => collect(await phase('core', () =>
+    stateScanFn({ ...stateOptions, extended: false, forceCodeAudit: false })));
+  const scanEvents = (latestBlock, maxBlocks) => phase('events', () => eventScanFn({
+    state, rpcCall: (method, params) => bscRpcCall(method, params, { history: false }),
+    latestBlock, maxBlocks, realtime: true, suppressFactoryUpgrade: CONFIG.factoryPoolMonitor.enabled,
+  }));
+  try { await scanCore(); } catch (error) { stateError = error; }
+  let nextCoreAt = Date.now() + state.coreIntervalMs;
+  const beforeBatch = async () => {
+    if (Date.now() < nextCoreAt) return;
     await scanCore();
-    if (extended || forceCodeAudit) {
-      let nextCoreAt = Date.now() + CONFIG.contractIntegrityMonitor.coreIntervalMs;
-      const result = await stateScanFn({ ...stateOptions, extended, forceCodeAudit, excludeCore: true,
-        beforeBatch: async () => {
-          if (Date.now() < nextCoreAt) return;
-          await scanCore();
-          // Keep live events moving while an extended audit yields between batches.
-          const events = await eventScanFn({ state, rpcCall: (method, params) => bscRpcCall(method, params, { history: false }),
-            latestBlock: state.latestBlock, maxBlocks: 50, realtime: true, suppressFactoryUpgrade: CONFIG.factoryPoolMonitor.enabled });
-          stateResult.changed ||= events.changed;
-          stateResult.changes.push(...events.changes);
-          saveStateFn(CONFIG.contractIntegrityMonitor.stateFile, state);
-          nextCoreAt = Date.now() + CONFIG.contractIntegrityMonitor.coreIntervalMs;
-        } });
-      stateResult.changed ||= result.changed;
-      stateResult.changes.push(...result.changes);
+    collect(await scanEvents(state.latestBlock, 50));
+    saveStateFn(CONFIG.contractIntegrityMonitor.stateFile, state);
+    nextCoreAt = Date.now() + state.coreIntervalMs;
+  };
+  // Finish the asset rotation independently of the larger bytecode audit.
+  // Background work leaves the critical reserve and does not race a hedge.
+  if (!stateError) {
+    for (const name of [ ...(extended ? ['extended'] : []), ...(forceCodeAudit ? ['code'] : []) ]) {
+      const codeOnly = name === 'code';
+      try {
+        collect(await phase(name, () => stateScanFn({
+          ...stateOptions, excludeCore: true, codeOnly, extended: !codeOnly, forceCodeAudit: codeOnly, beforeBatch,
+          rpcCall: (method, params) => bscRpcCall(method, params, { background: true, requireResult: true }),
+          rpcBatch: calls => bscRpcBatch(calls, { background: true, rejectRpcErrors: true }),
+        })));
+      } catch (error) {
+        stateError ||= error;
+        if (health.core.lastError || health.events?.lastError) break;
+      }
     }
-  } catch (error) { stateError = error; }
-  // A state endpoint failure must not prevent the independent live log scan.
-  const eventResult = await eventScanFn({
-    state,
-    rpcCall: (method, params) => bscRpcCall(method, params, { history: false }),
-    latestBlock: stateError ? 0 : state.latestBlock,
-    maxBlocks: Math.min(CONFIG.contractIntegrityMonitor.eventMaxBlocksPerRun,
-      state.latestBlock - (state.httpRealtimeLastBlock || state.latestBlock) > 100 ? 200 : 50),
-    realtime: true,
-    suppressFactoryUpgrade: CONFIG.factoryPoolMonitor.enabled,
-  });
+  }
+  // State failures must not prevent independent live log scanning.
+  const eventResult = await scanEvents(stateError ? 0 : state.latestBlock,
+    Math.min(CONFIG.contractIntegrityMonitor.eventMaxBlocksPerRun,
+      state.latestBlock - (state.httpRealtimeLastBlock || state.latestBlock) > 100 ? 200 : 50));
   if (suppressNotifications && state.pendingChanges.length > 0) {
     acknowledgeContractIntegrityChanges(state, [...stateResult.changes, ...eventResult.changes].map(change => change.id));
   }
@@ -7463,7 +7518,8 @@ async function startMonitor() {
     writeFileSync(file + ".tmp", JSON.stringify({ updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), memory: process.memoryUsage(), jobs,
       pagePending: pageDelivery.size(),
       scans: { page: pageTimings, factory: factoryPoolState.lastRealtimeRunAt,
-        integrity: contractIntegrityState.lastCoreScanAt, safe: safeProposalState.lastSuccessAt }, registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), pageHealth: snapshot.pageHealth || {}, vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
+        integrity: contractIntegrityState.lastCoreScanAt, extended: contractIntegrityState.lastExtendedScanAt,
+        code: contractIntegrityState.lastCodeAuditAt, integrityHealth: contractIntegrityState.scanHealth, safe: safeProposalState.lastSuccessAt }, registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), pageHealth: snapshot.pageHealth || {}, vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
       publicPoolArchive: { count: Object.keys(earlySignalState.publicPoolArchive?.events || {}).length,
         summarySentAt: earlySignalState.publicPoolSummary?.sentAt, summaryError: earlySignalState.publicPoolSummary?.lastError },
       earlyScanTimings: earlySignalState.scanTimings || {}, cowTransport: earlySignalState.cowTransport || {},
@@ -7865,10 +7921,12 @@ async function startMonitor() {
       await refreshContractIntegrityWsFeed();
     } catch (error) {
       await enqueueContractIntegrityMutation(() => {
-        contractIntegrityState.lastError = error.message;
+        if (!Object.values(contractIntegrityState.scanHealth || {}).some(item => item.lastError)) {
+          contractIntegrityState.lastError = error.message;
+        }
         saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
       });
-      log(`[Flap 合约完整性] 检测失败：${error.message}`);
+      log(`[Flap 合约完整性] 检测失败：${contractIntegrityState.lastError || error.message}`);
     } finally {
       if (!suppressNotifications) void scheduleContractIntegrityDelivery();
     }
@@ -8596,6 +8654,7 @@ if (!IS_TEST_MODE) {
 }
 
 export const __testables = {
+  reportPageWarnings,
   FLAP_AI_ANALYSIS_ENABLED,
   shouldUseAiForNotification,
   sendThenEnrichWithAi,

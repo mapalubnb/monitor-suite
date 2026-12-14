@@ -4423,3 +4423,36 @@ test('工厂解析器迁移静默保存完整基线，随后新增仍即时提�
   assert.equal(sends, 1);
   }
 });
+
+test('扩展失败独立于代码和实时事件，核心成功不清空扩展故障', async () => {
+  const state = createContractIntegrityState(), changes = [];
+  let fail = true;
+  const options = {
+    saveStateFn: () => {},
+    stateScanFn: async ({ extended, codeOnly }) => {
+      if (extended && fail) throw Error('missing trie node');
+      if (codeOnly) changes.push('code');
+      return { changed: false, changes: [] };
+    },
+    eventScanFn: async () => { changes.push('events'); return { changed: false, changes: [] }; },
+  };
+  await assert.rejects(__testables.runFlapContractIntegrityPass(state, { ...options, extended: true, forceCodeAudit: true }), /missing trie/);
+  assert.deepEqual(changes, ['code', 'events']);
+  await __testables.runFlapContractIntegrityPass(state, options);
+  assert.match(state.lastError, /extended: missing trie node/);
+  assert.equal(state.scanHealth.extended.failures, 1);
+  fail = false;
+  await __testables.runFlapContractIntegrityPass(state, { ...options, extended: true });
+  assert.equal(state.lastError, '');
+  assert.equal(state.scanHealth.extended.completed, 1);
+  assert.equal(state.scanHealth.core.completed, 3);
+});
+
+test('质量警告按页面合并，出现变化、到期或恢复时记录', () => {
+  const lines = [];
+  const report = (at, warnings) => __testables.reportPageWarnings('test-page', warnings, at, s => lines.push(s));
+  report(0, ['old']); report(100, ['old']); report(200, ['new']); report(1800200, ['new']); report(1800201, []);
+  assert.equal(lines.length, 4);
+  assert.match(lines[1], /合并 1 次/);
+  assert.match(lines[3], /恢复/);
+});

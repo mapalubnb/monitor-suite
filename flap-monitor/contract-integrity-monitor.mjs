@@ -442,7 +442,9 @@ export async function runContractIntegrityStateScan({
   trackedAssetLimit = 20,
   suppressFactoryImplementationChange = false,
   excludeCore = false,
+  codeOnly = false,
   beforeBatch = null,
+  now = Date.now,
 } = {}) {
   const changes = [];
   if (state.pendingChanges.length >= 2000) throw new Error("合约通知积压达到上限，等待投递后恢复扫描");
@@ -450,10 +452,38 @@ export async function runContractIntegrityStateScan({
   const chainId = hexToNumber(chainIdHex);
   if (chainId !== BSC_CHAIN_ID) throw new Error(`Flap 合约完整性 RPC chainId 错误：${chainId}`);
   const scanBlock = hexToNumber(latestHex);
+  if (!Number.isSafeInteger(scanBlock) || scanBlock < 1) throw Error('合约核验高度无效');
   state.latestBlock = Math.max(state.latestBlock || 0, scanBlock);
   const blockTag = numberToHex(scanBlock);
-  const scanBatch = calls => runBatch(rpcBatch, calls, beforeBatch ? 8 : 80, beforeBatch);
-  const entries = Object.values(state.catalog).filter(entry => entry.kind !== 'roleEvents' && (
+  // A long audit can outlive a live node's historical state. Pin all fields
+  // of one target together, including across batch boundaries. Core checks
+  // keep a single height. Never relabel a result with a later chain head.
+  let pinned = scanBlock, sampledAt = now();
+  async function scanBatch(calls, keys) {
+    if (!beforeBatch) return { values: await runBatch(rpcBatch, calls), heights: calls.map(() => scanBlock) };
+    const values = [], heights = [], pins = new Map();
+    for (let start = 0; start < calls.length; start += 8) {
+      await beforeBatch();
+      if (now() - sampledAt >= 3000) {
+        const head = hexToNumber(await rpcCall('eth_blockNumber', []));
+        if (!Number.isSafeInteger(head) || head < 1) throw Error('扩展核验高度无效');
+        pinned = Math.max(pinned, head);
+        sampledAt = now();
+      }
+      const batch = calls.slice(start, start + 8).map((call, offset) => {
+        const key = keys[start + offset];
+        if (!pins.has(key)) pins.set(key, pinned);
+        const height = pins.get(key);
+        heights.push(height);
+        return { ...call, params: [...call.params.slice(0, -1), numberToHex(height)] };
+      });
+      const results = await runBatch(rpcBatch, batch);
+      if (results.length !== batch.length) throw Error('合约核验批次返回不完整');
+      values.push(...results);
+    }
+    return { values, heights };
+  }
+  const entries = codeOnly ? [] : Object.values(state.catalog).filter(entry => entry.kind !== 'roleEvents' && (
     excludeCore ? !["factory", "swapRegistry", "vaultPortal"].includes(entry.kind)
       : extended || (isVerifiedCatalogEntry(entry) && ["factory", "swapRegistry", "vaultPortal"].includes(entry.kind))
   ));
@@ -476,9 +506,10 @@ export async function runContractIntegrityStateScan({
       stateCalls.push({ address: entry.address, field, type: "getter", valueType, derivedKind, call: { method: "eth_call", params: [{ to: entry.address, data: selector }, blockTag] } });
     }
   }
-  const stateResults = await scanBatch(stateCalls.map(item => item.call));
+  const { values: stateResults, heights: stateBlocks } = await scanBatch(stateCalls.map(item => item.call), stateCalls.map(item => item.address));
   const newDerived = [];
   for (let index = 0; index < stateCalls.length; index++) {
+    const scanBlock = stateBlocks[index];
     const item = stateCalls[index];
     const raw = stateResults[index];
     if (raw == null) continue;
@@ -520,10 +551,15 @@ export async function runContractIntegrityStateScan({
     if (address && !state.contracts[address]?.codeHash) codeTargets.add(address);
   }
   const codeAddresses = [...codeTargets].filter(Boolean);
-  const codes = await scanBatch(codeAddresses.map(address => ({ method: "eth_getCode", params: [address, blockTag] })));
+  const { values: codes, heights: codeBlocks } = await scanBatch(codeAddresses.map(address => ({ method: "eth_getCode", params: [address, blockTag] })), codeAddresses);
+  const codeComplete = codes.length === codeAddresses.length && codes.every(code => /^0x(?:[0-9a-f]{2})*$/i.test(code));
+  if (codeOnly && !codeComplete) {
+    throw Error('代码核验结果不完整');
+  }
   for (let index = 0; index < codeAddresses.length; index++) {
+    const scanBlock = codeBlocks[index];
     const address = codeAddresses[index];
-    if (codes[index] == null) continue;
+    if (!/^0x(?:[0-9a-f]{2})*$/i.test(codes[index])) continue;
     const code = String(codes[index]);
     const contract = state.contracts[address] || (state.contracts[address] = { address, getters: {}, slots: {} });
     if ((contract.lastCodeBlock || 0) > scanBlock) continue;
@@ -559,7 +595,6 @@ export async function runContractIntegrityStateScan({
     const addresses = Object.keys(state.trackedAssets).sort();
     const start = addresses.length > 0 ? state.trackedAssetCursor % addresses.length : 0;
     const selected = [...addresses.slice(start), ...addresses.slice(0, start)].slice(0, trackedAssetLimit);
-    state.trackedAssetCursor = addresses.length > 0 ? (start + selected.length) % addresses.length : 0;
     const checks = [];
     for (const address of selected) {
       checks.push(
@@ -569,9 +604,13 @@ export async function runContractIntegrityStateScan({
         { address, field: "allowedQuoteToken", call: { method: "eth_call", params: [{ to: FLAP_CORE_CONTRACTS.swapRegistry, data: encodeAddressCall("0x235fec98", address) }, blockTag] }, type: "bool" },
       );
     }
-    const checkResults = await scanBatch(checks.map(item => item.call));
+    const { values: checkResults, heights: checkBlocks } = await scanBatch(checks.map(item => item.call), checks.map(item => item.address));
+    if (beforeBatch && (checkResults.length !== checks.length || checkResults.some(value => !/^0x[0-9a-f]{64}$/i.test(value)))) {
+      throw Error('跟踪资产核验结果不完整，保留轮转位置');
+    }
     for (let index = 0; index < checks.length; index++) {
       if (checkResults[index] == null) continue;
+      const scanBlock = checkBlocks[index];
       const item = checks[index];
       const asset = state.trackedAssets[item.address];
       if ((asset.lastCheckedBlock || 0) > scanBlock) continue;
@@ -581,11 +620,12 @@ export async function runContractIntegrityStateScan({
       asset.lastCheckedAt = nowIso();
       asset.lastCheckedBlock = scanBlock;
     }
+    state.trackedAssetCursor = addresses.length > 0 ? (start + selected.length) % addresses.length : 0;
     state.lastExtendedScanAt = nowIso();
   }
   if (!excludeCore) state.lastCoreScanAt = nowIso();
-  if (forceCodeAudit) state.lastCodeAuditAt = nowIso();
-  state.lastError = "";
+  if (forceCodeAudit && codeComplete) state.lastCodeAuditAt = nowIso();
+  if (!state.scanHealth) state.lastError = "";
   return { changed: changes.length > 0, changes, state };
 }
 

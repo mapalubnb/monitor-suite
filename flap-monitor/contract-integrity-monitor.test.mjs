@@ -566,3 +566,36 @@ test('integrity removed event tombstones replay, persists correction and permits
   assert.ok(next);
   assert.notEqual(next.id, first.id);
 });
+
+test('长轮次使用最近高度，单资产四项核验固定高度，失败不跳过轮转位置', async () => {
+  const state = createContractIntegrityState(), fixture = createRpcFixture();
+  const addresses = Array.from({ length: 24 }, (_, i) => '0x' + (100 + i).toString(16).padStart(40, '0'));
+  state.trackedAssets = Object.fromEntries(addresses.map(address => [address, { address }]));
+  state.trackedAssetCursor = 2;
+  let time = 0, fail = true;
+  const options = { state, ...fixture, excludeCore: true, extended: true, now: () => time,
+    beforeBatch: async () => { time += 3500; fixture.values.block += 7; },
+    rpcBatch: async calls => {
+      if (calls.some(c => Number(c.params.at(-1)) < fixture.values.block - 12)) throw Error('missing trie node');
+      if (fail && calls.some(c => c.params[0]?.data?.endsWith(addresses[8].slice(2)))) throw Error('asset failure');
+      return fixture.rpcBatch(calls);
+    } };
+  await assert.rejects(runContractIntegrityStateScan(options), /asset failure/);
+  assert.equal(state.trackedAssetCursor, 2);
+  assert.ok(!state.lastExtendedScanAt);
+  fail = false;
+  await runContractIntegrityStateScan(options);
+  assert.equal(state.trackedAssetCursor, 22);
+  assert.ok(state.trackedAssets[addresses[21]].lastCheckedBlock > state.trackedAssets[addresses[2]].lastCheckedBlock);
+  assert.ok(!state.trackedAssets[addresses[22]].lastCheckedAt);
+});
+
+test('全量代码审计的缺值不允许更新完成时间或伪造删除', async () => {
+  const state = createContractIntegrityState(), fixture = createRpcFixture();
+  await runContractIntegrityStateScan({ state, ...fixture });
+  const previous = state.contracts[FLAP_CORE_CONTRACTS.factory].codeHash;
+  await assert.rejects(runContractIntegrityStateScan({ state, ...fixture, forceCodeAudit: true,
+    excludeCore: true, codeOnly: true, rpcBatch: async calls => calls.map(() => null) }), /不完整/);
+  assert.ok(!state.lastCodeAuditAt);
+  assert.equal(state.contracts[FLAP_CORE_CONTRACTS.factory].codeHash, previous);
+});

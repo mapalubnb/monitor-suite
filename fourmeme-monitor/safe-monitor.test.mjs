@@ -321,3 +321,18 @@ test('执行补查健康在跳过重试及重启后保留，真实解决才恢�
   resolved = true; await restarted.poll(); await restarted.poll();
   assert.equal(restarted.disk._notificationOutbox.filter(n => /执行补查恢复/.test(n.payload.title)).length, 1);
 });
+
+test('Safe 身份缺项时仅在相同高度启用严格整批重读', async () => {
+  const base = fixture(), attempts = [];
+  const f = fixture({}, { rpcBatch: async (calls, options) => {
+    const result = await base.opts.rpcBatch(calls);
+    if (calls.some(c => c.method === 'eth_getStorageAt')) {
+      attempts.push([calls.map(c => c.params.at(-1)), options?.strictIdentity]);
+      if (attempts.length === 1) result[0] = null;
+    }
+    return result;
+  } });
+  await f.poll();
+  assert.deepEqual(attempts, [[['0x100','0x100','0x100'], undefined], [['0x100','0x100','0x100'], true]]);
+  assert.equal(f.disk.fourmemeSafe.identity.threshold, 3);
+});

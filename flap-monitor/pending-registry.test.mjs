@@ -359,3 +359,23 @@ test('有 pong 但无有效 pending 消息时识别静默，重连后有独立�
   assert.match(pendingStreamFailure(h,1000,90000,136000),/心跳/);
   assert.match(pendingStreamFailure({status:'connecting'},0,20000,20000),/订阅/);
 });
+
+test('pending 静默二十秒后恢复，连接重建不沿用前一次超时', async () => {
+  const { pendingStreamFailure } = await import('./pending-stream.mjs');
+  const health = { status: 'subscribed', lastTransactionAtMs: 12000 };
+  assert.equal(pendingStreamFailure(health, 100, 32000, 32000), '');
+  assert.match(pendingStreamFailure(health, 100, 32001, 32001), /20秒/);
+  assert.equal(pendingStreamFailure(health, 32001, 32002, 32002), '');
+});
+
+test('新预警优先于旧卡补丁，保留各阶段耗时与投递标识', async () => {
+  const { state, record } = setup();
+  const calls = [];
+  state.pendingRegistrations.old = { status:'executed', mode:'live', messageId:'prior', operationPreview:true };
+  let now = 1200;
+  await drainRegistryNotifications(state, { now: () => now, sendPending: async (_, id) => {
+    calls.push('preview'); assert.match(id, /^registry-pending:/); now += 75; return 'new';
+  }, patchPending: async () => calls.push('patch') });
+  assert.deepEqual(calls, ['preview','patch']);
+  assert.equal(state.pendingObservations[record.key].sendDurationMs, 75);
+});

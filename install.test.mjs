@@ -514,3 +514,11 @@ test('状态报告区分实时健康、历史缺口与纯心跳 Pending',()=>{
   assert.match(b,/Pending 交易流待恢复/);
   assert.match(b,/页面待发 2 条/);
 });
+
+test('核心和事件均正常时仍能展示过期的扩展与代码核验', () => {
+  const output = renderFlapStatus({}, {}, { lastCoreScanAt: new Date().toISOString(),
+    lastExtendedScanAt: '2026-01-01T00:00:00Z', lastCodeAuditAt: '2026-01-01T00:00:00Z',
+    latestBlock: 100, httpRealtimeLastBlock: 100 });
+  assert.match(output, /合约扩展核验超过两周期未完成/);
+  assert.match(output, /合约代码核验超过两周期未完成/);
+});

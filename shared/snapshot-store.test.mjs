@@ -69,3 +69,17 @@ test('reuses unchanged large fields and rechecks size after a value changes', ()
     assert.deepEqual(readSnapshot(file), updated);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('无变化的游标不为心跳替换清单，真实变更原子提交时间与游标', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'snapshot-heartbeat-')), file = join(dir, 'snapshot.json');
+  try {
+    const store = createSnapshotStore(file);
+    const state = { text: 'x'.repeat(100000), cursor: 100 };
+    store.write({ state, lastCheck: 10 });
+    assert.equal(store.update({state}, {lastCheck: 20}), false);
+    assert.equal(store.read().lastCheck, 10);
+    state.cursor++;
+    assert.equal(store.update({state}, {lastCheck: 30}), true);
+    assert.deepEqual(store.read(), {state, lastCheck: 30});
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

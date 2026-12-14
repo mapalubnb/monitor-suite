@@ -99,3 +99,20 @@ test('ordinary batch can wait for an eight-token refill without consuming critic
   assert.ok(state.tokens>=8);assert.equal(budget.metrics.budgetRejected,0);
  }finally{rmSync(directory,{recursive:true,force:true});}
 });
+test('只读探测可减少争用重试写锁，不能越过占用的唯一并发槽', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'rpc-probe-'));
+  try {
+    const options = { directory, limits: { 'node.test': { concurrency: 1 } }, maxWaitMs: 500 };
+    const a = createRpcBudget(options), b = createRpcBudget(options);
+    const release = await a.acquire('https://node.test');
+    b.pressure('https://node.test');
+    const pending = b.acquire('https://node.test');
+    assert.equal(b.metrics.lockSkips, 1);
+    await release();
+    const finish = await pending;
+    const file = join(directory, readdirSync(directory).find(n => n.endsWith('.json')));
+    assert.equal(JSON.parse(readFileSync(file)).leases.length, 1);
+    await finish();
+    assert.equal(JSON.parse(readFileSync(file)).leases.length, 0);
+  } finally { rmSync(directory, {recursive:true,force:true}); }
+});

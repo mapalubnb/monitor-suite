@@ -49,7 +49,7 @@ function connect() {
       if (message.error || !message.result) { health.lastError = message.error?.message || '订阅未返回 ID'; ws.terminate(); return; }
       health.subscription = message.result; health.status = 'subscribed'; health.lastError = ''; publish(); return;
     }
-    if (message.params?.subscription !== health.subscription) return;
+    if (health.status !== 'subscribed' || !health.subscription || message.params?.subscription !== health.subscription) return;
     const tx = message.params?.result;
     if (!tx) return;
     health.messages++;
@@ -59,14 +59,13 @@ function connect() {
       return;
     }
     if (tx.blockNumber != null || tx.blockHash != null) return;
-    if (/^0x[0-9a-f]{64}$/i.test(tx.hash) && /^0x[0-9a-f]{40}$/i.test(tx.from) && tx.nonce != null) {
-      health.lastTransactionAtMs = workerSeenMs;
-      health.fullTransactions = (health.fullTransactions || 0) + 1;
-      health.silentStreak = 0;
-      health.lastError = '';
-    }
-    const from = String(tx.from || '').toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/i.test(tx.hash) || !/^0x[0-9a-f]{40}$/i.test(tx.from) || tx.nonce == null) return;
     let nonce; try { nonce = BigInt(tx.nonce).toString(); } catch { return; }
+    health.lastTransactionAtMs = workerSeenMs;
+    health.fullTransactions = (health.fullTransactions || 0) + 1;
+    health.silentStreak = 0;
+    health.lastError = '';
+    const from = String(tx.from).toLowerCase();
     const key = `${from}:${nonce}`;
     if (Date.now() - windowStart > 1000) { windowStart = Date.now(); forwarded = 0; }
     if (tracked.has(key) && tracked.get(key).hash !== tx.hash && !seen.has(tx.hash)) {
@@ -108,5 +107,5 @@ setInterval(() => {
     else socket.ping();
   }
   publish();
-}, 10000);
+}, 5000);
 connect();

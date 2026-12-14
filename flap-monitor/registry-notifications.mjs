@@ -108,7 +108,41 @@ export function drainRegistryNotifications(state, { persist = () => {}, send, pa
   const run = (async () => {
     let sent = 0;
     const errors = [];
-    for (const record of Object.values(state.notifications || {})) {
+    const minedAtStart = Object.values(state.notifications || {});
+    // Share the same delivery flight with mined logs. A log arriving while the
+    // preview send is in flight adopts its message ID on the next drain.
+    for (const r of Object.values(state.pendingRegistrations || {}).sort((a, b) => Number(!!a.messageId) - Number(!!b.messageId))) {
+      if (r.mode !== 'live' || (r.nextAttemptAt || 0) > now() || r.status === 'registered') continue;
+      try {
+        if (!r.messageId && pendingCanSend(r) && sendPending) {
+          const version = r.status, simulationVersion = r.simulationStatus, detailVersion = r.confirmedDetail;
+          r.sendStartedAt = new Date(now()).toISOString();
+          const observation = state.pendingObservations?.[r.key];
+          if (observation) observation.sendStartedAt = r.sendStartedAt;
+          persist();
+          const id = await sendPending({ ...r }, `registry-pending:${r.key}`);
+          if (!id) throw Error('pending 注册预警未送达');
+          r.messageId = id; r.sentAt = new Date(now()).toISOString(); r.patchedStatus = version; r.patchedSimulationStatus = simulationVersion;
+          r.patchedDetail = detailVersion;
+          r.deliveryMs = now() - Date.parse(r.firstSeenAt);
+          if (observation) Object.assign(observation, { sentAt: r.sentAt, messageId: id, deliveryMs: r.deliveryMs,
+            mainToSendMs: Date.parse(r.sendStartedAt) - Date.parse(r.mainSeenAt || r.firstSeenAt),
+            sendDurationMs: Date.parse(r.sentAt) - Date.parse(r.sendStartedAt) });
+          persist(); sent++;
+        }
+        if (r.messageId && r.status !== 'registered' && pendingNeedsPatch(r) && patchPending) {
+          persist(); const version = r.status, simulationVersion = r.simulationStatus, detailVersion = r.confirmedDetail;
+          await patchPending({ ...r }); r.patchedStatus = version; r.patchedSimulationStatus = simulationVersion;
+          r.patchedDetail = detailVersion; persist();
+        }
+        r.failures = 0; r.nextAttemptAt = 0; r.lastDeliveryError = '';
+      } catch (error) {
+        r.failures = (r.failures || 0) + 1;
+        r.nextAttemptAt = now() + Math.min(60000, 1000 * 2 ** Math.min(r.failures, 6));
+        r.lastDeliveryError = error.message; errors.push(error.message);
+      }
+    }
+    for (const record of minedAtStart) {
       if ((record.nextAttemptAt || 0) > now()) continue;
       try {
         // Persist again before each network operation, including after a failed disk write.
@@ -143,38 +177,6 @@ export function drainRegistryNotifications(state, { persist = () => {}, send, pa
         record.nextAttemptAt = now() + Math.min(60_000, 1000 * 2 ** Math.min(6, record.failures - 1));
         record.lastError = error.message;
         errors.push(error.message);
-      }
-    }
-    // Share the same delivery flight with mined logs. A log arriving while the
-    // preview send is in flight adopts its message ID on the next drain.
-    for (const r of Object.values(state.pendingRegistrations || {})) {
-      if (r.mode !== 'live' || (r.nextAttemptAt || 0) > now() || r.status === 'registered') continue;
-      try {
-        if (!r.messageId && pendingCanSend(r) && sendPending) {
-          persist();
-          const version = r.status, simulationVersion = r.simulationStatus, detailVersion = r.confirmedDetail;
-          r.sendStartedAt = new Date(now()).toISOString();
-          const observation = state.pendingObservations?.[r.key];
-          if (observation) observation.sendStartedAt = r.sendStartedAt;
-          persist();
-          const id = await sendPending({ ...r }, `registry-pending:${r.key}`);
-          if (!id) throw Error('pending 注册预警未送达');
-          r.messageId = id; r.sentAt = new Date(now()).toISOString(); r.patchedStatus = version; r.patchedSimulationStatus = simulationVersion;
-          r.patchedDetail = detailVersion;
-          r.deliveryMs = now() - Date.parse(r.firstSeenAt);
-          if (observation) Object.assign(observation, { sentAt: r.sentAt, messageId: id, deliveryMs: r.deliveryMs });
-          persist(); sent++;
-        }
-        if (r.messageId && r.status !== 'registered' && pendingNeedsPatch(r) && patchPending) {
-          persist(); const version = r.status, simulationVersion = r.simulationStatus, detailVersion = r.confirmedDetail;
-          await patchPending({ ...r }); r.patchedStatus = version; r.patchedSimulationStatus = simulationVersion;
-          r.patchedDetail = detailVersion; persist();
-        }
-        r.failures = 0; r.nextAttemptAt = 0; r.lastDeliveryError = '';
-      } catch (error) {
-        r.failures = (r.failures || 0) + 1;
-        r.nextAttemptAt = now() + Math.min(60000, 1000 * 2 ** Math.min(r.failures, 6));
-        r.lastDeliveryError = error.message; errors.push(error.message);
       }
     }
     state.deliveryError = errors.join('；');

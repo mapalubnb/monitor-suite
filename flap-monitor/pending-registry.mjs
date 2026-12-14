@@ -95,7 +95,13 @@ export function pendingRegistryContent(r) {
 // One matching transaction per pass; no mempool-wide hash lookups or retry queues.
 export async function checkPendingRegistrations(state, { rpc, ingestLog, persist = () => {}, now = Date.now } = {}) {
   const records = Object.values(state.pendingRegistrations || {});
-  const linked = r => Object.values(state.notifications || {}).find(n => n.txHash === r.txHash && n.vault === r.vault && !n.revoked);
+  if (!records.length) return;
+  const byTransaction = new Map();
+  for (const n of Object.values(state.notifications || {})) {
+    const id = pendingRegistryKey(n.txHash, n.vault);
+    if (!n.revoked && !byTransaction.has(id)) byTransaction.set(id, n);
+  }
+  const linked = r => byTransaction.get(pendingRegistryKey(r.txHash, r.vault));
   for (const r of records) {
     const event = linked(r);
     if (event) { r.status = 'registered'; r.logSeenAt = event.firstSeenAt;
@@ -104,7 +110,7 @@ export async function checkPendingRegistrations(state, { rpc, ingestLog, persist
       && (!r.messageId || r.patchedStatus === r.status && r.patchedSimulationStatus === r.simulationStatus
         && (!r.operationPreview || r.patchedDetail === r.confirmedDetail) || r.status === 'registered')) delete state.pendingRegistrations[r.key];
   }
-  const r = records.filter(r => (['checking', 'pending', 'unverified'].includes(r.status)
+  const r = records.filter(r => state.pendingRegistrations[r.key] === r && (['checking', 'pending', 'unverified'].includes(r.status)
       || r.operationPreview && (r.confirmedBlockHash && !r.settled || r.status === 'withdrawn'))
     && (r.nextCheckAt || 0) <= now() && (r.confirmedBlockHash || now() - Date.parse(r.firstSeenAt) < 1_800_000))
     .sort((a, b) => Number(Boolean(a.operationPreview)) - Number(Boolean(b.operationPreview))

@@ -1762,7 +1762,7 @@ function shouldLogRpcItemError(call, message) {
 }
 
 // --- Batch RPC：一次 HTTP 调用执行多个 RPC ---
-async function bscRpcBatch(calls) {
+async function bscRpcBatch(calls, { strictIdentity = false } = {}) {
   if (calls.length === 0) return [];
   if (calls.length > RPC_BATCH_SIZE) {
     const results = [];
@@ -1797,9 +1797,13 @@ async function bscRpcBatch(calls) {
       if (!Array.isArray(json)) {
         throw new Error("Batch RPC 返回非数组: " + JSON.stringify(json).slice(0, 200));
       }
+      if (strictIdentity && calls.some((_, i) => {
+        const row = json.find(item => Number(item.id) === i + 1);
+        return !row || row.error || !row.result || row.result === '0x';
+      })) throw Error('Safe 身份同高度批次不完整，切换备用节点');
       return json;
     },
-    dedupeKeySuffix: "batch-json",
+    dedupeKeySuffix: strictIdentity ? "safe-identity" : "batch-json",
   });
   return normalizeBscRpcBatchResults(calls, results);
 }
@@ -9297,10 +9301,13 @@ function connectActorBlockFeed(actorRunner) {
     ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
   });
 
-  ws.on("message", (raw) => handleActorBlockFeedMessage(actorRunner, raw));
+  ws.on("message", raw => {
+    if (actorBlockFeedState.ws === ws) handleActorBlockFeedMessage(actorRunner, raw);
+  });
 
   ws.on("close", (code, reason) => {
-    if (actorBlockFeedState.ws === ws) actorBlockFeedState.ws = null;
+    if (actorBlockFeedState.ws !== ws) return;
+    actorBlockFeedState.ws = null;
     actorBlockFeedState.connected = false;
     actorBlockFeedState.subscriptionId = "";
     scheduleActorBlockFeedReconnect(actorRunner, `close ${code}${reason ? ` ${reason}` : ""}`);
@@ -9325,16 +9332,19 @@ function startActorBlockFeed(actorRunner) {
       try { ws.ping(); } catch {}
     }
     const feed = actorBlockFeedState;
-    if (feed.connected && Date.now() - feed.connectedAt > 15000 && feed.feedLag > 32 && Date.now() - feed.httpCheckedAt < 15000
+    if (feed.connected && !feed.subscriptionId && Date.now() - feed.connectedAt > 15000) {
+      log('[创建者] 新区块订阅确认超时，切换连接');
+      ws?.terminate();
+    } else if (feed.connected && Date.now() - feed.connectedAt > 15000 && feed.feedLag > 32 && Date.now() - feed.httpCheckedAt < 15000
       && feed.httpHead - feed.latestHeadBlock > 32) {
       log('[创建者] 订阅高度持续落后于 HTTP，切换连接');
       ws?.terminate();
-    } else if (feed.connected && Date.now() - (feed.lastHeadAt || feed.connectedAt) > 180_000) {
-      actorBlockFeedState.lastError = "180s 内未收到新区块事件";
+    } else if (feed.connected && Date.now() - (feed.lastHeadAt || feed.connectedAt) > 45_000) {
+      actorBlockFeedState.lastError = "45s 内未收到新区块事件";
       log("[创建者] WebSocket 新区块订阅长时间无事件，切换连接");
       try { ws?.terminate(); } catch {}
     }
-  }, 30_000);
+  }, 10_000);
   return { stop: stopActorBlockFeed, healthTimer };
 }
 
