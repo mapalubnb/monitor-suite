@@ -2,7 +2,9 @@ import { recoverLiveCursor, activateHistoryGap } from "../shared/scan-recovery.m
 import { OWNER_CATALOG, OWNER_MANAGEMENT_CONTRACT, NESTED_OWNER_SAFE, annotateOwners } from './owner-catalog.mjs';
 import { createHash } from "node:crypto";
 import { buildVaultFactoryLaunchUrl } from "./vault-links.mjs";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { createHistoryWriter, readSnapshot } from '../shared/snapshot-store.cjs';
+const writeIntegritySnapshot = createHistoryWriter('recentEvents');
 
 import { PROXY_ADMINS } from "./early-signal-catalog.mjs";
 import { DIRECT_LAUNCH_PORTAL, CURVE_AUTH_PORTALS } from './portal-role-catalog.mjs';
@@ -326,7 +328,7 @@ export function loadContractIntegrityState(path) {
   if (!existsSync(path)) return createContractIntegrityState();
   if (statSync(path).size > 8 * 1024 * 1024) throw new Error("合约完整性状态文件超过 8MB");
   try {
-    return migrateContractIntegrityState(JSON.parse(readFileSync(path, "utf8")));
+    return migrateContractIntegrityState(readSnapshot(path, { maxBytes: 8 * 1024 * 1024 }));
   } catch (error) {
     throw new Error(`合约完整性状态文件解析失败：${error.message}`);
   }
@@ -334,9 +336,7 @@ export function loadContractIntegrityState(path) {
 
 export function saveContractIntegrityState(path, state) {
   state.schemaVersion = CONTRACT_INTEGRITY_SCHEMA_VERSION;
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state), "utf8");
-  renameSync(tmp, path);
+  writeIntegritySnapshot(path, state);
 }
 
 function addCatalogEntry(state, value, patch = {}) {
@@ -433,6 +433,26 @@ async function runBatch(rpcBatch, calls, size = 80, beforeBatch = null) {
   return results;
 }
 
+// Only a structured, explicit revert can defer a never-successful optional getter.
+// Hints expire in memory on restart, target change, observed event or full audit.
+export const OPTIONAL_REVERT = Symbol('optional getter reverted');
+const unavailableViews = new WeakMap();
+function viewHints(state) {
+  if (!unavailableViews.has(state)) unavailableViews.set(state, new Map());
+  return unavailableViews.get(state);
+}
+function recordViewResult(state, item, height, raw, now) {
+  const contract = state.contracts[item.address], hints = viewHints(state);
+  if (raw !== OPTIONAL_REVERT || !contract?.codeHash || contract.getters?.[item.field]) {
+    hints.get(item.address)?.delete(item.field);
+    return;
+  }
+  if (!hints.has(item.address)) hints.set(item.address, new Map());
+  const views = hints.get(item.address), old = views.get(item.field);
+  const repeated = old?.hash === contract.codeHash && height > old.height;
+  views.set(item.field, { hash: contract.codeHash, height, until: repeated ? now + 300_000 : 0 });
+}
+
 export async function runContractIntegrityStateScan({
   state,
   rpcCall,
@@ -458,7 +478,7 @@ export async function runContractIntegrityStateScan({
   // A long audit can outlive a live node's historical state. Pin all fields
   // of one target together, including across batch boundaries. Core checks
   // keep a single height. Never relabel a result with a later chain head.
-  let pinned = scanBlock, sampledAt = now();
+  let pinned = scanBlock, sampledAt = now(), retriesLeft = 2;
   async function scanBatch(calls, keys) {
     if (!beforeBatch) return { values: await runBatch(rpcBatch, calls), heights: calls.map(() => scanBlock) };
     const values = [], heights = [], pins = new Map();
@@ -477,7 +497,16 @@ export async function runContractIntegrityStateScan({
         heights.push(height);
         return { ...call, params: [...call.params.slice(0, -1), numberToHex(height)] };
       });
-      const results = await runBatch(rpcBatch, batch);
+      let results;
+      try { results = await runBatch(rpcBatch, batch); }
+      catch (error) {
+        // Allow the provider to catch up to this exact pin. Do not replay preceding batches.
+        if (!retriesLeft || !/header not found|预算暂满/i.test(error.message)) throw error;
+        retriesLeft--;
+        await new Promise(resolve => setTimeout(resolve, 450));
+        await beforeBatch();
+        results = await runBatch(rpcBatch, batch);
+      }
       if (results.length !== batch.length) throw Error('合约核验批次返回不完整');
       values.push(...results);
     }
@@ -488,6 +517,20 @@ export async function runContractIntegrityStateScan({
       : extended || (isVerifiedCatalogEntry(entry) && ["factory", "swapRegistry", "vaultPortal"].includes(entry.kind))
   ));
 
+  const refreshCode = new Set();
+  // A hint with no code and three confirmed zero slots only needs a deployment
+  // probe. An incomplete answer or new bytecode falls through to all checks.
+  const blank = entries.filter(entry => {
+    const record = state.contracts[entry.address];
+    return beforeBatch && extended && entry.kind === 'frontendHint' && entry.proxy
+      && !isVerifiedCatalogEntry(entry) && record?.codeBytes === 0
+      && ['implementation', 'admin', 'beacon'].every(k => record.slots?.[k] === '');
+  }).map(e => e.address);
+  const noCode = new Set();
+  if (blank.length) {
+    const { values } = await scanBatch(blank.map(address => ({ method: 'eth_getCode', params: [address, blockTag] })), blank);
+    blank.forEach((address, i) => (values[i] === '0x' ? noCode : refreshCode).add(address));
+  }
   const stateCalls = [];
   for (const entry of entries) {
     if (entry.kind === 'ownerSafe') {
@@ -497,12 +540,16 @@ export async function runContractIntegrityStateScan({
           call: { method: 'eth_getStorageAt', params: [entry.address, slot, blockTag] } });
       }
     }
-    if (entry.proxy) {
+    if (entry.proxy && !noCode.has(entry.address)) {
       for (const [field, slot] of [["implementation", EIP1967_IMPLEMENTATION_SLOT], ["admin", EIP1967_ADMIN_SLOT], ["beacon", EIP1967_BEACON_SLOT]]) {
         stateCalls.push({ address: entry.address, field, type: "slot", call: { method: "eth_getStorageAt", params: [entry.address, slot, blockTag] } });
       }
     }
     for (const [field, selector, valueType, derivedKind] of catalogGetterList(entry)) {
+      const current = state.contracts[entry.address];
+      const hint = viewHints(state).get(entry.address)?.get(field);
+      if (beforeBatch && extended && entry.kind === 'vaultFactory' && !entry.proxy
+          && hint && hint.until > now() && hint.hash === current?.codeHash && !current.getters?.[field]) continue;
       stateCalls.push({ address: entry.address, field, type: "getter", valueType, derivedKind, call: { method: "eth_call", params: [{ to: entry.address, data: selector }, blockTag] } });
     }
   }
@@ -512,7 +559,13 @@ export async function runContractIntegrityStateScan({
     const scanBlock = stateBlocks[index];
     const item = stateCalls[index];
     const raw = stateResults[index];
-    if (raw == null) continue;
+    if (beforeBatch && item.type === 'slot' && (typeof raw !== 'string' || !/^0x[0-9a-f]{64}$/i.test(raw))) {
+      throw Error('代理存储槽核验结果不完整');
+    }
+    if (state.catalog[item.address]?.kind === 'vaultFactory' && item.type === 'getter') {
+      recordViewResult(state, item, scanBlock, raw, now());
+    }
+    if (raw === OPTIONAL_REVERT || raw == null) continue;
     const contract = state.contracts[item.address] || (state.contracts[item.address] = { address: item.address, getters: {}, slots: {} });
     if ((contract.lastStateBlock || 0) > scanBlock) continue;
     if (item.type === "slot") {
@@ -541,7 +594,7 @@ export async function runContractIntegrityStateScan({
   }
   for (const derived of newDerived) addCatalogEntry(state, derived.address, { ...derived, source: "onchain-getter", verified: true });
 
-  const codeTargets = new Set();
+  const codeTargets = refreshCode;
   for (const entry of Object.values(state.catalog)) {
     if (entry.kind === 'roleEvents') continue;
     if (forceCodeAudit || !state.contracts[entry.address]?.codeHash || (extended && ['owner', 'ownerSafe', 'ownerManager'].includes(entry.kind))) codeTargets.add(entry.address);
@@ -585,6 +638,7 @@ export async function runContractIntegrityStateScan({
         removed: contract.selectors.filter(value => !currentSet.has(value)),
       }));
     }
+    if (codeOnly || contract.codeHash !== codeHash) viewHints(state).delete(address);
     contract.codeHash = codeHash;
     contract.codeBytes = Math.max(0, (code.length - 2) / 2);
     contract.selectors = selectors;
@@ -605,7 +659,7 @@ export async function runContractIntegrityStateScan({
       );
     }
     const { values: checkResults, heights: checkBlocks } = await scanBatch(checks.map(item => item.call), checks.map(item => item.address));
-    if (beforeBatch && (checkResults.length !== checks.length || checkResults.some(value => !/^0x[0-9a-f]{64}$/i.test(value)))) {
+    if (beforeBatch && (checkResults.length !== checks.length || checkResults.some(value => typeof value !== "string" || !/^0x[0-9a-f]{64}$/i.test(value)))) {
       throw Error('跟踪资产核验结果不完整，保留轮转位置');
     }
     for (let index = 0; index < checks.length; index++) {
@@ -650,6 +704,7 @@ export function ingestContractIntegrityEvent(state, logEntry, source = "wss", { 
     return { processed: false, change: null };
   }
   const key = eventKey(logEntry);
+  if (logEntry.removed || !state.recentEvents[key]) viewHints(state).delete(address);
   if (logEntry.removed) {
     const record = state.recentEvents[key];
     if (record?.removed) return { processed: false, duplicate: true, change: null };

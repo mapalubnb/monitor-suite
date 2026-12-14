@@ -170,3 +170,27 @@ test('轻量异常持续60秒只告警一次，重启保留事件且稳定恢复
   assert.equal(h.store.state._notificationOutbox.length, 2);
   assert.equal(h.store.state._notificationOutbox[1].payload.skipAi, true);
 });
+
+test('静态成功页只确认一次刚观察到的同版资源，过期、跳转、变化都重新探测', async () => {
+  const h = harness(), url = urls[0], fingerprint = renderSourceFingerprint(html, url);
+  let calls = 0;
+  const scheduler = createRenderScheduler({ ...h.options, urls: [url], probe: async () => {
+    calls++; return { fingerprint, etag: 'probe-tag' };
+  } });
+  const response = { status: 200, url, headers: new Headers() };
+  await scheduler.poll();
+  scheduler.confirmSource(url, html, response);
+  await scheduler.poll();
+  assert.equal(calls, 1);
+  assert.equal(h.store.state._frontendRenderSchedule.pages[url].etag, 'probe-tag');
+  await scheduler.poll();
+  scheduler.confirmSource(url, html, response);
+  h.time(2001);
+  await scheduler.poll();
+  scheduler.confirmSource(url, html.replace('a.js', 'b.js'), response);
+  await scheduler.poll();
+  scheduler.confirmSource(url, html, { ...response, redirected: true });
+  await scheduler.poll();
+  assert.equal(calls, 5);
+  scheduler.close();
+});

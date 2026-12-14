@@ -645,7 +645,7 @@ test('real module runner atomically persists its state and notification and roll
       state.poolConfig.revision = 2;
       await __testables.saveSnapshot();
       assert.equal(read().poolConfig.revision, 1);
-      await __testables.sendNotificationMaybeAi({ title: 'pool update', content: 'test', skipAi: true });
+      await __testables.enqueueNotification({ title: 'pool update', content: 'test', skipAi: true });
     }, 2000);
     await runner.run();
     assert.equal(read().poolConfig.revision, 2);
@@ -1021,7 +1021,7 @@ test("new frontend route notification asks for confirmation before monitoring en
   });
   assert.equal(notification.title, "前端新路由发现：/en/presale/102364633");
   assert.match(notification.content, /尚未加入前端监控池/);
-  assert.match(notification.aiInput, /Mame Inu Description Rule Details/);
+  assert.equal(notification.aiInput, undefined);
   assert.equal(notification.cardOpts, undefined);
   assert.doesNotMatch(notification.content, /卡片下方|加入监控”或“忽略/);
   assert.equal(notification.dedupeKey, "frontend:new-page:https://four.meme/en/presale/102364633");
@@ -1079,55 +1079,12 @@ test("frontend fetch failures are grouped by domain and skip AI", () => {
   assert.match(notifications[0].content, /\/en\/campaign/);
 });
 
-test("Four.meme 所有自动监控通知均关闭 AI 分析", () => {
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "⚠️ 前端抓取受限：four.meme",
-    content: "原因: backoff",
-    skipAi: true,
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "前端新路由发现：/en/presale/102364633",
-    content: "新页面",
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "前端 i18n 资源变更（影响 3 页）",
-    content: "**类型：全局 i18n 资源变更**",
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "前端文案变更：/en/presale/102364633",
-    content: "**📝 i18n 国际化字符串变更：**\n+ presale.error: You are not eligible",
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "链上创建者动作（1项）",
-    content: "**ℹ️ 低风险：transfer**",
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "链上创建者动作（1项）",
-    content: "**🚨 高风险：admin upgrade**",
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "GitHub 项目变更（1项）",
-    content: "🔄 **仓库更新：** description: 旧 → 新",
-  }), false);
-  assert.equal(__testables.shouldUseAiForNotification({
-    title: "API 变更",
-    content: "**📡 API 结构变更：/v1/public/config**\n```+ buyFee (string)```",
-  }), false);
-});
-
-test("Four.meme 关闭 AI 后摘要和补发入口均不调用网络", async () => {
-  const previousFetch = globalThis.fetch;
-  globalThis.fetch = async () => assert.fail("关闭 AI 后不得请求模型");
-  try {
-    assert.equal(await __testables.aiSummarize("合约升级", "合约"), "");
-    assert.equal(await __testables.summarizeWithRetry("GitHub diff", "GitHub"), "");
-    assert.equal(__testables.scheduleAiPatchRetry({ messageId: "test", title: "test", summary: "test" }), undefined);
-    for (const title of ["底池变更", "合约变更", "OpenFour 新模块", "GitHub 新提交", "GitHub 文件 diff", "链上参数变更"]) {
-      assert.equal(__testables.shouldUseAiForNotification({ title, content: "权限升级", skipAi: false }), false);
-    }
-  } finally {
-    globalThis.fetch = previousFetch;
-  }
+test('Four.meme 直接投递业务原文，旧待发的 AI 参数不再触发分析', async () => {
+  const sent = [];
+  const id = await __testables.deliverNotification({ title:'合约升级', content:'原始内容', aiInput:'旧请求', cardOpts:{deliveryId:'stable'} },
+    async (...args)=>{ sent.push(args); return 'message'; });
+  assert.equal(id,'message'); assert.equal(sent.length,1);
+  assert.equal(sent[0][1],'原始内容'); assert.equal(sent[0][5].deliveryId,'stable');
 });
 
 test("long Four.meme cards are kept as complete chunks instead of one-card patches", () => {
@@ -1417,10 +1374,10 @@ test("fourmeme diff cards use inline red-green highlights without scroll blocks"
       { type: "modified", key: "announcement.title", oldValue: "Latest", newValue: "Live" },
       { type: "removed", key: "announcement.old", value: "Old announcement" },
     ]),
-    __testables.formatRouteChanges({
+    __testables.buildGlobalFrontendRouteNotification({
       added: ["/en/live"],
       removed: ["/en/latest"],
-    }),
+    }).content,
     __testables.formatApiChanges([
       { type: "结构变更", endpoint: "public_config", added: ["data.newField (string)"], removed: ["data.oldField"], changed: ["data.flag: boolean → string"] },
     ], {}),
@@ -1606,9 +1563,11 @@ test("unchanged frontend route state is not reported as a merged change", () => 
   assert.deepEqual(target, before);
 });
 
-test("diffRoutes suppresses small remove-only SSR jitter", () => {
-  const diff = __testables.diffRoutes(["/zh-TW/create-token", "/zh-TW/advanced"], ["/zh-TW/create-token"]);
-  assert.deepEqual(diff, { added: [], removed: [] });
+test("全站路由忽略单轮 SSR 引用缺失", () => {
+  const old = { page: { routes: ["/zh-TW/create-token", "/zh-TW/advanced"] } };
+  const diff = __testables.reconcileGlobalFrontendRoutes({}, old, { page: { routes: ["/zh-TW/create-token"] } });
+  assert.deepEqual(diff.added, []);
+  assert.deepEqual(diff.removed, []);
 });
 
 test("global route inventory ignores per-page deployment skew and confirms real removals", () => {
@@ -2348,13 +2307,18 @@ test('background i18n confirmation rotates bounded work without dropping pending
   assert.equal(Object.values(state._globalI18nResourceWatch).filter(x => x.lastCheckedAt).length, 9);
 });
 
-test('snapshot serialization reuses stable frontend sections and includes new transactional revisions', () => {
+test('snapshot serialization reuses stable frontend sections and includes new transactional revisions', async t => {
+  const { createSnapshotStore } = await import('../shared/snapshot-store.cjs');
+  const dir = mkdtempSync(join(tmpdir(), 'four-snapshot-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = createSnapshotStore(join(dir, 'snapshot.json'), { threshold: 10 });
+  const roundtrip = data => { store.write(data, __testables.encodeSnapshotField); return store.read(); };
   const first = { frontendPages: { page: { text: 'old' } }, chainActorMonitor: { cursor: 1 }, skipped: undefined };
-  assert.deepEqual(JSON.parse(__testables.serializeMonitorSnapshot(first)), JSON.parse(JSON.stringify(first)));
+  assert.deepEqual(roundtrip(first), JSON.parse(JSON.stringify(first)));
   const next = { ...first, chainActorMonitor: { cursor: 2 } };
-  assert.equal(JSON.parse(__testables.serializeMonitorSnapshot(next)).chainActorMonitor.cursor, 2);
+  assert.equal(roundtrip(next).chainActorMonitor.cursor, 2);
   next.frontendPages = { page: { text: 'new' } };
-  assert.equal(JSON.parse(__testables.serializeMonitorSnapshot(next)).frontendPages.page.text, 'new');
+  assert.equal(roundtrip(next).frontendPages.page.text, 'new');
 });
 
 

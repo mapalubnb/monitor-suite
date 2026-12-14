@@ -1,7 +1,7 @@
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
-import { readSnapshot } from "../shared/snapshot-store.cjs";
+import { readSnapshot, readStatusSnapshot } from "../shared/snapshot-store.cjs";
 /**
- * 飞书交互机器人 — 远程 Shell（长连接模式）
+ * 飞书交互机器人 — 监控管理（长连接模式）
  * 通过飞书 WebSocket 长连接接收消息，无需公网 IP 和事件订阅配置。
  *
  * 前置条件：
@@ -12,7 +12,8 @@ import { readSnapshot } from "../shared/snapshot-store.cjs";
  * 启动：node feishu-bot.mjs  或  pm2 start feishu-bot.mjs --name feishu-bot
  */
 
-import { exec as execCb } from "node:child_process";
+import { execFile } from "node:child_process";
+import { parseManagementCommand } from "./bot-commands.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, statSync, existsSync, renameSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -24,10 +25,10 @@ import {
   replyFile as _sdkReplyFile, uploadFile as _sdkUploadFile,
   lark, isAuthorizedSender,
 } from "../shared/feishu-client.mjs";
-import { AI, chatCompletion, listProviders, listRemoteModels, switchProvider } from "../shared/ai-client.mjs";
+import { chatCompletion } from "../shared/ai-client.mjs";
 import { cardStatus, formatCommandReply } from "./card-style.mjs";
 
-const execAsync = promisify(execCb);
+const runFile = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 // 加载 .env 文件（共享配置 + 本地配置）
@@ -201,7 +202,7 @@ async function handleMessage(messageId, rawText) {
   const text = rawText.replace(/@_user_\d+/g, "").trim();
   if (!text) return;
 
-  log(`收到指令：${text}`);
+  log(`收到指令：${parseManagementCommand(text)?.name || "交互请求"}`);
 
   const parts = text.split(/\s+/);
   const cmd = parts[0].toLowerCase();
@@ -222,17 +223,11 @@ async function handleMessage(messageId, rawText) {
         // 检查是否为模型管理子命令
         const aiSubCmd = (args[0] || "").toLowerCase();
         if (["model", "模型", "switch", "切换", "list", "列表", "models", "remote", "远程"].includes(aiSubCmd)) {
-          reply = await cmdAiModel(aiSubCmd, args.slice(1));
-          if (reply) {
-            await replyCard(messageId, "AI 模型", `## 模型配置\n${reply}`, "purple");
-            return;
-          }
-          // reply === null 意味着非模型管理指令，继续当做 AI 问题处理
+          await replyText(messageId, "模型管理已移至服务器 mon-ai。");
+          return;
         }
-        if (!reply) {
-          reply = await cmdAi(args.join(" "));
-          await replyCard(messageId, "AI 助手", `## 查询结果\n${reply}`, "blue");
-        }
+        reply = await cmdAi(args.join(" "));
+        await replyCard(messageId, "AI 助手", `## 查询结果\n${reply}`, "blue");
         return;
       }
 
@@ -261,35 +256,18 @@ async function handleMessage(messageId, rawText) {
         return;
       }
 
-      case "exec":
-      case "$": {
-        const command = args.join(" ");
-        if (willRestartSelf(command)) {
-          await replyCard(messageId, "重启", `${cardStatus('warning', '命令即将执行 / 机器人将短暂离线')}\n\`${command}\``, "yellow");
-          setTimeout(() => { execAsync(command, { timeout: CONFIG.execTimeout, cwd: CONFIG.monitorDir, env: { ...process.env, PATH: `/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ""}` } }).catch(() => {}); }, 1_000);
-          return;
-        }
-        const result = await cmdExec(command);
-        const card = inferCard(command);
-        await replyCard(messageId, card.title, formatExecBody(result, card), result.ok ? card.color : "red");
-        if (result.ok && LOG_CMD_RE.test(command.trim())) {
-          await sendLogFile(messageId, command);
-        }
-        return;
-      }
-
       default: {
-        if (willRestartSelf(text)) {
-          await replyCard(messageId, "重启", `${cardStatus('warning', '命令即将执行 / 机器人将短暂离线')}\n\`${text}\``, "yellow");
-          setTimeout(() => { execAsync(text, { timeout: CONFIG.execTimeout, cwd: CONFIG.monitorDir, env: { ...process.env, PATH: `/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ""}` } }).catch(() => {}); }, 1_000);
+        const action = parseManagementCommand(text);
+        if (!action) return await replyText(messageId, "未知指令，请输入 help 查看监控管理命令。");
+        if (action.affectsBot) {
+          await replyCard(messageId, "机器人管理", cardStatus('warning', '操作即将执行，机器人将离线'), "yellow");
+          setTimeout(() => { void runManagement(action); }, 1_000);
           return;
         }
-        const result = await cmdExec(text);
-        const card = inferCard(text);
+        const result = await runManagement(action);
+        const card = inferCard(action.name);
         await replyCard(messageId, card.title, formatExecBody(result, card), result.ok ? card.color : "red");
-        if (result.ok && LOG_CMD_RE.test(text.trim())) {
-          await sendLogFile(messageId, text);
-        }
+        if (result.ok && action.name.endsWith('-log')) await sendLogFile(messageId, action.name, result.text);
         return;
       }
     }
@@ -304,11 +282,6 @@ async function handleMessage(messageId, rawText) {
    ══════════════════════════════════════════ */
 
 const AI_CONFIG = {
-  get apiUrl() { return AI.apiUrl; },
-  get apiKey() { return AI.apiKey; },
-  get model() { return AI.model; },
-  get providerName() { return AI.providerName; },
-  get enabled() { return AI.enabled; },
   timeoutMs: 60_000,
   maxSnapshotLen: 12000,
 };
@@ -340,7 +313,7 @@ function buildMonitorContext() {
   if (existsSync(fmSnapPath)) {
     try {
       const stat = statSync(fmSnapPath);
-      const snap = mergeActorCheckpoint(readSnapshot(fmSnapPath, { fields: new Set(['poolConfig', 'frontendPages', 'apiStructure', 'githubMonitor', 'githubRepos', 'contractFingerprints', 'onchainParams', 'chainActorHistory', 'chainActorMonitor', 'fourmemeAddresses']) }), dirname(fmSnapPath));
+      const snap = mergeActorCheckpoint(readStatusSnapshot(fmSnapPath, 'fourmeme'), dirname(fmSnapPath));
       const addresses = snap.fourmemeAddresses;
       if (addresses) parts.push('独立地址实时游标 ' + addresses.cursor + '，状态 ' + addresses.health?.status + '，保留历史缺口 ' + (addresses.realtimeGaps?.length || 0) + ' 段');
       parts.push("=== Four.meme 监控快照 ===");
@@ -422,7 +395,7 @@ function buildMonitorContext() {
   ]);
   if (flSnapPath) {
     try {
-      const snap = readSnapshot(flSnapPath);
+      const snap = readStatusSnapshot(flSnapPath, 'flap');
       parts.push("\n=== Flap.sh 监控快照 ===");
       parts.push(`最后检测: ${snap.lastCheck || "未知"}`);
       const flapSummary = summarizeFlapSnapshot(snap);
@@ -508,7 +481,7 @@ function readRecentHistory(n = 20) {
 }
 
 /**
- * AI 对话：将用户问题 + 监控上下文发给豆包
+ * AI 对话使用当前配置的模型和监控摘要
  */
 async function cmdAi(question) {
   if (!question.trim()) return "请输入你的问题，例如：`ai 当前底池费率有异常吗？`";
@@ -534,116 +507,12 @@ async function cmdAi(question) {
   return "AI 返回了空响应，请稍后重试";
 }
 
-/**
- * AI 模型管理子命令
- */
-async function cmdAiModel(subCmd, args) {
-  switch (subCmd) {
-    case "model":
-    case "模型":
-    case "": {
-      const { current, providers } = listProviders();
-      if (providers.length === 0) {
-        return "⚠ 未配置任何 AI API Key\n请编辑 `.env` 填入至少一个 Key（如 DOUBAO_API_KEY、DEEPSEEK_API_KEY 等）";
-      }
-      const lines = [`**当前：** ${current || "(无)"} / \`${AI_CONFIG.model || "未知"}\``, ""];
-      lines.push("**可用提供商：**");
-      for (const p of providers) {
-        const icon = p.name === current ? "●" : "○";
-        const modelList = p.models.length > 1 ? `  可选: ${p.models.slice(0, 4).join(", ")}${p.models.length > 4 ? "..." : ""}` : "";
-        lines.push(`  ${icon} \`${p.name}\`　${p.label}　当前: \`${p.model}\``);
-        if (modelList) lines.push(`  ${modelList}`);
-      }
-      lines.push("");
-      lines.push("**指令：**");
-      lines.push("`ai switch <提供商> [模型]` 切换");
-      lines.push("`ai models [提供商]` 查看远程模型列表");
-      return lines.join("\n");
-    }
-    case "switch":
-    case "切换": {
-      const name = args[0];
-      const modelOverride = args[1];
-      if (!name) return "用法：`ai switch <提供商名> [模型名]`\n示例：`ai switch deepseek deepseek-reasoner`";
-      const result = switchProvider(name, modelOverride);
-      return result.message;
-    }
-    case "list":
-    case "列表": {
-      const { providers } = listProviders();
-      if (providers.length === 0) return "⚠ 无可用提供商（未配置 API Key）";
-      const lines = providers.map(p => {
-        const models = p.models.slice(0, 5).map(m => `\`${m}\``).join(", ");
-        return `**${p.label}** (\`${p.name}\`)\n  当前: \`${p.model}\` | 可选: ${models}`;
-      });
-      return lines.join("\n\n");
-    }
-    case "models":
-    case "remote":
-    case "远程": {
-      const providerName = args[0] || "";
-      const result = await listRemoteModels(providerName || undefined);
-      if (!result.ok) return `获取模型列表失败：${result.message}`;
-      const source = result.source === "remote" ? "远程 API" : "本地配置";
-      const models = result.models.slice(0, 30);
-      const lines = [`**模型列表（来源: ${source}）：**`, ""];
-      for (const m of models) {
-        lines.push(`  \`${m}\``);
-      }
-      if (result.models.length > 30) lines.push(`  ... 还有 ${result.models.length - 30} 个`);
-      lines.push("");
-      lines.push("切换：`ai switch <提供商> <模型名>`");
-      return lines.join("\n");
-    }
-    default:
-      return null; // 非模型管理指令，当作普通 AI 问题处理
-  }
-}
-
-/* ══════════════════════════════════════════
-   指令处理器
-   ══════════════════════════════════════════ */
-
-// 危险命令检测
-const DANGEROUS_PATTERNS = [
-  /rm\s+(-[a-z]*f[a-z]*\s+)?\/($|\s)/i,
-  /mkfs\b/i,
-  /dd\s+if=/i,
-  /:\(\)\s*\{/,                           // fork bomb
-  />\s*\/dev\/sd/i,
-  /\bshutdown\b/i,
-  /\breboot\b/i,
-  /\binit\s+0\b/i,
-  /chmod\s+(777|a\+rwx)\s+\//i,
-  /\|\s*(ba)?sh\b/i,                      // pipe to shell
-  /\beval\b/i,
-  /\bexec\b.*<\(/i,                       // process substitution exec
-  /\bnc\s+(-[a-z]*\s+)*-[a-z]*[le]/i,    // netcat listen/exec
-  /\bpython[23]?\s+-c\b/i,               // python one-liner
-  /\bnode\s+-e\b/i,                       // node one-liner
-  /\bnode\s+--eval\b/i,                   // node --eval
-  /\bperl\s+-e\b/i,                       // perl one-liner
-  /\bcurl\b.*\|\s*(ba)?sh/i,             // curl pipe to shell
-  /\bwget\b.*\|\s*(ba)?sh/i,
-  />\s*\/etc\//i,                          // overwrite system files
-  /\bpasswd\b/i,
-  /\buseradd\b/i,
-  /\buserdel\b/i,
-  /\bcrontab\s+-r\b/i,                    // remove all crontabs
-  /\biptables\s+-F\b/i,                   // flush firewall
-];
-
-function isDangerous(cmd) {
-  return DANGEROUS_PATTERNS.some((p) => p.test(cmd));
-}
-
 // ── help ──
 function cmdHelp() {
   return [
     "## 查询",
     "`help`　　　　显示此帮助",
     "`ai <问题>`　 AI 助手（别名：问、ask）",
-    "模型管理：`ai model` / `ai switch <提供商> [模型]` / `ai list` / `ai models [提供商]`（远程列表）",
     "变更记录：`history [N]`（默认 10）",
     "## 路由审批",
     "`route list`　查看待确认的新路由",
@@ -652,8 +521,9 @@ function cmdHelp() {
     "",
     "## 状态与日志",
     "状态：`fm-status` / `fl-status` / `mon-status`",
-    "日志：`fm-log` / `fl-log` / `bot-log` / `mon-log`（附完整文件）",
-    "直接输入命令执行，`mon-help` 可查全部快捷命令。",
+    "日志：`fm-log` / `fl-log` / `bot-log` / `mon-log`（可加 1–1000 行，附本次查询结果）",
+    "检查：`fm-check` / `fl-check`",
+    "管理：fm、fl、bot 或 mon 加 -restart、-stop。模型管理请在服务器使用 mon-ai。",
   ].join("\n");
 }
 
@@ -668,15 +538,6 @@ function cleanShellOutput(text) {
     .trim();
 }
 
-// 日志命令检测：匹配 fm-log / fl-log / bot-log / mon-log
-const LOG_CMD_RE = /^(fm|fl|bot|mon)-log(\s|$)/;
-
-// PM2 日志文件路径映射
-const LOG_PM2_FILES = {
-  "fm-log":  ["fourmeme-monitor-out.log", "fourmeme-monitor-error.log"],
-  "fl-log":  ["flap-monitor-out.log", "flap-monitor-error.log"],
-  "bot-log": ["feishu-bot-out.log", "feishu-bot-error.log"],
-};
 const LOG_FILE_NAMES = {
   "fm-log": "fourmeme-monitor",
   "fl-log": "flap-monitor",
@@ -684,53 +545,10 @@ const LOG_FILE_NAMES = {
   "mon-log": "all-monitors",
 };
 
-/**
- * 读取 PM2 完整日志文件内容
- * @returns {string} 完整日志文本
- */
-function readFullPm2Log(command) {
-  const bin = command.trim().split(/\s+/)[0];
-  const pm2Home = process.env.PM2_HOME || "/root/.pm2";
-  const logDir = join(pm2Home, "logs");
-
-  if (bin === "mon-log") {
-    // 全局日志：合并所有进程的日志
-    const allFiles = Object.values(LOG_PM2_FILES).flat();
-    const parts = [];
-    for (const f of allFiles) {
-      const filePath = join(logDir, f);
-      if (existsSync(filePath)) {
-        try {
-          const content = readFileSync(filePath, "utf-8");
-          if (content.trim()) parts.push(`=== ${f} ===\n${content}`);
-        } catch {}
-      }
-    }
-    return parts.join("\n\n") || "";
-  }
-
-  const files = LOG_PM2_FILES[bin];
-  if (!files) return "";
-  const parts = [];
-  for (const f of files) {
-    const filePath = join(logDir, f);
-    if (existsSync(filePath)) {
-      try {
-        const content = readFileSync(filePath, "utf-8");
-        if (content.trim()) {
-          const label = f.endsWith("error.log") ? "错误日志" : "标准输出日志";
-          parts.push(`=== ${label}: ${f} ===\n${content}`);
-        }
-      } catch {}
-    }
-  }
-  return parts.join("\n\n") || "";
-}
-
-/** 为日志命令上传完整日志文件 */
-async function sendLogFile(messageId, command) {
+// Reuse the bounded query output. Do not reopen the entire PM2 history.
+async function sendLogFile(messageId, command, output) {
   try {
-    const fullLog = formatDisplayText(readFullPm2Log(command));
+    const fullLog = formatDisplayText(output);
     if (!fullLog || fullLog.length < 50) {
       await replyText(messageId, "日志文件为空或过短，跳过附件");
       return;
@@ -747,11 +565,11 @@ async function sendLogFile(messageId, command) {
       String(now.getMinutes()).padStart(2, "0"),
       String(now.getSeconds()).padStart(2, "0"),
     ].join("");
-    const fileName = `${prefix}_full_${dateStr}.log`;
+    const fileName = `${prefix}_recent_${dateStr}.log`;
     const sizeKB = (fullLog.length / 1024).toFixed(0);
     const fileKey = await uploadFileToFeishu(fileName, fullLog);
     await replyFile(messageId, fileKey);
-    log(`[日志下载] 完整日志已发送: ${fileName} (${sizeKB} KB)`);
+    log(`[日志下载] 查询日志已发送: ${fileName} (${sizeKB} KB)`);
   } catch (err) {
     log(`[日志下载] 文件上传失败：${err.message}`);
     try { await replyText(messageId, `📎 日志文件上传失败：${err.message}\n提示：请确保飞书应用已开启「上传文件」权限（im:resource）`); } catch {}
@@ -794,35 +612,9 @@ function formatExecBody(result, card) {
   return `\`\`\`\n${result.text}\n\`\`\``;
 }
 
-// ── exec（执行任意命令）──
-
-// 会导致 feishu-bot 自身重启的命令模式
-const SELF_RESTART_PATTERNS = [
-  /\bmon-restart\b/,
-  /\bbot-restart\b/,
-  /\bpm2\s+restart\s+(all|feishu-bot)\b/,
-  /\bpm2\s+reload\s+(all|feishu-bot)\b/,
-  /\bmon-stop\b/,
-  /\bbot-stop\b/,
-  /\bpm2\s+stop\s+(all|feishu-bot)\b/,
-  /\bpm2\s+delete\s+(all|feishu-bot)\b/,
-];
-
-function willRestartSelf(command) {
-  return SELF_RESTART_PATTERNS.some(p => p.test(command));
-}
-
-async function cmdExec(command) {
-  if (!command.trim()) return { ok: false, text: "请输入要执行的命令" };
-  if (isDangerous(command)) {
-    return {
-      ok: false,
-      text: `**危险命令已拦截**\n\`${command}\`\n\n该命令可能造成不可逆损害，已被安全规则阻止。`,
-    };
-  }
-
+async function runManagement({ name, args }) {
   try {
-    const { stdout, stderr } = await execAsync(command, {
+    const { stdout, stderr } = await runFile(join('/usr/local/bin', name), args, {
       timeout: CONFIG.execTimeout,
       maxBuffer: CONFIG.execMaxBuffer,
       cwd: CONFIG.monitorDir,
@@ -998,7 +790,8 @@ function readFourmemeSnapshot() {
   const snapPath = join(CONFIG.monitorDir, "snapshot.json");
   if (!existsSync(snapPath)) return {};
   try {
-    return mergeActorCheckpoint(readSnapshot(snapPath), dirname(snapPath));
+    return readSnapshot(snapPath, { fields: new Set(['_frontendPendingRoutes', '_frontendIgnoredRoutes',
+      '_frontendRouteApprovals', '_frontendDiscoveredHistory']) });
   } catch (err) {
     throw new Error(`读取 snapshot.json 失败：${err.message}`);
   }
@@ -1208,7 +1001,7 @@ const eventDispatcher = new lark.EventDispatcher({}).register({
 
       // ── 消息去重：防止 WebSocket 重连/超时重投导致同一命令被重复执行 ──
       if (isMessageProcessed(messageId)) {
-        log(`[去重] 跳过已处理消息：${messageId} (${text.slice(0, 30)})`);
+        log(`[去重] 跳过已处理消息：${messageId}`);
         return;
       }
 

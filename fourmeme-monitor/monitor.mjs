@@ -47,7 +47,8 @@ import { cardStatus, cardTime } from "./card-style.mjs";
 import { prepareContractObservations, contractObservationTargets, reconcileContractObservations } from "./contract-observation.mjs";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync, writeFileSync, existsSync, appendFileSync, renameSync, mkdirSync, readdirSync, unlinkSync, statSync } from "node:fs";
+import { createHistoryLog } from "../shared/change-history.mjs";
+import { readFileSync, writeFileSync, existsSync, renameSync, mkdirSync, readdirSync, unlinkSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -1016,10 +1017,6 @@ function encodeSnapshotField(key, value) {
   if (cachedFields.has(key)) snapshotJsonCache.set(key, { value, json });
   return json;
 }
-function serializeMonitorSnapshot(data) {
-  return "{" + Object.entries(data).filter(([, value]) => value !== undefined)
-    .map(([key, value]) => JSON.stringify(key) + ":" + encodeSnapshotField(key, value)).join(",") + "}";
-}
 let snapshotStore, snapshotStorePath;
 function getSnapshotStore() {
   if (snapshotStorePath !== CONFIG.snapshotFile) { snapshotStorePath = CONFIG.snapshotFile; snapshotStore = createSnapshotStore(snapshotStorePath); }
@@ -1083,7 +1080,7 @@ async function sendCardViaApi(title, content, template = "red", diffFilePath, re
 }
 
 /**
- * 编辑已发送的卡片消息（用于补充 AI 摘要）
+ * 编辑已发送的卡片消息（用于更新同一事件）
  */
 async function patchCardViaApi(messageId, title, content, template = "red", diffFilePath, cardOpts = {}) {
   await patchCard(messageId, title, content, template, { ...cardOpts, diffFilePath });
@@ -1095,144 +1092,13 @@ function notificationUrlLine(url, cardOpts = {}) {
   return url && cardOpts.showDetailLink !== false ? `🔗 [查看详情](${url})\n\n` : "";
 }
 
-/**
- * 先推裸 diff（秒级送达），AI 摘要完成后自动编辑原消息补充分析
- * @param {string} [url] - 监控目标网址，展示在卡片最上方
- */
-async function sendThenEnrichWithAi(title, content, template, moduleContext, aiInput, enrichFn, diffFilePath, url, cardOpts = {}) {
-  const urlLine = notificationUrlLine(url, cardOpts);
-  const initialContent = urlLine + content;
-  // 1. 立即推送裸 diff（秒级送达）
-  let messageId = await sendCardViaApi(title, initialContent, template, diffFilePath, 2, cardOpts);
-  if (!messageId && !cardOpts.deliveryId) {
-    log(`[推送] 即时通道失败，切换队列兜底：${title}`);
-    messageId = await sendCardQueued(title, initialContent, template, { ...cardOpts, diffFilePath });
-  }
+async function enqueueNotification(payload) { return monitorStore.enqueue(payload); }
 
-  // 2. 异步调用 AI → 编辑原消息补充摘要（不阻塞调用方）
-  if (FOURMEME_AI_ANALYSIS_ENABLED && messageId && AI_CONFIG.enabled && AI_CONFIG.apiKey) {
-    summarizeWithRetry(aiInput || content, moduleContext).then(async (summary) => {
-      if (!summary) return;
-      const enriched = enrichFn
-        ? enrichFn(summary)
-        : `**🤖 AI 分析：**\n${summary}\n\n---\n\n${content}`;
-      const enrichedContent = urlLine + enriched;
-      if (messageId) {
-        if (isTooLongForSingleCard(initialContent, title, template, { ...cardOpts, diffFilePath }) || isTooLongForSingleCard(enrichedContent, title, template, { ...cardOpts, diffFilePath })) {
-          log(`[AI→更新] ${title} 正文较长，保留完整分片卡片，另发 AI 摘要卡片`);
-          await sendFeishu(`🤖 ${title}`, `**AI 分析：**\n${summary}`, "blue");
-          return;
-        }
-        try {
-          await patchCardViaApi(messageId, title, enrichedContent, template, diffFilePath, cardOpts);
-          log(`[AI→更新] ${title} 已补充 AI 摘要`);
-        } catch (err) {
-          log(`[AI→更新] 编辑失败(${err.message})，进入重试队列`);
-          scheduleAiPatchRetry({ messageId, title, content: enrichedContent, template, diffFilePath, cardOpts, summary });
-        }
-      } else {
-        await sendFeishu(`🤖 ${title}`, `**AI 分析：**\n${summary}`, "blue");
-      }
-    }).catch(err => log(`[AI] 异步摘要异常：${err.message}`));
-  }
-  return messageId;
-}
-
-async function summarizeWithRetry(input, moduleContext) {
-  if (!FOURMEME_AI_ANALYSIS_ENABLED) return "";
-  const maxAttempts = readPositiveIntEnv("AI_SUMMARY_RETRY_ATTEMPTS", 2);
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const summary = await aiSummarize(input, moduleContext, 1);
-      if (summary) return summary;
-    } catch (err) {
-      if (attempt >= maxAttempts) throw err;
-    }
-    if (attempt < maxAttempts) await sleep(1_500 * attempt);
-  }
-  return "";
-}
-
-function scheduleAiPatchRetry({ messageId, title, content, template, diffFilePath, cardOpts = {}, summary, attempt = 1 }) {
-  if (!FOURMEME_AI_ANALYSIS_ENABLED) return;
-  const maxAttempts = readPositiveIntEnv("AI_PATCH_RETRY_ATTEMPTS", 2);
-  const delayMs = Math.min(30_000, 2_000 * attempt);
-  setTimeout(async () => {
-    try {
-      await patchCardViaApi(messageId, title, content, template, diffFilePath, cardOpts);
-      log(`[AI→更新] ${title} 重试补充 AI 摘要成功`);
-    } catch (err) {
-      if (attempt < maxAttempts) {
-        log(`[AI→更新] 重试 ${attempt}/${maxAttempts} 失败(${err.message})，继续排队`);
-        scheduleAiPatchRetry({ messageId, title, content, template, diffFilePath, cardOpts, summary, attempt: attempt + 1 });
-      } else {
-        log(`[AI→更新] 重试失败，追加发送 AI 摘要：${err.message}`);
-        await sendFeishu(`🤖 ${title}`, `**AI 分析：**\n${summary}`, "blue");
-      }
-    }
-  }, delayMs);
-}
-
-function shouldUseAiForNotification({ title = "", content = "", moduleContext = "", aiInput = "", skipAi = false } = {}) {
-  if (!FOURMEME_AI_ANALYSIS_ENABLED || skipAi) return false;
-  const text = `${title}\n${moduleContext}\n${aiInput || content}`;
-
-  // 明确噪音/状态类：不需要 AI。
-  if (/抓取受限|页面不可达|请求失败|处理失败|模块异常|模块恢复|退避恢复|基线已修复|状态总览/i.test(text)) return false;
-  if (/仅检测到构建产物|压缩变量噪音|无实质|常规构建|hash\s*轮换|部署 ID|sourceMappingURL/i.test(text)) return false;
-
-  // 用户明确需要页面内容解释的新路由。
-  if (/前端新路由|新路由发现/.test(text)) return true;
-
-  // 高价值安全/链上/合约/底池业务变更保留 AI。
-  if (/合约变更|智能合约|OpenFour|底池变更|费率|buyFee|sellFee|tradeFee|vault|dividend|staking|权限|黑白名单|whitelist|blacklist/i.test(text)) return true;
-
-  // 创建者动作：高/中风险或批量动作需要解释，单条低风险交易不需要。
-  if (/链上创建者动作/.test(text)) {
-    return /高风险|中风险|🚨|⚠️|新合约|权限|owner|admin|upgrade|transferOwnership/i.test(text)
-      || /链上创建者动作（(?:[2-9]|\d{2,})项）/.test(title);
-  }
-
-  // 前端：可见文案、页面级 i18n、路由/端点变化需要解释；全局资源未命中 DOM 默认跳过。
-  const isFrontendI18nResourceTitle = /前端 i18n 资源变更/.test(title);
-  const hasPageVisibleI18nSignal = /前端文案变更|页面文案变更|i18n 国际化字符串|页面级附加变更|可见 DOM/i.test(text);
-  if (/全局 i18n 资源变更/.test(text) || (isFrontendI18nResourceTitle && !hasPageVisibleI18nSignal)) return false;
-  if (/前端文案变更|页面文案变更|i18n 国际化字符串|前端路由\/端点变更|页面级附加变更|创建页重点文案|功能信号/i.test(text)) return true;
-  if (/前端变更/.test(title)) {
-    return /费率|fee|tax|vault|dividend|staking|enabled|新增路由|移除路由|API 端点|按钮|文案|可见/i.test(text);
-  }
-
-  // API：结构新增/删除/字段类型变化需要解释；普通值变化只在关键字段时调用。
-  if (/API 变更/.test(title)) {
-    if (/API (?:新接口结构|结构变更)|新端点响应值/.test(text)) return true;
-    return /fee|tax|rate|status|enabled|contract|address|vault|staking|dividend|limit|threshold|cap|whitelist|blacklist/i.test(text);
-  }
-
-  // GitHub：提交保留 AI；账号仓库列表只有新增/移除仓库需要。
-  if (/GitHub 新提交/.test(title)) return true;
-  if (/GitHub 项目变更/.test(title)) return /新增仓库|移除仓库/.test(text);
-
-  // 链上参数：新增/移除合约需要；单纯数量变化可由卡片说明覆盖。
-  if (/链上参数变更/.test(title)) return /新增 Agent NFT 合约|移除 Agent NFT 合约/.test(text);
-
-  return true;
-}
-
-async function sendNotificationMaybeAi(payload) { return monitorStore.enqueue(payload); }
-
-async function deliverNotification({ title, content, template = "red", moduleContext = "", aiInput, enrichFn, diffFilePath, url, cardOpts = {}, skipAi = false }) {
-  if (!shouldUseAiForNotification({ title, content, moduleContext, aiInput, skipAi })) {
-    const urlLine = notificationUrlLine(url, cardOpts);
-    let messageId = await sendCardViaApi(title, urlLine + content, template, diffFilePath, 2, cardOpts || {});
-    if (!messageId && !cardOpts.deliveryId) {
-      log(`[推送] AI 已跳过，立即通道失败，切换队列兜底：${title}`);
-      messageId = await sendCardQueued(title, urlLine + content, template, { ...(cardOpts || {}), diffFilePath });
-    } else {
-      log(`[AI] 已跳过：${title}`);
-    }
-    return messageId;
-  }
-  return sendThenEnrichWithAi(title, content, template, moduleContext, aiInput, enrichFn, diffFilePath, url, cardOpts);
+async function deliverNotification({ title, content, template = "red", diffFilePath, url, cardOpts = {} }, send = sendCardViaApi) {
+  const body = notificationUrlLine(url, cardOpts) + content;
+  const messageId = await send(title, body, template, diffFilePath, 2, cardOpts);
+  if (messageId || cardOpts.deliveryId) return messageId;
+  return sendCardQueued(title, body, template, { ...cardOpts, diffFilePath });
 }
 
 /**
@@ -1279,72 +1145,13 @@ function saveDiffLocally(title, diffText, diffDir = join(__dirname, "diffs")) {
 }
 
 /* ══════════════════════════════════════════
-   AI 总结（共享 ai-client，多模型热切换）
-   ══════════════════════════════════════════ */
-
-import { AI, aiSummarize as _aiSummarizeBase } from "../shared/ai-client.mjs";
-
-const AI_CONFIG = AI; // 兼容旧代码引用
-
-const AI_SYSTEM_PROMPT = `你是 Four.meme（BSC 链 Meme 代币发射平台）的变更监控分析师。
-
-监控覆盖：底池配置、前端代码/i18n/路由、API 接口、GitHub 仓库、智能合约 bytecode、链上参数（Agent NFT）。
-
-分析 diff 时：
-1. 区分构建噪音（hash 轮换、变量重命名、部署 ID、minifier 差异）和实质变更。
-2. 对 i18n/文案变更，重点关注中文内容的业务含义，按功能分类（如代币创建、交易、分红、NFT 等），标注对用户操作的影响。
-3. 对配置/参数变更，说明具体改了什么值、业务影响。
-4. 对合约/链上变更，评估安全性影响。
-
-输出：一句话概括 + 2-5 条要点（• 开头）。纯噪音则直接标注"常规构建更新，无实质变化"。中文，不超过 400 字。`;
-
-/**
- * 调用 AI 对 diff 内容进行总结
- */
-async function aiSummarize(diffContent, moduleContext = "", _retries = 1) {
-  if (!FOURMEME_AI_ANALYSIS_ENABLED) return "";
-  return _aiSummarizeBase(diffContent, AI_SYSTEM_PROMPT, moduleContext, { retries: _retries });
-}
-
-/* ══════════════════════════════════════════
    变更历史记录（history.jsonl）
    ══════════════════════════════════════════ */
 
-const HISTORY_FILE = join(__dirname, "history.jsonl");
-const HISTORY_MAX_LINES = 500; // 保留最近 500 条
-let historyWriteQueue = Promise.resolve();
-let historyLineCount = -1; // -1 = 未初始化，首次写入时统计
-
-function appendHistory(module, title, summary, diffSnippet = "") {
+const writeHistory = createHistoryLog(join(__dirname, "history.jsonl"), { log });
+function appendHistory(module, title, summary, diffSnippet) {
   assertFrontendActive();
-  const record = {
-    ts: new Date().toISOString(),
-    module,
-    title,
-    summary: (summary || "").slice(0, 500),
-    diff: (diffSnippet || "").slice(0, 1000),
-  };
-  historyWriteQueue = historyWriteQueue.then(() => {
-    try {
-      if (frontendSignal()?.aborted) return;
-      appendFileSync(HISTORY_FILE, JSON.stringify(record) + "\n", "utf-8");
-      // 首次写入时统计行数，后续用计数器追踪
-      if (historyLineCount < 0) {
-        historyLineCount = readFileSync(HISTORY_FILE, "utf-8").split("\n").filter(Boolean).length;
-      } else {
-        historyLineCount++;
-      }
-      if (historyLineCount > HISTORY_MAX_LINES) {
-        const lines = readFileSync(HISTORY_FILE, "utf-8").split("\n").filter(Boolean);
-        const keep = lines.slice(-Math.floor(HISTORY_MAX_LINES / 2));
-        writeFileSync(HISTORY_FILE, keep.join("\n") + "\n", "utf-8");
-        historyLineCount = keep.length;
-        log(`[历史] 已截断至 ${keep.length} 条`);
-      }
-    } catch (err) {
-      log(`[历史] 写入失败：${err.message}`);
-    }
-  });
+  writeHistory(module, title, summary, diffSnippet, frontendSignal());
 }
 
 /* ── HTTP 请求工具（含反风控 + 5xx/超时/瞬时网络错误重试）── */
@@ -4638,28 +4445,6 @@ function frontendRouteActionToken(url) {
   return md5(`${canonicalFrontendUrl(url)}:${process.env.FEISHU_APP_SECRET || process.env.FEISHU_APP_ID || "fourmeme"}`).slice(0, 16);
 }
 
-function buildFrontendNewPageAiInput(page) {
-  const label = urlLabel(page.originalUrl);
-  const text = frontendDisplaySnippet(page.textContent || "", 1200);
-  const routes = (page.routes || []).filter(r => !isApiOrEndpointRoute(r)).slice(0, 20).join("\n");
-  const i18nSamples = Object.entries(page.i18nStrings || {})
-    .slice(0, 30)
-    .map(([k, v]) => `${k}: ${frontendDisplaySnippet(v, 120)}`)
-    .join("\n");
-  return [
-    `Four.meme 发现新的前端路由：${label}`,
-    `URL: ${page.originalUrl}`,
-    "",
-    "请判断这个页面大概是什么功能、是否像活动/预售/业务页面，并用中文输出 2-4 句话。",
-    "",
-    "页面可见文案：",
-    text || "(未提取到明显可见文案)",
-    "",
-    routes ? `页面内路由信号：\n${routes}` : "",
-    i18nSamples ? `i18n 样例：\n${i18nSamples}` : "",
-  ].filter(Boolean).join("\n");
-}
-
 function buildFrontendNewPageNotification(page) {
   const label = urlLabel(page.originalUrl);
   const fileCount = (page.assetFiles || []).length;
@@ -4700,7 +4485,6 @@ function buildFrontendNewPageNotification(page) {
     url: page.originalUrl,
     pageLabel: label,
     dedupeKey: `frontend:new-page:${canonicalFrontendUrl(page.originalUrl)}`,
-    aiInput: buildFrontendNewPageAiInput(page),
   };
 }
 
@@ -4777,26 +4561,6 @@ function extractRouteSignals(html, assetContents, nextData) {
     endpoints,
     combined: [...new Set([...routes, ...endpoints])].sort(),
   };
-}
-
-function diffRoutes(oldRoutes, newRoutes) {
-  const cleanOldRoutes = sanitizeRouteListForDiff(oldRoutes);
-  const cleanNewRoutes = sanitizeRouteListForDiff(newRoutes);
-  if (!cleanNewRoutes.length) return { added: [], removed: [] };
-  if (!cleanOldRoutes.length) return { added: cleanNewRoutes, removed: [] };
-  const oldSet = new Set(cleanOldRoutes);
-  const newSet = new Set(cleanNewRoutes);
-  const added = cleanNewRoutes.filter(r => !oldSet.has(r));
-  let removed = cleanOldRoutes.filter(r => !newSet.has(r));
-  // SSR 抖动保护：如果路由只有移除、没有新增，且移除数量较少（≤3），
-  // 很可能是 SSR/CDN 边缘节点返回了不完整的 HTML 导致部分 href 未被渲染。
-  // 此时忽略移除，避免假阳性。真实的路由删除通常伴随新路由的新增（重构）
-  // 或大批量移除（下线功能），不会只少 1-2 个。
-  if (removed.length > 0 && removed.length <= 3 && added.length === 0) {
-    log(`[路由] 忽略疑似 SSR 抖动：${removed.length} 个路由短暂消失 (${removed.join(", ")})`);
-    removed = [];
-  }
-  return { added, removed };
 }
 
 function sanitizeRouteListForDiff(routes) {
@@ -4941,19 +4705,6 @@ function buildGlobalFrontendRouteNotification(change = {}) {
     dedupeKey: `frontend:global-routes:${signature}`,
     skipAi: true,
   };
-}
-
-function formatRouteChanges(routeDiff) {
-  const hasChanges = (routeDiff.added?.length > 0) || (routeDiff.removed?.length > 0);
-  if (!hasChanges) return "";
-  const lines = ["**🗺️ 路由/端点变更：**"];
-  for (const r of (routeDiff.added || [])) {
-    lines.push(formatAddedLine("新增", r));
-  }
-  for (const r of (routeDiff.removed || [])) {
-    lines.push(formatRemovedLine("移除", r));
-  }
-  return lines.join("\n");
 }
 
 /**
@@ -5161,6 +4912,7 @@ async function fetchFrontendData(url, oldFeatures = null, assetCache = null) {
     const html = await res.text();
     if (html.length < 1000) throw new Error(`响应过短（${html.length} 字节），可能被拦截`);
 
+    frontendRenderMonitor.confirmSource(url, html, res);
     const htmlHash = md5(html);
     if (oldFeatures?.htmlHash && oldFeatures.htmlHash === htmlHash && !oldFeatures.assetDownloadPending) {
       return {
@@ -7186,7 +6938,7 @@ async function runOpenFourTemplateCheck() {
     await saveSnapshot(snapshot);
     appendHistory("openfour", title, content.slice(0, 300), content);
     const url = openFourTemplateNoticeUrl(changes);
-    await sendNotificationMaybeAi({ title, content, template: "orange", moduleContext: "Four.meme OpenFour 业务模板变更", url,
+    await enqueueNotification({ title, content, template: "orange", moduleContext: "Four.meme OpenFour 业务模板变更", url,
       cardOpts: { showDetailLink: url.endsWith('/contract') } });
   }
 
@@ -7415,7 +7167,7 @@ async function runOpenFourModuleDiscoveryCheck(context = {}) {
     const title = `OpenFour 新模块发现（${newModules.length}个）`;
     const content = formatOpenFourNewModules(newModules, { ...context, presetIds: discovered.presetIds });
     appendHistory("openfour", title, content.slice(0, 300), content);
-    await sendNotificationMaybeAi({ title, content, template: "orange", moduleContext: "Four.meme OpenFour Registry 新模块发现", url: `https://bscscan.com/address/${CONFIG.contracts.openFourRegistry}`, cardOpts: { showDetailLink: false } });
+    await enqueueNotification({ title, content, template: "orange", moduleContext: "Four.meme OpenFour Registry 新模块发现", url: `https://bscscan.com/address/${CONFIG.contracts.openFourRegistry}`, cardOpts: { showDetailLink: false } });
   }
 
   if (presetIdChanges.added.length > 0 || presetIdChanges.removed.length > 0) {
@@ -7426,7 +7178,7 @@ async function runOpenFourModuleDiscoveryCheck(context = {}) {
       : `OpenFour presetIds 变化（${count}项）`;
     const content = formatOpenFourPresetIdChanges(presetIdChanges, { ...context, presetIds: discovered.presetIds });
     appendHistory("openfour", title, content.slice(0, 300), content);
-    await sendNotificationMaybeAi({ title, content, template: "orange", moduleContext: "Four.meme OpenFour presetIds 注册", url: `https://bscscan.com/address/${CONFIG.contracts.openFourRegistry}`, cardOpts: { showDetailLink: false } });
+    await enqueueNotification({ title, content, template: "orange", moduleContext: "Four.meme OpenFour presetIds 注册", url: `https://bscscan.com/address/${CONFIG.contracts.openFourRegistry}`, cardOpts: { showDetailLink: false } });
   }
 }
 
@@ -9409,7 +9161,7 @@ async function flushExpiredPoolRemovals() {
       log(`[底池] ${expired.length} 个移除事件已确认（缓存过期）`);
       const content = formatPoolChanges(expired);
       appendHistory("pool", `底池移除（${expired.length}项）`, content.slice(0, 300), content);
-      await sendNotificationMaybeAi({ title: `底池移除（${expired.length}项）`, content, template: "red", moduleContext: "Four.meme 底池配置变更", url: CONFIG.siteUrl });
+      await enqueueNotification({ title: `底池移除（${expired.length}项）`, content, template: "red", moduleContext: "Four.meme 底池配置变更", url: CONFIG.siteUrl });
     }
   } finally {
     snapshotMutex.release();
@@ -9486,7 +9238,7 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
         if (event.type === 'stalled' && old?.active) return;
         if (event.type === 'recovered' && !old?.active) return;
         snapshot._frontendWatchdogIncident = { active: event.type === 'stalled', at: Date.now(), lastFailure: event.lastFailure };
-        await sendNotificationMaybeAi({
+        await enqueueNotification({
           title: event.type === 'stalled' ? '前端监控停滞：已取消超时轮次' : '前端监控已恢复',
           content: event.type === 'stalled'
             ? `${cardStatus('failed', '整轮超过180秒 / 已取消并回滚')}\n未提交的快照和通知不生效，原5秒调度继续重试。\n阶段：${event.lastFailure?.stage}\n最近请求：${event.lastFailure?.requests?.map(r => `${r.stage} ${r.url}`).join('\n') || '无活动请求'}\n${cardTime()}`
@@ -9641,7 +9393,7 @@ async function runPoolCheck({ fetchConfig = fetchPoolConfig, now = Date.now, his
     snapshot.poolConfig = poolData;
     await saveSnapshot(snapshot);
     history("pool", `底池变更（${poolChanges.length}项）`, content.slice(0, 300), content);
-    await sendNotificationMaybeAi({ title: `底池变更（${poolChanges.length}项）`, content, template: "red", moduleContext: "Four.meme 底池配置变更", url: CONFIG.siteUrl });
+    await enqueueNotification({ title: `底池变更（${poolChanges.length}项）`, content, template: "red", moduleContext: "Four.meme 底池配置变更", url: CONFIG.siteUrl });
   } else {
     if (!jsonEqual(snapshot.poolConfig, poolData)) {
       snapshot.poolConfig = poolData;
@@ -9770,7 +9522,7 @@ async function runFrontendCheck() {
     for (const n of dedupedRouteNotifications) {
       n.title = normalizeFrontendNotificationTitle(n.title, n.url);
       appendHistory("frontend", n.title, n.content.slice(0, 300), n.content);
-      await sendNotificationMaybeAi({ title: n.title, content: n.compactContent ?? n.content, template: n.template, moduleContext: `Four.meme 前端新路由 ${n.title}`, aiInput: n.aiInput, url: n.url,
+      await enqueueNotification({ title: n.title, content: n.compactContent ?? n.content, template: n.template, moduleContext: `Four.meme 前端新路由 ${n.title}`, url: n.url,
         cardOpts: n.compactContent ? { ...n.cardOpts, showDetailLink: false } : n.cardOpts });
     }
   }
@@ -10070,7 +9822,7 @@ async function runFrontendCheck() {
       const content = compactFrontendPageCard(n);
       appendHistory("frontend", n.title, n.content.slice(0, 300), n.content);
       const diffFilePath = n.fullDiff ? saveDiffLocally(n.title, n.fullDiff) : null;
-      await sendNotificationMaybeAi({ title: n.title, content, template: n.template, moduleContext: `Four.meme 前端变更 ${n.title}`, aiInput: n.aiInput, diffFilePath, url: n.url, cardOpts: n.cardOpts || {}, skipAi: n.skipAi });
+      await enqueueNotification({ title: n.title, content, template: n.template, moduleContext: `Four.meme 前端变更 ${n.title}`, diffFilePath, url: n.url, cardOpts: n.cardOpts || {}, skipAi: n.skipAi });
     }
   } else if (snapshotDirty || failCountChanged) {
     await saveSnapshot(snapshot);
@@ -10143,7 +9895,7 @@ async function runApiCheck({ fetchData = fetchApiData, now = Date.now, history =
     const content = notifications.join("\n\n");
     await saveSnapshot(snapshot);
     history("api", "API 变更", content.slice(0, 300), content);
-    await sendNotificationMaybeAi({ title: "API 变更", content: formatApiCard(apiChanges, valueChanges, newValues), template: "purple",
+    await enqueueNotification({ title: "API 变更", content: formatApiCard(apiChanges, valueChanges, newValues), template: "purple",
       moduleContext: "Four.meme API 变更", url: CONFIG.apiBase, cardOpts: { showDetailLink: false } });
   } else if (apiSnapshotChanged) {
     await saveSnapshot(snapshot);
@@ -10178,7 +9930,7 @@ async function runContractCheck({ buildTargets = buildContractTargets, fetchFing
     snapshot.contractFingerprints = newFp;
     await saveSnapshot(snapshot);
     history("contract", `合约变更（${contractChanges.length}项）`, content.slice(0, 300), content);
-    await sendNotificationMaybeAi({ title: `合约变更（${contractChanges.length}项）`, content, template: "red", moduleContext: "Four.meme 智能合约变更",
+    await enqueueNotification({ title: `合约变更（${contractChanges.length}项）`, content, template: "red", moduleContext: "Four.meme 智能合约变更",
       url: CONFIG.siteUrl, cardOpts: { showDetailLink: false } });
   } else {
     if (!jsonEqual(snapshot.contractFingerprints, newFp)) {
@@ -10209,7 +9961,7 @@ async function runOnchainCheck() {
     snapshot.onchainParams = newParams;
     await saveSnapshot(snapshot);
     appendHistory("onchain", `链上参数变更（${paramChanges.length}项）`, content.slice(0, 300), content);
-    await sendNotificationMaybeAi({ title: `链上参数变更（${paramChanges.length}项）`, content, template: "yellow", moduleContext: "Four.meme 链上参数变更",
+    await enqueueNotification({ title: `链上参数变更（${paramChanges.length}项）`, content, template: "yellow", moduleContext: "Four.meme 链上参数变更",
       url: CONFIG.siteUrl, cardOpts: { showDetailLink: false } });
   } else {
     if (!jsonEqual(snapshot.onchainParams, newParams)) {
@@ -10481,18 +10233,16 @@ function setSnapshotForTests(value) {
 
 export const __testables = {
   runInMonitorRootContext,
-  aiSummarize,
-  summarizeWithRetry,
-  scheduleAiPatchRetry,
+  deliverNotification,
   CONFIG,
   diffPoolConfigs,
   runPoolCheck,
   runApiCheck,
   buildFourmemeRestartCard,
   createModuleRunner,
-  sendNotificationMaybeAi,
+  enqueueNotification,
   saveSnapshot,
-  serializeMonitorSnapshot,
+  encodeSnapshotField,
   findCreatorsInRange,
   loadSnapshot,
   cachedContractBatch,
@@ -10542,12 +10292,10 @@ export const __testables = {
   normalizeFrontendNotificationTitle,
   notificationUrlLine,
   compactFrontendPageCard,
-  shouldUseAiForNotification,
   isTooLongForSingleCard,
   buildFrontendFailureNotifications,
   updateFrontendFetchHealth,
   buildFrontendNewPageNotification,
-  buildFrontendNewPageAiInput,
   formatPoolChanges,
   formatApiChanges,
   formatApiValueChanges,
@@ -10561,7 +10309,6 @@ export const __testables = {
   formatOpenFourNewModules,
   formatI18nChangesForFullDiff,
   formatI18nChanges,
-  formatRouteChanges,
   formatContractChanges,
   fetchContractFingerprintsForTargets,
   formatOnchainChanges,
@@ -10572,7 +10319,6 @@ export const __testables = {
   buildFullDiffText,
   hasMeaningfulFrontendDiffBody,
   saveDiffLocally,
-  diffRoutes,
   collectFrontendRouteUnion,
   reconcileGlobalFrontendRoutes,
   buildGlobalFrontendRouteNotification,

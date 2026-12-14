@@ -148,10 +148,6 @@ verifyCredentials();
 
 export { lark };
 
-export function getChatId() {
-  return CHAT_ID;
-}
-
 export function assertFeishuResponse(res, action = "飞书请求") {
   if (res?.code !== 0) {
     throw new Error(`${action}失败：code=${res?.code ?? "未知"}: ${res?.msg || res?.message || "未知错误"}`);

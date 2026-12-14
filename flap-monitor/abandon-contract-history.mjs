@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { readSnapshot } from '../shared/snapshot-store.cjs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -25,15 +26,18 @@ export function abandonContractHistory(state, from, to, at = new Date().toISOStr
   return true;
 }
 
+
 export function abandonContractHistoryFile(path, from, to, apply = false) {
   const input = resolve(path);
   const raw = readFileSync(input, 'utf8');
   const state = JSON.parse(raw);
+  // Keep a self-contained backup independent of the live shard garbage collector.
+  const backupData = state._snapshotFields ? JSON.stringify(readSnapshot(input)) : raw;
   const changed = abandonContractHistory(state, from, to);
   const result = { from, to, changed, applied: false };
   if (!changed || !apply) return result;
   const backup = `${input}.before-abandon-${Date.now()}.json`;
-  writeFileSync(backup, raw, { flag: 'wx', mode: 0o600 });
+  writeFileSync(backup, backupData, { flag: 'wx', mode: 0o600 });
   const temp = `${input}.abandon.tmp`;
   writeFileSync(temp, JSON.stringify(state, null, 2), { flag: 'wx', mode: 0o600 });
   renameSync(temp, input);

@@ -7,7 +7,9 @@ import { formatBeijingTime } from "../shared/display-format.cjs";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildVaultFactoryLaunchUrl } from "./vault-links.mjs";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { createHistoryWriter, readSnapshot } from '../shared/snapshot-store.cjs';
+const writeSafeSnapshot = createHistoryWriter('closedProposals');
 
 import {
   FLAP_FACTORY_PROXY,
@@ -290,7 +292,9 @@ export function loadSafeProposalState(path, safes = DEFAULT_FLAP_ADMIN_SAFES) {
   if (!existsSync(path)) return createSafeProposalState(safes);
   if (statSync(path).size > 16 * 1024 * 1024) throw new Error("Safe 提案状态文件超过 16MB");
   try {
-    return migrateSafeProposalState(JSON.parse(readFileSync(path, "utf8")), safes);
+    const { closedProposals, ...data } = readSnapshot(path, { maxBytes: 16 * 1024 * 1024 });
+    if (closedProposals) data.proposals = { ...closedProposals, ...data.proposals };
+    return migrateSafeProposalState(data, safes);
   } catch (error) {
     throw new Error(`Safe 提案状态文件解析失败：${error.message}`);
   }
@@ -298,9 +302,12 @@ export function loadSafeProposalState(path, safes = DEFAULT_FLAP_ADMIN_SAFES) {
 
 export function saveSafeProposalState(path, state) {
   state.schemaVersion = SAFE_PROPOSAL_SCHEMA_VERSION;
-  const temporaryPath = `${path}.tmp`;
-  writeFileSync(temporaryPath, JSON.stringify(state), "utf8");
-  renameSync(temporaryPath, path);
+  const proposals = {}, closedProposals = {};
+  for (const [key, row] of Object.entries(state.proposals || {})) {
+    const closed = row?.status === 'executed' || row?.status === 'invalidated';
+    (closed ? closedProposals : proposals)[key] = row;
+  }
+  writeSafeSnapshot(path, { ...state, proposals, closedProposals });
 }
 
 function safeProposalKey(safeTxHash, quoteToken) {

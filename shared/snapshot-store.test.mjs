@@ -83,3 +83,35 @@ test('无变化的游标不为心跳替换清单，真实变更原子提交时�
     assert.deepEqual(store.read(), {state, lastCheck: 30});
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('状态面板只读所需分片，完整恢复继续校验所有分片', async t => {
+  const { readStatusSnapshot } = await import('./snapshot-store.cjs');
+  const dir = mkdtempSync(join(tmpdir(), 'status-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const file = join(dir, 'snapshot.json');
+  const store = createSnapshotStore(file, { threshold: 1 });
+  store.write({ pages: { flap: true }, frontendPages: { four: true }, _frontendAssetStore: { big: 'js' } });
+  const digest = JSON.parse(readFileSync(file, 'utf8'))._snapshotFields._frontendAssetStore;
+  writeFileSync(join(file + '.parts', digest + '.json'), '{}');
+  assert.deepEqual(readStatusSnapshot(file, 'flap'), {pages: {flap:true}});
+  assert.deepEqual(readStatusSnapshot(file, 'fourmeme'), {frontendPages: {four:true}});
+  assert.throws(() => store.read(), /校验失败/);
+});
+
+test('两端共用历史追加格式，恢复时基于原行数轮换，中止任务不追加', async t => {
+  const { createHistoryLog } = await import('./change-history.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'history-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const file = join(dir, 'history.jsonl');
+  writeFileSync(file, '{"title":"old"}\n');
+  const append = createHistoryLog(file, {log: () => {}, limit: 4});
+  const control = new AbortController();
+  const ignored = append('page','cancelled','','',control.signal);
+  control.abort();
+  await ignored;
+  await Promise.all([1,2,3,4].map(i => append('page',String(i),'s'.repeat(600),'d'.repeat(1200))));
+  const kept = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(kept.map(r => r.title), ['3','4']);
+  assert.equal(kept[0].summary.length, 500);
+  assert.equal(kept[1].diff.length, 1000);
+});

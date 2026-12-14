@@ -129,7 +129,7 @@ test('批量能力不放宽链和地址校验，不影响Four.meme单Safe入口'
   await assert.rejects(fetchQueueProposals({ safes: Array.from({ length: 101 }, (_, i) => addr(i + 1)) }), /100/);
   await assert.rejects(fetchQueueProposals({ safes: safes.slice(0, 2), readJson: async () => ({ count: 1, results: [row(addr(50), 1)], next: null }) }), /身份/);
   const flap = readFileSync(new URL('./monitor.mjs', import.meta.url), 'utf8');
-  assert.equal(flap.match(/queueBatchEnabled: true/g)?.length, 2);
+  assert.equal(flap.match(/queueBatchEnabled: true/g)?.length, 1);
   const four = readFileSync(new URL('../fourmeme-monitor/safe-monitor.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(four, /queueBatchEnabled: true/); assert.match(four, /maxSafesPerRun: 1/);
 });

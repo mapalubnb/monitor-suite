@@ -1,5 +1,11 @@
 # Flap 监控交接
 
+## 2026/12/14 精简实施与发布记录（Suite 1.12.128 / Flap 1.10.71，本地未发布）
+
+变更覆盖 monitor、mini-app、contract-integrity、factory-pool、safe-proposal、realtime-scheduler、public-pool-notifications、abandon-contract-history 及相关测试。复用共享快照、历史与 RPC 组件。去除普通 AI 和已停用市场采集、钱包历史空调度、手动第二写入进程。保留独立 Safe AI、旧队列兼容、归档和原始监控对象。行为和例外见 [MONITORING](MONITORING.md)。
+
+本地隔离全量 1022/1022，语法和安装脚本检查通过。测试旧状态迁移、分片失败、完整导出、重试和重启去重。未实测飞书或生产节点。公共池普通更新聚合存在等待，可选 getter 恢复识别最多延后一个 5 分钟窗口再等下一轮。无新增配置。如发布需更新命令、重启并核对合约与 Safe 热数据及分片，降级先按 [README](../README.md#更新部署) 合并。
+
 ## 2026/12/14 合约与 RPC 生产验收（Suite 1.12.127）
 
 Flap 1.10.70 已部署。启动后第 14 秒页面完成 3 轮，Factory 随后追平。最终窗口 76 个资产各刷新 3–4 次，代码 3 轮各覆盖 307 个目标，阶段失败 0。扩展完成间隔最长 142.1 秒，逾两周期提示需结合在途检查判断。Pending 重连 2 次，无自然匹配。详见[生产验收报告](../docs/integrity-acceptance-2026-12-14.md)。本条文档同步无需重启。

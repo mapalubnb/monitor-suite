@@ -65,6 +65,32 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   now = Date.now, fallbackMs = 60000, minGapMs = 1500, stopped = () => false, log = () => {}, wake = () => {},
   staticFingerprint = () => '', optionalUrls = [], optionalFallbackUrls = [], autoRun = true }) {
   const targets = [...new Set([...urls, ...optionalUrls])];
+  // A successful static fetch may confirm the last known build once. On a
+  // different build or representation, retain the independent source probe.
+  const confirmations = new Map();
+  function confirmSource(url, html, response) {
+    if (!core.has(url)) return;
+    confirmations.delete(url);
+    if (closed || response.status !== 200 || response.redirected || response.url !== url
+        || Buffer.byteLength(html) > 2 * 1024 * 1024
+        || /user-agent|cookie|accept(?:-language)?(?:,|$)|\*/i.test(response.headers.get('vary') || '')) return;
+    const fingerprint = read().pages[url]?.fingerprint;
+    if (!fingerprint) return;
+    try {
+      if (renderSourceFingerprint(html, url) === fingerprint) confirmations.set(url, { at: now(), fingerprint });
+    } catch { /* Missing scripts and challenge pages require the normal probe. */ }
+  }
+  function probePage(url) {
+    const previous = read().pages[url] || {};
+    const proof = confirmations.get(url);
+    confirmations.delete(url);
+    const age = proof && now() - proof.at;
+    if (!previous.probeError && age >= 0 && age < 1000 && proof.fingerprint === previous.fingerprint) {
+      const { fingerprint, etag, modified } = previous;
+      return { fingerprint, etag, modified };
+    }
+    return probe(url, previous);
+  }
   const core = new Set(urls);
   const periodic = new Set([...urls, ...optionalFallbackUrls]);
   let checking = false, running = false, closed = false, timer, writes = Promise.resolve();
@@ -89,7 +115,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     checking = true; const start = now();
     try {
       const results = await Promise.all(urls.map(async url => {
-        try { return { url, result: await probe(url, read().pages[url] || {}), staticHash: staticFingerprint(url) }; }
+        try { return { url, result: await probePage(url), staticHash: staticFingerprint(url) }; }
         catch (e) { return { url, error: e.message }; }
       }));
       for (const url of optionalUrls) {
@@ -204,7 +230,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       if (Object.values(read().pages).some(p => p.pending && !(p.retryAt > now()))) arm();
     }
   }
-  return { poll, runNext, close() { closed = true; clearTimeout(timer); renderer.close(); },
+  return { poll, runNext, confirmSource, close() { closed = true; clearTimeout(timer); renderer.close(); },
     summary() {
       const pages = urls.map(url => read().pages[url]).filter(Boolean);
       const optional = optionalUrls.map(url => read().pages[url]).filter(Boolean);

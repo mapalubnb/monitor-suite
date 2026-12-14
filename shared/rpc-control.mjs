@@ -163,6 +163,36 @@ export function createRpcControl({ directory = '', now = Date.now, concurrency =
   };
 }
 
+// Join overlaps within strict live batches only. Headers are independent
+// reorg checks. A settled request must never answer a later scan.
+export function shareLiveBatches(read) {
+  const pending = new Map();
+  return async function batch(calls = [], options = {}) {
+    if (!options.requireAllResults || options.history || options.background || options.critical
+        || !calls.length || calls.length > RPC_BATCH_SIZE || !calls.every(({ method, params }) =>
+          (method === 'eth_getBlockByNumber' && params?.[1] === true && /^0x[0-9a-f]+$/i.test(params[0]))
+          || (method === 'eth_getTransactionReceipt' && /^0x[0-9a-f]{64}$/i.test(params?.[0])))) {
+      return read(calls, options);
+    }
+    const keys = calls.map(c => JSON.stringify([c.method, c.params]));
+    const fresh = new Map();
+    keys.forEach((key, i) => { if (!pending.has(key)) fresh.set(key, calls[i]); });
+    if (fresh.size) {
+      const request = Promise.resolve().then(() => read([...fresh.values()], options))
+        .then(rows => {
+          if (rows.length !== fresh.size || rows.some(row => row == null)) throw Error('实时批量读取不完整');
+          return rows;
+        }).finally(() => { for (const key of fresh.keys()) pending.delete(key); });
+      let index = 0;
+      for (const key of fresh.keys()) pending.set(key, { request, index: index++ });
+    }
+    return Promise.all(keys.map(async key => {
+      const { request, index } = pending.get(key);
+      return (await request)[index];
+    }));
+  };
+}
+
 // Keep full block/receipt reads and reorg checks fresh. Only cheap network
 // identity and a sub-poll head sample are reused after completion.
 export function rpcCacheTtl(payload) {

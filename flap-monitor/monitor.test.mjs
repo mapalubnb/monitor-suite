@@ -45,30 +45,15 @@ test('批量区块头与完整区块不共享节点评分，批内顺序不影�
   assert.equal(key([header, full]), key([full, header]));
 });
 
-test('Flap 全部 AI 分析关闭：共享配置开启也不请求、不重试、不编辑或补发，原始卡片仍投递', async () => {
-  const { AI } = await import('../shared/ai-client.mjs');
-  const saved = Object.getOwnPropertyDescriptors(AI), originalFetch = globalThis.fetch;
-  let requests = 0, summaries = 0, enrichments = 0;
-  try {
-    Object.defineProperties(AI, { enabled: { configurable: true, get: () => true },
-      apiKey: { configurable: true, get: () => 'test-only-not-a-real-key' } });
-    globalThis.fetch = async () => { requests++; throw Error('不应请求 AI'); };
-    assert.equal(__testables.FLAP_AI_ANALYSIS_ENABLED, false);
-    for (const title of ['Flap 全站前端资源变更', '重点变更：Factory enabled', 'CAstore 金库', '手动检测 页面变更'])
-      assert.equal(__testables.shouldUseAiForNotification({ title, skipAi: false }), false);
-    assert.equal(await __testables.aiSummarize('业务 diff', '页面', 3), '');
-    assert.equal(await __testables.aiIntroduceCaStoreVault('金库名称和链接', '金库', 3), '');
-    const sends = [], opts = { diffButtonText: '下载完整 DIFF' };
-    const id = await __testables.sendThenEnrichWithAi('金库变更', '原始内容', 'orange', '金库', '输入',
-      () => { enrichments++; return '分析'; }, '/test/diff.txt', 'https://flap.sh/bnb/CAstore',
-      async () => { summaries++; return '分析'; }, opts,
-      async (...args) => { sends.push(args); return 'original-card'; });
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(id, 'original-card'); assert.equal(sends.length, 1);
-    assert.match(sends[0][1], /原始内容/); assert.match(sends[0][1], /https:\/\/flap.sh/);
-    assert.equal(sends[0][3], '/test/diff.txt'); assert.equal(sends[0][4], opts);
-    assert.equal(requests, 0); assert.equal(summaries, 0); assert.equal(enrichments, 0);
-  } finally { Object.defineProperties(AI, saved); globalThis.fetch = originalFetch; }
+test('通用通知直接投递原文与附件，忽略历史 AI 参数', async () => {
+  const opts = { diffButtonText: '下载完整 DIFF' };
+  const id = await __testables.sendOriginalCard({ title:'金库变更', content:'原始内容', url:'https://flap.sh/bnb/CAstore',
+    aiInput:'旧摘要', enrichFn:()=>assert.fail('不应编辑'), diffFilePath:'/test/diff.txt', cardOpts:opts },
+    async (title, content, template, path, options) => {
+      assert.match(content,/原始内容/); assert.match(content,/flap.sh/); assert.doesNotMatch(content,/旧摘要/);
+      assert.equal(path,'/test/diff.txt'); assert.equal(options,opts); return 'original-card';
+    });
+  assert.equal(id,'original-card');
 });
 
 test('审计撤销仅留档，孤立授权等待期间不阻塞角色变更通知', async () => {
@@ -1889,8 +1874,8 @@ test("shared Flap asset-only page changes are summarized into one site-wide noti
   assert.match(grouped[0].changes.join("\n"), /https:\/\/flap\.sh\/bnb\/CAstore/);
   assert.match(grouped[0].changes.join("\n"), /https:\/\/flap\.sh\/launch/);
   assert.match(grouped[0].content, /\[\/bnb\/CAstore\]\(https:\/\/flap\.sh\/bnb\/CAstore\)/);
-  assert.equal(grouped[0].skipAi, false);
-  assert.equal(grouped[0].useFullDiffForAi, true);
+  assert.equal(grouped[0].useFullDiffForAi, undefined);
+  assert.equal(grouped[0].skipAi, undefined);
   assert.equal(grouped[0].snapshotUpdates.length, 2);
 });
 
@@ -2090,8 +2075,8 @@ test("shared business resource diffs across pages are coalesced into one site-wi
   assert.doesNotMatch(grouped[0].content, /8101-025ad0379fc93d08\.js/);
   assert.doesNotMatch(grouped[0].content, /AI 分析异步生成中/);
   assert.equal(grouped[0].skipBusinessPriorityTitle, true);
-  assert.equal(grouped[0].skipAi, false);
-  assert.equal(grouped[0].useFullDiffForAi, true);
+  assert.equal(grouped[0].useFullDiffForAi, undefined);
+  assert.equal(grouped[0].skipAi, undefined);
   assert.equal(grouped[0].snapshotUpdates.length, 3);
 });
 
@@ -2145,7 +2130,6 @@ test("Flap asset extraction explains SVG paths Tailwind utilities and style pseu
 
   const content = __testables.buildCardBriefing(
     "https://flap.sh/create",
-    null,
     meta.assetStats,
     0,
     0,
@@ -2206,7 +2190,6 @@ test("minified code fragments are folded into intent signals instead of readable
   const { changes, meta } = __testables.diffFeatures(oldFeatures, newFeatures);
   const content = __testables.buildCardBriefing(
     "https://flap.sh/create",
-    null,
     meta.assetStats,
     0,
     0,
@@ -2573,7 +2556,7 @@ test("CAstore vault change notification is simple, linked, AI-ready and suppress
   assert.equal(notification.launchUrl, "https://flap.sh/launch?vaultfactory=0x08E41a61C5D25420E3cb314Bc513EC99B2841003&chain=bnb&lang=zh");
   assert.match(notification.content, /创建入口: \[使用模板\]\(https:\/\/flap\.sh\/launch\?vaultfactory=0x08E41a61C5D25420E3cb314Bc513EC99B2841003&chain=bnb&lang=zh\)/);
   assert.doesNotMatch(notification.content, /AI 分析异步生成中/);
-  assert.match(notification.aiInput, /金库名字: 禮物稅收金庫/);
+  assert.match(notification.historyDetail, /金库名字: 禮物稅收金庫/);
 
   const pageNotification = {
     changes: ["🏦 CAstore 金库内容变更：", "  🟢 新增金库: 热门金库 / 禮物稅收金庫"],
@@ -3178,7 +3161,6 @@ test("page change card puts concrete page link and important copy before ai anal
   const longNewText = "新手续费 " + "新配置说明 ".repeat(40).trim();
   const content = __testables.buildCardBriefing(
     "https://flap.sh/bnb/CAstore",
-    null,
     {
       unchanged: 28,
       renamed: 0,
@@ -3222,7 +3204,6 @@ test("launch text card summarizes anti-farmer duration changes and keeps full so
   const addedDescription = "This feature ensures that trades occur primarily in the tax liquidity pool during the protection period, improving the stability of token tax revenue.";
   const content = __testables.buildCardBriefing(
     "https://flap.sh/launch",
-    null,
     null,
     8,
     0,
@@ -3275,8 +3256,8 @@ test("site-wide asset card keeps only page scope resource stats and ai", () => {
   assert.match(notification.content, /不变 28 \/ 重命名 0 \/ 修改 2 \/ 新增 0 \/ 移除 0/);
   assert.doesNotMatch(notification.content, /结论摘要|证据详情|本地初筛|重点变更/);
   assert.doesNotMatch(notification.content, /完整资源 Diff/);
-  assert.equal(notification.skipAi, false);
-  assert.equal(notification.useFullDiffForAi, true);
+  assert.equal(notification.useFullDiffForAi, undefined);
+  assert.equal(notification.skipAi, undefined);
 });
 
 test("site-wide asset-only notification is not promoted by negative business words", () => {
@@ -3515,7 +3496,6 @@ test("flap cards keep every readable copy change without truncation", () => {
   }));
   const content = __testables.buildCardBriefing(
     "https://flap.sh/create",
-    null,
     null,
     textChanges.length,
     0,
@@ -4481,4 +4461,44 @@ test('质量警告按页面合并，出现变化、到期或恢复时记录', ()
   assert.equal(lines.length, 4);
   assert.match(lines[1], /合并 1 次/);
   assert.match(lines[3], /恢复/);
+});
+
+test('公共池同池同方向仅合并普通更新，换向、新池和失败恢复不等五分钟', async () => {
+  const { selectPublicPoolNotification: select } = await import('./public-pool-notifications.mjs');
+  const token = '0x' + '36'.repeat(20);
+  const old = { token, poolAddress: token, kind: 'liquidityAdded', poolRelevance: 'public',
+    id: 'one', transactionHash: 'one', notificationDisposition: 'public-notice' };
+  const next = { ...old, id: 'two', transactionHash: 'two', notificationDisposition: undefined };
+  const previous = { messageId: 'current', expiredMessageId: 'old', lastUpdatedAt: new Date(1000).toISOString() };
+  const state = { events: { one: old, two: next }, pendingChanges: [next], publicPoolNotifications: { [token]: previous } };
+  assert.equal(select(state, 300999), null);
+  assert.equal(select(state, 301000).patchMessageId, 'current');
+  next.kind = 'liquidityRemoved';
+  assert.equal(select(state, 12000).changes[0], next);
+  next.kind = old.kind;
+  next.poolAddress = 'other';
+  assert.equal(select(state, 12000).changes[0], next);
+  next.poolAddress = token;
+  const burst = Array.from({length: 50}, (_, i) => ({ ...next, id: 'id' + i }));
+  assert.equal(select({...state, pendingChanges:burst}, 12000).changes.length, 50);
+  previous.failures = 1;
+  assert.equal(select(state, 12000).changes[0], next);
+  assert.equal(state.pendingChanges.length, 1);
+});
+
+test('证据分类型限量，保留其他文本和手工 HTML', async () => {
+  const { readdirSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'fl-evidence-'));
+  try {
+    const keep = ['custom.html', 'history_old.txt', 'https___flap_2026-12-14T00-00-00-000Z_diff.txt'];
+    for (const name of keep) writeFileSync(join(dir, name), '');
+    for (const day of [12, 13, 14]) {
+      const base = 'https___flap_cool_2026-12-' + day + 'T00-00-00-000Z';
+      for (const name of [base + '.html', 'page_' + base + '_old.txt', 'page_' + base + '_diff.txt']) writeFileSync(join(dir, name), '');
+    }
+    __testables.cleanOldSnapshots(1, dir);
+    const names = readdirSync(dir);
+    assert.equal(names.length, keep.length + 3);
+    for (const name of keep) assert.ok(names.includes(name));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

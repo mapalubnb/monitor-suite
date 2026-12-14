@@ -8,7 +8,7 @@ import { VAULT_UI_TOPICS, initializeVaultUi, acceptVaultUiRange, removeVaultUiLo
 import { SAFE_QUEUE_API_BASE_URL } from './safe-queue-api.mjs';
 import { createDeadlineSignal, withDeadline } from '../shared/request-deadline.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
-import { createRpcControl, rpcCacheTtl, createRpcErrorLogger, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
+import { shareLiveBatches, createRpcControl, rpcCacheTtl, createRpcErrorLogger, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
 import { createPageDelivery } from './page-delivery.mjs';
 import { readSnapshot, createSnapshotStore } from "../shared/snapshot-store.cjs";
 import { recoverLiveCursor, activateHistoryGap, selectReadyHistoryRange, deferHistoryRange, readAvailableLogWindow } from "../shared/scan-recovery.mjs";
@@ -24,14 +24,15 @@ import { buildVaultFactoryLaunchUrl } from "./vault-links.mjs";
  *
  * 用法：
  *   node monitor.mjs          持续监控（守护进程模式）
- *   node monitor.mjs check    手动触发一次检测
+ *   node monitor.mjs check    通过 fl-check 唤醒运行中的服务
  *
  * 信号：
  *   SIGUSR1  立即触发一次检测
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, unlinkSync, statSync, renameSync } from "node:fs";
+import { createHistoryLog } from "../shared/change-history.mjs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -68,6 +69,7 @@ import {
 import {
   CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS,
   contractIntegrityFactoryAddresses,
+  OPTIONAL_REVERT,
   acknowledgeContractIntegrityChanges,
   buildContractIntegrityContent,
   readyContractIntegrityChanges,
@@ -623,7 +625,7 @@ function isMinifierValue(val) {
 }
 
 /**
- * 判断一条 configDiff 是否为真实业务变更（用于卡片展示和 AI 输入的二次过滤）
+ * 判断一条 configDiff 是否为真实业务变更（用于卡片展示的二次过滤）
  * 规则：
  *   1. key 在 CONFIG_BUSINESS_KEYS 白名单 → 通过
  *   2. 值含引号字符串（"foo"）或 0x 地址 → 通过
@@ -1074,60 +1076,8 @@ function sendAlertCard(sendCardFn, title, content, template) {
 }
 
 const isTooLongForSingleCard = isMultiPartCard;
-// 用户已关闭 Flap 全部 AI 分析；共享模型配置不能重新启用本模块。
-const FLAP_AI_ANALYSIS_ENABLED = false;
-
-/**
- * 推送原始 diff；Flap AI 分析已关闭，保留原通知和附件投递。
- * @param {string} [url] - 监控目标网址，展示在卡片最上方
- */
-async function sendThenEnrichWithAi(title, content, template, moduleContext, aiInput, enrichFn, diffFilePath, url, summarizeFn = aiSummarize, cardOpts = {}, sendCardFn = sendCardViaApi) {
-  const initialContent = buildCardUrlPrefix(url, content) + content;
-  const messageId = await sendCardFn(title, initialContent, template, diffFilePath, cardOpts);
-
-  if (FLAP_AI_ANALYSIS_ENABLED && messageId && AI_CONFIG.enabled && AI_CONFIG.apiKey) {
-    const summarize = summarizeFn || aiSummarize;
-    summarize(aiInput || initialContent, moduleContext).then(async (summary) => {
-      if (!summary) return;
-      const enriched = enrichFn
-        ? enrichFn(summary)
-        : `**🤖 AI 分析：**\n${summary}\n\n---\n\n${content}`;
-      const enrichedContent = buildCardUrlPrefix(url, enriched) + enriched;
-      try {
-        if (isTooLongForSingleCard(initialContent, title, template, { ...cardOpts, diffFilePath }) || isTooLongForSingleCard(enrichedContent, title, template, { ...cardOpts, diffFilePath })) {
-          log(`[AI 摘要] ${title} 正文较长，保留完整变更卡片，另发 AI 摘要卡片`);
-          await sendFeishu(`🤖 ${title}`, `**AI 分析：**\n${summary}`, "blue");
-        } else {
-          await patchCardViaApi(messageId, title, enrichedContent, template, diffFilePath, cardOpts);
-          log(`[AI 摘要→卡片更新] ${title} 已补充 AI 摘要`);
-        }
-      } catch (err) {
-        log(`[AI 摘要→卡片更新] 编辑失败(${err.message})，追加发送`);
-        await sendFeishu(`🤖 ${title}`, `**AI 分析：**\n${summary}`, "blue");
-      }
-    }).catch(err => log(`[AI 摘要] 异步摘要异常：${err.message}`));
-  }
-  return messageId;
-}
-
-function shouldUseAiForNotification({ title = "", content = "", moduleContext = "", aiInput = "", skipAi = false } = {}) {
-  if (!FLAP_AI_ANALYSIS_ENABLED) return false;
-  if (skipAi) return false;
-  const text = `${title}\n${moduleContext}\n${aiInput || content}`;
-  if (/请求失败|处理失败|退避恢复|基线已修复|页面样本无效|模块异常|模块恢复|状态/i.test(text)) return false;
-  if (/全站前端资源变更|Flap\.sh 全站前端资源变更|Flap 全站前端资源变更/i.test(text)) return true;
-  if (/仅检测到构建产物|压缩变量噪音|hash\s*轮换|sourceMappingURL|无实质|常规构建/i.test(text)) return false;
-  return /重点变更|页面变更|文案|i18n|CAstore|金库|Vault|Factory|fee|rate|route|api|contract|address|enabled|staking|dividend/i.test(text);
-}
-
-async function sendNotificationMaybeAi({ title, content, template = "red", moduleContext = "", aiInput, enrichFn, diffFilePath, url, skipAi = false, cardOpts = {} }) {
-  if (!shouldUseAiForNotification({ title, content, moduleContext, aiInput, skipAi })) {
-    const cardContent = buildCardUrlPrefix(url, content) + content;
-    const messageId = await sendCardViaApi(title, cardContent, template, diffFilePath, cardOpts);
-    if (messageId) log(`[AI] 已跳过：${title}`);
-    return messageId;
-  }
-  return sendThenEnrichWithAi(title, content, template, moduleContext, aiInput, enrichFn, diffFilePath, url, aiSummarize, cardOpts);
+function sendOriginalCard({ title, content, template = 'red', diffFilePath, url, cardOpts = {} }, send = sendCardViaApi) {
+  return send(title, buildCardUrlPrefix(url, content) + content, template, diffFilePath, cardOpts);
 }
 
 function hasItems(value) {
@@ -1183,7 +1133,6 @@ function formatFlapSection(title, lines = []) {
     "重点变更": "🎯",
     "影响页面": "🌐",
     "影响范围": "🌐",
-    "AI 分析": "🤖",
     "链上新金库注册": "⛓️",
     "金库文案": "🏦",
   };
@@ -1191,7 +1140,7 @@ function formatFlapSection(title, lines = []) {
   return [...(title ? [`**${icon}${title}**`] : []), ...body, ""];
 }
 
-function buildFlapCardContent({ summary = [], primaryTitle = "重点信息", primary = [], scope = [], details = [], detailsTitle = "详情", ai = "" } = {}) {
+function buildFlapCardContent({ summary = [], primaryTitle = "重点信息", primary = [], scope = [], details = [], detailsTitle = "详情" } = {}) {
   const summaryBody = (summary || []).filter(line => line !== "" && line != null);
   const lines = [
     ...summaryBody,
@@ -1199,7 +1148,6 @@ function buildFlapCardContent({ summary = [], primaryTitle = "重点信息", pri
     ...formatFlapSection("影响页面", scope),
     ...formatFlapSection(primaryTitle, primary),
     ...formatFlapSection(detailsTitle, details),
-    ...(ai ? formatFlapSection("AI 分析", [ai]) : []),
   ];
   return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -1800,7 +1748,6 @@ function buildSiteWideAssetNotification(assetOnlyNotifications, options = {}) {
     scope: [affectedPageLinks],
     detailsTitle: "资源统计",
     details: [formatFlapResourceStats(assetStats)],
-    ai: "",
   });
 
   const fullDiffLines = [
@@ -1826,9 +1773,6 @@ function buildSiteWideAssetNotification(assetOnlyNotifications, options = {}) {
     changes,
     content,
     meta: { ...emptyFlapChangeMeta(), assetStats, fullDiffLines },
-    moduleContext: "Flap.sh 全站前端资源变更",
-    skipAi: false,
-    useFullDiffForAi: true,
     skipBusinessPriorityTitle: true,
     snapshotUpdates: assetOnlyNotifications.flatMap(n => n.snapshotUpdates || (n.snapshotUpdate ? [n.snapshotUpdate] : [])),
   };
@@ -1874,10 +1818,6 @@ function applyBusinessPriorityTitle(notification, { titlePrefix = "" } = {}) {
   return notification;
 }
 
-function enrichExistingCardContentWithAi(content, summary) {
-  return `${content}\n\n---\n\n**AI 分析:**\n${summary}`;
-}
-
 function buildFlapFullDiff({ diffTitle = "=== Flap.sh 详细 Diff ===", url = "", changes = [], meta = {} } = {}) {
   const detailLines = Array.isArray(meta?.fullDiffLines) && meta.fullDiffLines.length > 0
     ? meta.fullDiffLines
@@ -1892,20 +1832,15 @@ function buildFlapFullDiff({ diffTitle = "=== Flap.sh 详细 Diff ===", url = ""
   ].join("\n");
 }
 
-async function sendFlapChangeNotification(notification, { delivery = {}, moduleContext = "Flap.sh 页面变更", diffTitle = "=== Flap.sh 详细 Diff ===", titlePrefix = "" } = {}) {
+async function sendFlapChangeNotification(notification, { delivery = {}, diffTitle = "=== Flap.sh 详细 Diff ===", titlePrefix = "" } = {}) {
   const n = applyBusinessPriorityTitle(notification, { titlePrefix });
   if (n.meta.assetStats && n.meta.i18nDiffs) n.meta.assetStats.i18nDiffs = n.meta.i18nDiffs;
-  const briefingInput = buildBriefingInput(n.url, n.changes, n.meta.assetStats, n.meta.caStoreVaultDiffs);
-  const cardContent = n.content || buildCardBriefing(n.url, null, n.meta.assetStats, n.meta.textChangeCount, n.meta.i18nChangeCount, n.meta.i18nDiffs, n.meta.textChanges, n.meta.caStoreVaultDiffs);
+  const cardContent = n.content || buildCardBriefing(n.url, n.meta.assetStats, n.meta.textChangeCount, n.meta.i18nChangeCount, n.meta.i18nDiffs, n.meta.textChanges, n.meta.caStoreVaultDiffs);
   appendHistory("flap-page", n.title, cardContent.slice(0, 300), n.changes.join("\n"));
   const fullDiff = buildFlapFullDiff({ diffTitle, url: n.url, changes: n.changes, meta: n.meta });
   const diffFilePath = saveDiffLocally(n.title, fullDiff);
-  const aiInput = n.skipAi ? briefingInput : fullDiff;
-  const cardOpts = { ...delivery, diffButtonText: "下载完整 DIFF" };
-  const messageId = await sendNotificationMaybeAi({ title: n.title, content: cardContent, template: n.template, moduleContext: n.moduleContext || moduleContext, aiInput, enrichFn: (summary) => {
-    if (n.content) return enrichExistingCardContentWithAi(n.content, summary);
-    return buildCardBriefing(n.url, summary, n.meta.assetStats, n.meta.textChangeCount, n.meta.i18nChangeCount, n.meta.i18nDiffs, n.meta.textChanges, n.meta.caStoreVaultDiffs);
-  }, diffFilePath, url: n.url, skipAi: n.skipAi, cardOpts });
+  const messageId = await sendOriginalCard({ title: n.title, content: cardContent, template: n.template,
+    diffFilePath, url: n.url, cardOpts: { ...delivery, diffButtonText: "下载完整 DIFF" } });
   if (!messageId) throw new Error("页面变更消息未送达，保留快照等待重试");
   return n;
 }
@@ -1958,194 +1893,6 @@ function saveDiffLocally(title, diffText) {
   }
 }
 
-/* ══════════════════════════════════════════
-   AI 总结（共享 ai-client，多模型热切换）
-   ══════════════════════════════════════════ */
-
-import { AI, aiSummarize as _aiSummarizeBase } from "../shared/ai-client.mjs";
-
-const AI_CONFIG = AI; // 兼容旧代码引用
-
-const AI_SYSTEM_PROMPT = `你是 Flap.sh 变更监控分析师。输入通常是详细 diff，可能包含大量未变化页面上下文、CSS class、构建 hash 和资源噪音。
-任务：只根据 diff 中旧值/新值、新增/删除行，提炼真实业务变化；不要把上下文里同时存在的内容误判为变化。
-重点看：Vault/fee/dividend/constraints/enabled、税率/时长/默认值/取值区间、UI/i18n 文案、功能逻辑、链上参数、路由。
-输出中文，不超过 260 字：
-**判定:** 纯构建噪音/有业务变化/新增功能
-**核心变化:** 用 1-3 条写清“改前 → 改后”；如取值区间、开关提示等未变，请明确写“未变化”。
-**影响:** 1 句说明可能影响；纯噪音写“无业务影响”。
-禁止编造 diff 中不存在的字段、数值、功能或链上结果。`;
-
-const CA_STORE_VAULT_AI_PROMPT = `根据金库名字、文案和链接，用中文介绍用途和注意点。
-不要编造收益率、TVL、链上数据或未给出的参数。不超过 90 字。`;
-
-const AI_BRIEFING_INPUT_LIMIT = 6000; // 给 AI 的输入上限（提升以容纳完整 i18n 文案列表）
-
-async function aiSummarize(diffContent, moduleContext = "", _retries = 1) {
-  if (!FLAP_AI_ANALYSIS_ENABLED) return "";
-  return _aiSummarizeBase(diffContent, AI_SYSTEM_PROMPT, moduleContext, { retries: _retries, maxTokens: 320 });
-}
-
-async function aiIntroduceCaStoreVault(input, moduleContext = "", _retries = 1) {
-  if (!FLAP_AI_ANALYSIS_ENABLED) return "";
-  return _aiSummarizeBase(input, CA_STORE_VAULT_AI_PROMPT, moduleContext, { retries: _retries, maxTokens: 180 });
-}
-
-/**
- * 构建极简 AI 简报输入 — 只提取结构化统计，不喂原始字符串 diff
- */
-function buildBriefingInput(url, changes, assetStats, caStoreVaultDiffs = []) {
-  const lines = [];
-  lines.push(`URL: ${url}`);
-  lines.push(`时间: ${ts()}`);
-  lines.push("");
-
-  // 资源统计
-  if (assetStats) {
-    lines.push(`资源变更: 不变 ${assetStats.unchanged} | 重命名 ${assetStats.renamed} | 修改 ${assetStats.modified} | 新增 ${assetStats.added} | 移除 ${assetStats.removed}`);
-    lines.push(`噪音文件: ${assetStats.noiseFiles} 个 (${assetStats.noiseCount} 处变量重命名/部署ID轮换)`);
-    lines.push(`实质变更文件: ${assetStats.substantiveFiles} 个 (${assetStats.substantiveCount} 处)`);
-    const intent = buildResourceIntentSummary(assetStats);
-    lines.push(`意图判断: ${intent.verdict}；${intent.intent}；置信度 ${intent.confidence}`);
-  }
-
-  if (caStoreVaultDiffs.length > 0) {
-    lines.push("");
-    lines.push("CAstore 机制模板变更:");
-    for (const d of caStoreVaultDiffs) {
-      const label = d.area ? `${d.area} / ${d.name}` : d.name;
-      if (d.type === "reordered") {
-        lines.push("  排序变化:");
-        lines.push(`    旧顺序: ${(d.oldOrder || []).join(" → ")}`);
-        lines.push(`    新顺序: ${(d.newOrder || []).join(" → ")}`);
-      } else if (d.type === "modified") {
-        lines.push(`  修改: ${label}`);
-        lines.push(`    旧文案: ${d.oldDescription || "(空)"}`);
-        lines.push(`    新文案: ${d.newDescription || "(空)"}`);
-      } else if (d.type === "added") {
-        lines.push(`  新增: ${label} — ${d.newDescription || "(空)"}`);
-      } else if (d.type === "removed") {
-        lines.push(`  删除: ${label} — ${d.oldDescription || "(空)"}`);
-      }
-    }
-  }
-
-  // 配置变更（过滤 minifier 噪音后再给 AI）
-  if (assetStats?.configDiffs?.length > 0) {
-    const businessDiffs = assetStats.configDiffs.filter(isBusinessConfigDiff);
-    if (businessDiffs.length > 0) {
-      lines.push("");
-      lines.push("配置参数变更:");
-      for (const cd of businessDiffs) {
-        lines.push(`  ${cd.field}: ${cd.oldVal} → ${cd.newVal} (${cd.file})`);
-      }
-    }
-  }
-
-  // Vault 变更
-  if (assetStats?.vaultDiffs?.length > 0) {
-    lines.push("");
-    lines.push("Vault 配置变更:");
-    for (const vd of assetStats.vaultDiffs) {
-      if (vd.type === "modified") {
-        lines.push(`  ${vd.name}: ${vd.fieldChanges.map(fc => `${fc.key}: ${fc.oldVal} → ${fc.newVal}`).join(", ")}`);
-      } else {
-        lines.push(`  新增: ${vd.name}`);
-      }
-    }
-  }
-
-  const uiSignals = summarizeUiStyleDiffs(assetStats?.uiStyleDiffs || []);
-  if (uiSignals.length > 0) {
-    lines.push("");
-    lines.push("UI/样式信号:");
-    for (const signal of uiSignals.slice(0, 12)) {
-      lines.push(`  ${signal.label}: ${signal.added} 新增 / ${signal.removed} 删除；范围: ${signal.contextLabel}(${signal.contextConfidence})；可能意图: ${signal.intent}；证据: ${signal.evidence}；文件: ${signal.files.slice(0, 4).join(", ")}`);
-    }
-  }
-
-  const codeSignals = summarizeCodeIntentDiffs(assetStats?.codeIntentDiffs || []);
-  if (codeSignals.length > 0) {
-    lines.push("");
-    lines.push("实现意图信号（不可读代码片段已折叠）:");
-    for (const signal of codeSignals.slice(0, 12)) {
-      lines.push(`  ${signal.label}: ${signal.added} 新增 / ${signal.removed} 删除；可能意图: ${signal.intent}；证据: ${signal.evidence}；文件: ${signal.files.slice(0, 4).join(", ")}`);
-    }
-  }
-
-  // 文案变更
-  const textChanges = changes.filter(c => c.includes("文案"));
-  if (textChanges.length > 0) {
-    lines.push("");
-    lines.push("文案变更:");
-    for (const tc of textChanges.slice(0, 10)) {
-      lines.push(`  ${tc}`);
-    }
-  }
-
-  // i18n UI 文案变更（完整 key+value 详情，给 AI 做功能归纳）
-  if (assetStats?.i18nDiffs && assetStats.i18nDiffs.length > 0) {
-    const i18nDiffs = assetStats.i18nDiffs;
-    const added = i18nDiffs.filter(d => d.type === "added");
-    const modified = i18nDiffs.filter(d => d.type === "modified");
-    const removed = i18nDiffs.filter(d => d.type === "removed");
-    lines.push("");
-    lines.push("i18n UI 文案变更（中文）:");
-    if (added.length > 0) {
-      lines.push(`  新增 ${added.length} 条:`);
-      for (const d of added.slice(0, 40)) {
-        lines.push(`    + ${d.key}: "${d.value}"`);
-      }
-      if (added.length > 40) lines.push(`    ... 还有 ${added.length - 40} 条`);
-    }
-    if (modified.length > 0) {
-      lines.push(`  修改 ${modified.length} 条:`);
-      for (const d of modified.slice(0, 20)) {
-        lines.push(`    ~ ${d.key}: "${d.oldValue}" → "${d.newValue}"`);
-      }
-    }
-    if (removed.length > 0) {
-      lines.push(`  删除 ${removed.length} 条:`);
-      for (const d of removed.slice(0, 10)) {
-        lines.push(`    - ${d.key}: "${d.value}"`);
-      }
-    }
-  }
-
-  // 实质变更的文件名列表
-  if (assetStats?.substantiveFileNames?.length > 0) {
-    lines.push("");
-    lines.push("实质变更文件: " + assetStats.substantiveFileNames.join(", "));
-  }
-
-  // JS 文件中的业务文案变更（给 AI 分析功能变化）
-  if (assetStats?.jsTextDiffs?.length > 0) {
-    const added = assetStats.jsTextDiffs.filter(d => d.type === "added");
-    const removed = assetStats.jsTextDiffs.filter(d => d.type === "removed");
-    lines.push("");
-    lines.push("JS 文件中的业务文案变更:");
-    if (removed.length > 0) {
-      lines.push(`  移除 ${removed.length} 条:`);
-      for (const d of removed.slice(0, 20)) {
-        const truncText = d.text.length > 100 ? d.text.slice(0, 100) + "…" : d.text;
-        lines.push(`    - ${truncText}`);
-      }
-    }
-    if (added.length > 0) {
-      lines.push(`  新增 ${added.length} 条:`);
-      for (const d of added.slice(0, 20)) {
-        const truncText = d.text.length > 100 ? d.text.slice(0, 100) + "…" : d.text;
-        lines.push(`    + ${truncText}`);
-      }
-    }
-  }
-
-  let result = lines.join("\n");
-  if (result.length > AI_BRIEFING_INPUT_LIMIT) {
-    result = result.slice(0, AI_BRIEFING_INPUT_LIMIT) + "\n\n... (已截断)";
-  }
-  return result;
-}
-
 /**
  * 保存详细 diff 到文件，返回文件路径
  */
@@ -2154,7 +1901,7 @@ function saveDetailedDiff(url, changes) {
     mkdirSync(CONFIG.snapshotDir, { recursive: true });
     const safeName = url.replace(/[^a-zA-Z0-9]/g, "_");
     const time = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = join(CONFIG.snapshotDir, `${safeName}_${time}_diff.txt`);
+    const file = join(CONFIG.snapshotDir, `page_${safeName}_${time}_diff.txt`);
     const content = [
       `=== 详细变更记录 ===`,
       `URL: ${url}`,
@@ -2353,9 +2100,9 @@ function formatTextChangeInsights(lines, insights = []) {
 
 /**
  * 构建飞书卡片简报内容。
- * 展示优先级：页面 → 重点变更 → 资源统计 → AI。
+ * 展示优先级：页面 → 重点变更 → 资源统计。
  */
-function buildCardBriefing(url, aiSummary, assetStats, textChangeCount, i18nChangeCount, i18nDiffs, textChanges, caStoreVaultDiffs = []) {
+function buildCardBriefing(url, assetStats, textChangeCount, i18nChangeCount, i18nDiffs, textChanges, caStoreVaultDiffs = []) {
   const lines = [];
 
   const scopeLines = [
@@ -2558,7 +2305,6 @@ function buildCardBriefing(url, aiSummary, assetStats, textChangeCount, i18nChan
     scope: scopeLines,
     detailsTitle: "资源统计",
     details: detailLines,
-    ai: aiSummary || "",
   });
 }
 
@@ -2566,40 +2312,7 @@ function buildCardBriefing(url, aiSummary, assetStats, textChangeCount, i18nChan
    变更历史记录（history.jsonl）
    ══════════════════════════════════════════ */
 
-const HISTORY_FILE = join(__dirname, "history.jsonl");
-const HISTORY_MAX_LINES = 500;
-
-let historyWriteQueue = Promise.resolve();
-let historyLineCount = -1; // -1 = 未初始化
-
-function appendHistory(module, title, summary, diffSnippet = "") {
-  const record = {
-    ts: new Date().toISOString(),
-    module,
-    title,
-    summary: (summary || "").slice(0, 500),
-    diff: (diffSnippet || "").slice(0, 1000),
-  };
-  historyWriteQueue = historyWriteQueue.then(() => {
-    try {
-      appendFileSync(HISTORY_FILE, JSON.stringify(record) + "\n", "utf-8");
-      if (historyLineCount < 0) {
-        historyLineCount = readFileSync(HISTORY_FILE, "utf-8").split("\n").filter(Boolean).length;
-      } else {
-        historyLineCount++;
-      }
-      if (historyLineCount > HISTORY_MAX_LINES) {
-        const lines = readFileSync(HISTORY_FILE, "utf-8").split("\n").filter(Boolean);
-        const keep = lines.slice(-Math.floor(HISTORY_MAX_LINES / 2));
-        writeFileSync(HISTORY_FILE, keep.join("\n") + "\n", "utf-8");
-        historyLineCount = keep.length;
-        log(`[历史] 已截断至 ${keep.length} 条`);
-      }
-    } catch (err) {
-      log(`[历史] 写入失败：${err.message}`);
-    }
-  });
-}
+const appendHistory = createHistoryLog(join(__dirname, "history.jsonl"), { log });
 
 /* ── HTTP 请求（含反风控 + 5xx 静默重试）── */
 async function fetchSafe(url, opts = {}) {
@@ -2962,7 +2675,7 @@ async function executeBscRpcRequest(payload, preferenceKey, timeoutMs, validateR
   const urls = configured.length ? configured : CONFIG.bscRpcUrls;
   preferenceKey += ':' + JSON.stringify(urls);
   // Validation belongs to each consumer; the shared operation validates the wire response.
-  const json = await rpcControl.coalesce(JSON.stringify([urls, payload, timeoutMs, validationKey, lane]),
+  const json = await rpcControl.coalesce(JSON.stringify([urls, payload, timeoutMs, validationKey, lane, !!options.background, !!options.critical]),
     () => raceBscRpcRequest(payload, preferenceKey, timeoutMs, validateResponse, urls, options), rpcCacheTtl(payload));
   if (validateResponse) validateResponse(json);
   return json;
@@ -3033,7 +2746,8 @@ async function bscRpcCall(method, params = [], options = {}) {
   return json.result;
 }
 
-async function bscRpcBatch(calls = [], options = {}) {
+const bscRpcBatch = shareLiveBatches(readBscBatch);
+async function readBscBatch(calls = [], options = {}) {
   if (calls.length === 0) return [];
   if (calls.length > RPC_BATCH_SIZE) {
     const results = [];
@@ -3046,7 +2760,7 @@ async function bscRpcBatch(calls = [], options = {}) {
       catch (error) { if (options.requireAllResults) throw error; return null; }
     }));
   }
-  if (calls.length === 1) {
+  if (calls.length === 1 && !options.reportReverts) {
     try { return [await bscRpcCall(calls[0].method, calls[0].params, { ...options, requireResult: options.requireAllResults || options.rejectRpcErrors })]; }
     catch (error) { if (!options.requireAllResults && /execution reverted/i.test(error.message)) return [null]; throw error; }
   }
@@ -3070,6 +2784,7 @@ async function bscRpcBatch(calls = [], options = {}) {
   const byId = new Map(json.map(item => [item.id, item]));
   const results = payload.map(item => {
     const result = byId.get(item.id);
+    if (options.reportReverts && item.method === 'eth_call' && /execution reverted/i.test(result?.error?.message)) return OPTIONAL_REVERT;
     if (!result || result.error) return null;
     return result.result;
   });
@@ -3364,7 +3079,8 @@ async function scanFlapRegistryLogs(snapshot, { history = false, sendCardFn = se
       persist: () => persistStateFn(snapshot), source: 'http' });
     if (event) candidates.push(event);
   }
-  const delivery = await deliverRegistryChanges(snapshot, deliveryOptions);
+  const delivery = logs?.length ? await deliverRegistryChanges(snapshot, deliveryOptions)
+    : { errors: [], sent: false };
   if (delivery.errors.length) throw new Error(delivery.errors.join('；'));
   state[cursorKey] = window.end;
   state[history ? "historyLastSuccessAt" : "lastBlockAt"] = ts();
@@ -5731,7 +5447,7 @@ function getCaStoreVaultCopy(change) {
   return change?.newDescription || change?.oldDescription || "(空)";
 }
 
-function buildCaStoreVaultAiInput(change, factory, launchUrl) {
+function buildCaStoreVaultHistory(change, factory, launchUrl) {
   return [
     "用中文介绍该 CAstore 机制模板用途和注意点，不编造数据。",
     "",
@@ -5765,7 +5481,6 @@ function buildCaStoreVaultChangeNotification(change, vaultFactoryMap = {}, optio
     ],
     primaryTitle: "机制模板说明",
     primary: [`- ${cardText(copy)}`],
-    ai: "",
   });
 
   return {
@@ -5773,8 +5488,7 @@ function buildCaStoreVaultChangeNotification(change, vaultFactoryMap = {}, optio
     content,
     template: change?.type === "removed" ? "red" : change?.type === "added" ? "green" : "orange",
     url: change?.sourceUrl || launchUrl || "https://flap.sh/bnb/CAstore",
-    moduleContext: "Flap.sh CAstore 机制模板内容介绍",
-    aiInput: buildCaStoreVaultAiInput(change, factory, launchUrl),
+    historyDetail: buildCaStoreVaultHistory(change, factory, launchUrl),
     factory,
     launchUrl,
     change,
@@ -5814,19 +5528,8 @@ function omitStandaloneCaStoreVaultDiffs(notification) {
 }
 
 async function sendCaStoreVaultChangeNotification(notification, delivery = {}) {
-  appendHistory("castore-vault", notification.title, notification.content.slice(0, 500), notification.aiInput || "");
-  const messageId = await sendThenEnrichWithAi(
-    notification.title,
-    notification.content,
-    notification.template,
-    notification.moduleContext,
-    notification.aiInput,
-    (summary) => enrichExistingCardContentWithAi(notification.content, summary),
-    null,
-    notification.url,
-    aiIntroduceCaStoreVault,
-    { ...alertMentionCardOptions(), ...delivery },
-  );
+  appendHistory("castore-vault", notification.title, notification.content.slice(0, 500), notification.historyDetail || notification.aiInput || "");
+  const messageId = await sendOriginalCard({ ...notification, cardOpts: { ...alertMentionCardOptions(), ...delivery } });
   if (!messageId) throw new Error("CAStore 变更消息未送达，保留快照等待重试");
   return messageId;
 }
@@ -6610,14 +6313,14 @@ function saveHtmlSnapshot(url, html) {
 
 /**
  * 保存变更前的旧版文案和关键数据，供事后查阅
- * 写入 snapshots/<url>_<time>_old.txt
+ * 写入 snapshots/page_<url>_<time>_old.txt
  */
 function saveOldTextContent(url, oldFeatures) {
   try {
     mkdirSync(CONFIG.snapshotDir, { recursive: true });
     const safeName = url.replace(/[^a-zA-Z0-9]/g, "_");
     const time = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = join(CONFIG.snapshotDir, `${safeName}_${time}_old.txt`);
+    const file = join(CONFIG.snapshotDir, `page_${safeName}_${time}_old.txt`);
     const parts = [];
     parts.push(`=== 旧版快照 ===`);
     parts.push(`URL: ${url}`);
@@ -6659,22 +6362,24 @@ function saveOldTextContent(url, oldFeatures) {
   }
 }
 
-function cleanOldSnapshots(maxFiles = 100) {
+function cleanOldSnapshots(maxFiles = 100, dir = CONFIG.snapshotDir) {
   try {
-    if (!existsSync(CONFIG.snapshotDir)) return;
-    const files = readdirSync(CONFIG.snapshotDir)
-      .filter(f => f.endsWith(".html"))
-      .map(f => ({ name: f, time: statSync(join(CONFIG.snapshotDir, f)).mtimeMs }))
-      .sort((a, b) => b.time - a.time);
-    if (files.length > maxFiles) {
-      for (const f of files.slice(maxFiles)) {
-        unlinkSync(join(CONFIG.snapshotDir, f.name));
+    if (!existsSync(dir)) return;
+    const names = readdirSync(dir);
+    let removed = 0;
+    // Only newly generated text evidence has the page_ prefix. User files,
+    // historical text exports, download attachments and app state are excluded.
+    for (const pattern of [/^https?_[\w]+_\d{4}-[\dT-]+Z\.html$/, /^page_https?_[\w]+_\d{4}-[\dT-]+Z_old\.txt$/, /^page_https?_[\w]+_\d{4}-[\dT-]+Z_diff\.txt$/]) {
+      const files = names.filter(name => pattern.test(name))
+        .map(name => ({ name, time: statSync(join(dir, name)).mtimeMs }))
+        .sort((a, b) => b.time - a.time || b.name.localeCompare(a.name));
+      for (const file of files.slice(maxFiles)) {
+        unlinkSync(join(dir, file.name));
+        removed++;
       }
-      log(`[清理] 删除 ${files.length - maxFiles} 个旧快照文件`);
     }
-  } catch (err) {
-    log(`[清理] 快照清理失败：${err.message}`);
-  }
+    if (removed) log(`[清理] 删除 ${removed} 个旧快照文件`);
+  } catch (err) { log(`[清理] 快照清理失败：${err.message}`); }
 }
 
 function urlToKey(url) { return url.replace(/[^a-zA-Z0-9]/g, "_"); }
@@ -6766,7 +6471,7 @@ async function runFlapContractIntegrityPass(state, {
         collect(await phase(name, () => stateScanFn({
           ...stateOptions, excludeCore: true, codeOnly, extended: !codeOnly, forceCodeAudit: codeOnly, beforeBatch,
           rpcCall: (method, params) => bscRpcCall(method, params, { background: true, requireResult: true }),
-          rpcBatch: calls => bscRpcBatch(calls, { background: true, rejectRpcErrors: true }),
+          rpcBatch: calls => bscRpcBatch(calls, { background: true, rejectRpcErrors: true, reportReverts: true }),
         })));
       } catch (error) {
         stateError ||= error;
@@ -7148,7 +6853,7 @@ async function deliverFlapEarlySignals(state, { sendCardFn = sendCardViaApi, sav
 }
 
 /* ══════════════════════════════════════════
-   单次检测模式（node monitor.mjs check）
+   小程序目录和模板
    ══════════════════════════════════════════ */
 
 let miniAppMonitor;
@@ -7166,251 +6871,10 @@ function getMiniAppMonitor() {
       if (!response.ok) throw Error(`小程序资源 HTTP ${response.status}`);
       return response.text();
     },
-    rpc: (method, params) => bscRpcCall(method, params),
     deliver: (payload, options) => sendCardViaApi(payload.title, payload.content, payload.template, undefined, options),
     log: message => log(`[Flap 小程序] ${message}`),
   });
   return miniAppMonitor;
-}
-
-async function runCheck() {
-  log("=== 手动触发检测 ===");
-  await getMiniAppMonitor().run();
-  let snapshot = loadSnapshot() || { pages: {}, vaultFactories: {} };
-  let hasDetectedChange = false;
-  let hasNotifiedChange = false;
-  const notifications = [];
-  const roundAssetCache = new Map();
-  const roundVaultFactoryEntries = [];
-
-  // 并行抓取所有页面
-  const tasks = CONFIG.urls.map((url, i) => sleep(i * 300).then(async () => {
-    const html = await fetchPage(url);
-    return { url, html };
-  }));
-  const pageResults = await Promise.allSettled(tasks);
-
-  for (const r of pageResults) {
-    if (r.status !== "fulfilled") { log(`  [失败] ${r.reason?.message}`); continue; }
-    const { url, html } = r.value;
-    const key = urlToKey(url);
-    try {
-      const features = extractPageFeatures(html, { url });
-      assertValidFlapPage(url, html, features);
-      const i18n = await fetchI18nStrings(features.assetFiles);
-      if (i18n) { features.i18nStrings = i18n.i18nStrings; features.i18nHash = i18n.i18nHash; features.i18nChunk = i18n.i18nChunk; }
-      const oldForAssets = snapshot.pages[key];
-      const oldAssetQuality = oldForAssets ? getStoredFeatureQuality(url, oldForAssets) : null;
-      await hydrateAssetContents(features, oldAssetQuality?.valid ? oldForAssets : null, { roundAssetCache });
-
-      completeMechanismTemplates(features);
-      collectRoundVaultFactory(roundVaultFactoryEntries, url, features);
-
-      if (!snapshot.pages[key]) {
-        log(`  [初始化] ${url} — 首次记录`);
-        snapshot.pages[key] = features;
-        snapshot.pages[key].originalUrl = url;
-        continue;
-      }
-      const oldFeatures = snapshot.pages[key];
-      const oldQuality = getStoredFeatureQuality(url, oldFeatures);
-      if (!oldQuality.valid) {
-        log(`  [基线修复 Baseline Repair] ${url} — 旧快照无效，已用当前有效页面重建基线：${oldQuality.reasons.join("; ")}`);
-        hasDetectedChange = true;
-        const sent = await sendFeishu(
-          "Flap 基线已修复",
-          buildOperationalNoticeContent({
-            status: "Flap 基线已修复",
-            url,
-            severity: "yellow",
-            reason: oldQuality.reasons.join("; "),
-            detail: formatQualityIssue(url, oldQuality),
-          }),
-          "yellow"
-        );
-        if (sent) {
-          hasNotifiedChange = true;
-          snapshot.pages[key] = features;
-          snapshot.pages[key].originalUrl = url;
-        }
-        continue;
-      }
-      const { changes, meta } = diffFeatures(oldFeatures, features);
-      if (changes.length > 0) {
-        log(`  [变更] ${url}`);
-        for (const c of changes) log(`    ${c}`);
-        hasDetectedChange = true;
-        saveHtmlSnapshot(url, html);
-        // 保存详细 diff 到文件
-        saveDetailedDiff(url, changes);
-        notifications.push({
-          url,
-          changes,
-          meta,
-          title: meta.metadataSchemaDiffs?.length ? "手动检测 — Flap metadata schema 变更" : "手动检测 — 页面变更",
-          content: meta.metadataSchemaDiffs?.length ? buildMetadataSchemaWarningContent(url, meta.metadataSchemaDiffs) : undefined,
-          template: "red",
-          snapshotUpdate: { key, features: { ...features, originalUrl: url } },
-        });
-      } else {
-        if (shouldRefreshDerivedFeatureBaseline(oldFeatures, features)) {
-          snapshot.pages[key] = features;
-          snapshot.pages[key].originalUrl = url;
-          log(`  [基线补全] ${url} — 已保存 CAstore 机制模板结构，未发现业务变更`);
-        } else {
-          log(`  [正常] ${url} — 无变化`);
-        }
-      }
-    } catch (err) { log(`  [失败] ${url} — ${err.message}`); }
-  }
-  const vfResult = await sendRoundVaultFactoryChange({
-    snapshot,
-    roundVaultFactoryEntries,
-    titlePrefix: "手动检测 — ",
-  });
-  if (vfResult.changed) hasDetectedChange = true;
-  if (vfResult.sent) hasNotifiedChange = true;
-  try {
-    const registryResult = await checkFlapRegistryLogs(snapshot, { titlePrefix: "手动检测 — " });
-    await deliverVaultUiChanges(snapshot);
-    if (registryResult.changed) hasDetectedChange = true;
-    if (registryResult.sent) hasNotifiedChange = true;
-  } catch (err) {
-    log(`[Flap Vault Portal] 手动检测失败：${err.message}`);
-  }
-  try {
-    const factoryPoolState = loadFactoryPoolState(CONFIG.factoryPoolMonitor.stateFile, CONFIG.factoryPoolMonitor.proxy);
-    const factoryResult = await checkFlapFactoryPools(factoryPoolState, { titlePrefix: "手动检测 — " });
-    if (factoryResult.changed) hasDetectedChange = true;
-    if (factoryResult.sent) hasNotifiedChange = true;
-  } catch (err) {
-    log(`[Flap Factory] 手动检测失败：${err.message}`);
-  }
-  try {
-    if (CONFIG.safeProposalMonitor.enabled) {
-      const factoryPoolState = loadFactoryPoolState(CONFIG.factoryPoolMonitor.stateFile, CONFIG.factoryPoolMonitor.proxy);
-      const safeProposalState = loadSafeProposalState(
-        CONFIG.safeProposalMonitor.stateFile,
-        CONFIG.safeProposalMonitor.safes,
-      );
-      const safeResult = await runSafeProposalScan({
-        state: safeProposalState,
-        safes: CONFIG.safeProposalMonitor.safes,
-        factoryAddress: CONFIG.factoryPoolMonitor.proxy,
-        rpcBatch: bscRpcBatch,
-        apiBaseUrl: CONFIG.safeProposalMonitor.apiBaseUrl,
-        queueApiBaseUrl: SAFE_QUEUE_API_BASE_URL,
-        queueBatchEnabled: true,
-        apiKey: CONFIG.safeProposalMonitor.apiKey,
-          apiKeys: CONFIG.safeProposalMonitor.apiKeys,
-        timeoutMs: CONFIG.safeProposalMonitor.requestTimeoutMs,
-          maxSafesPerRun: 1, requestIntervalMs: 5000,
-          isolateExecutionFailures: true, executionBudgetMs: 12000,
-      });
-      saveSafeProposalState(CONFIG.safeProposalMonitor.stateFile, safeProposalState);
-      if (safeResult.changed) hasDetectedChange = true;
-      if (safeProposalState.pendingChanges.length > 0) {
-        const delivery = await deliverFlapSafeProposalChanges(safeProposalState, factoryPoolState, {
-          titlePrefix: "手动检测 — ",
-        });
-        if (delivery.sent) hasNotifiedChange = true;
-      }
-    }
-  } catch (err) {
-    log(`[Flap Safe 提案] 手动检测失败：${err.message}`);
-  }
-  try {
-    const factoryPoolState = loadFactoryPoolState(CONFIG.factoryPoolMonitor.stateFile, CONFIG.factoryPoolMonitor.proxy);
-    const integrityState = loadContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile);
-    const hasBaseline = Object.keys(integrityState.contracts || {}).length > 0;
-    const integrityResult = await runFlapContractIntegrityPass(integrityState, {
-      snapshot,
-      factoryPoolState,
-      extended: true,
-      forceCodeAudit: true,
-      suppressNotifications: !hasBaseline,
-    });
-    if (integrityResult.changed) hasDetectedChange = true;
-    if (hasBaseline) {
-      const delivery = await deliverFlapContractIntegrityChanges(integrityState, { titlePrefix: "手动检测 — " });
-      if (delivery.sent) hasNotifiedChange = true;
-    }
-  } catch (err) {
-    log(`[Flap 合约完整性] 手动检测失败：${err.message}`);
-  }
-
-  try {
-  if (CONFIG.earlySignalMonitor.enabled) {
-    const early = loadEarlySignalState(CONFIG.earlySignalMonitor.stateFile);
-    const safe = loadSafeProposalState(CONFIG.safeProposalMonitor.stateFile, CONFIG.safeProposalMonitor.safes);
-    const result = await runEarlySignalScan({ state: early, config: earlySignalConfig(), rpcBatch: bscRpcBatch, safeState: safe });
-    saveEarlySignalState(CONFIG.earlySignalMonitor.stateFile, early);
-    if (result.changed) hasDetectedChange = true;
-    const earlyDelivery = await deliverFlapEarlySignals(early, { pendingOperationState: snapshot.registryMonitor,
-      persistPendingOperations: () => saveRegistrySnapshot(snapshot) });
-    if (earlyDelivery.sent) hasNotifiedChange = true;
-    await earlyDelivery.metadataPromise;
-    for (const error of result.errors) log("[Flap 提前信号] " + error);
-  }
-  } catch (error) { log("[Flap 提前信号] 手动检测失败：" + error.message); }
-
-  for (const n of coalesceFlapNotifications(notifications, { titlePrefix: "手动检测 — " })) {
-    for (const diff of getStandaloneCaStoreVaultDiffs(n)) {
-      const card = buildCaStoreVaultChangeNotification(diff, snapshot.vaultFactories || {}, { titlePrefix: "手动检测 — " });
-      await sendCaStoreVaultChangeNotification(card);
-    }
-    const pageNotification = omitStandaloneCaStoreVaultDiffs(n);
-    if (!shouldSuppressCaStoreOnlyPageNotification(n) && hasNotificationPayload(pageNotification)) {
-      await sendFlapChangeNotification(pageNotification, { moduleContext: `Flap.sh 手动检测 ${n.url}`, diffTitle: "=== Flap.sh 手动检测详细 Diff ===", titlePrefix: "手动检测 — " });
-    }
-    const updates = [
-      ...(n.snapshotUpdates || []),
-      ...(n.snapshotUpdate ? [n.snapshotUpdate] : []),
-    ];
-    for (const update of updates) {
-      snapshot.pages[update.key] = update.features;
-    }
-    hasNotifiedChange = true;
-  }
-  saveSnapshot(snapshot);
-  if (hasDetectedChange) {
-    log(hasNotifiedChange ? "=== 检测完成：发现变更（已通知飞书）===" : "=== 检测完成：发现变更，但通知未成功 ===");
-  } else {
-    log("=== 检测完成：无变更 ===");
-  }
-}
-
-/* ══════════════════════════════════════════
-   持续监控模式（主循环）
-   ══════════════════════════════════════════ */
-
-
-function safeProposalDisplay(state = {}) {
-  const safeStates = Object.values(state.safes || {});
-  const active = Object.values(state.proposals || {}).filter(proposal => ["pending", "ready", "confirming"].includes(proposal?.status));
-  const healthyCount = safeStates.filter(item => item?.baselineEstablished && !item?.lastError && !item?.lastNonceError).length;
-  const status = !CONFIG.safeProposalMonitor.enabled
-    ? "未启用"
-    : safeStates.some(item => item?.lastError || item?.lastNonceError)
-      ? "部分异常"
-      : safeStates.every(item => item?.baselineEstablished)
-        ? "运行正常"
-        : "正在建立基线";
-  const retryAt = safeStates
-    .map(item => Number(item?.nextAttemptAtMs) || 0)
-    .filter(value => value > Date.now())
-    .sort((a, b) => a - b)[0] || 0;
-  return {
-    status,
-    safeStates,
-    healthyCount,
-    active,
-    lastSuccess: state.lastSuccessAt
-      ? formatBeijingTime(state.lastSuccessAt)
-      : "暂无",
-    retryAt: retryAt ? formatBeijingTime(retryAt) : "暂无",
-    usingCache: safeStates.some(item => (item?.lastError || item?.lastNonceError) && item?.lastSuccessAt),
-  };
 }
 
 function buildFlapRestartCard(snapshot, checks, factoryState) {
@@ -7526,7 +6990,7 @@ async function startMonitor() {
     if (Date.now() - lastMetricsAt < 10_000) return;
     const file = join(__dirname, "runtime-metrics.json");
     const jobs = Object.fromEntries([
-      ['earlyRealtime', earlyChainJob], ['earlyHistory', earlyHistoryJob], ['earlyFast', earlyFastJob], ['earlyFastAudit', earlyFastAuditJob],
+      ['earlyRealtime', earlyChainJob], ['earlyFast', earlyFastJob], ['earlyFastAudit', earlyFastAuditJob],
       ...externalJobs, ['registry', registryJob], ['registryHistory', registryHistoryJob],
       ['registryDelivery', registryDeliveryJob], ['registryAudit', registryAuditJob], ['registryPending', registryPendingJob],
       ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiAudit', vaultUiAuditJob],
@@ -7539,7 +7003,7 @@ async function startMonitor() {
       publicPoolArchive: { count: Object.keys(earlySignalState.publicPoolArchive?.events || {}).length,
         summarySentAt: earlySignalState.publicPoolSummary?.sentAt, summaryError: earlySignalState.publicPoolSummary?.lastError },
       earlyScanTimings: earlySignalState.scanTimings || {}, cowTransport: earlySignalState.cowTransport || {},
-      ai: { enabled: FLAP_AI_ANALYSIS_ENABLED }, safeAi: safeAi?.status() || { enabled: false, health: 'unavailable' } }));
+      ai: { enabled: false }, safeAi: safeAi?.status() || { enabled: false, health: 'unavailable' } }));
     renameSync(file + ".tmp", file); lastMetricsAt = Date.now();
   }
   const rpcMetricsTimer = setInterval(() => {
@@ -7592,24 +7056,9 @@ async function startMonitor() {
       if (result.errors.length && previous !== JSON.stringify(Object.entries(earlySignalState.health).map(([name,h]) => [name,h.lastError]))) log("[Flap 提前信号] " + result.errors.join("；"));
       void deliverEarly();
     } });
-  const earlyHistoryJob = createWakeableJob({ intervalMs: 10_000,
-    onError: error => log("[Flap 提前信号补扫] " + error.message),
-    run: async () => {
-      if (isShuttingDown || earlySignalConfig().historyEnabled === false) return;
-      const previousCursor = earlySignalState.cursor;
-      if (!selectReadyHistoryRange(earlySignalState, 'cursor', 'historyEndBlock')) return;
-      if (previousCursor !== earlySignalState.cursor) {
-        earlySignalState.cursorHash = '';
-        if (earlySignalState.health.chain) earlySignalState.health.chain.nextAttemptAtMs = 0;
-      }
-      const previousFailures = earlySignalState.health.chain?.failures || 0;
-      await runEarlySignalScan({ state: earlySignalState, config: { ...earlySignalConfig(), mode: "chain" }, rpcBatch: (calls, opts) => bscRpcBatch(calls, { ...opts, history: true }), safeState: safeProposalState });
-      if ((earlySignalState.health.chain?.failures || 0) > previousFailures) deferHistoryRange(earlySignalState, 'cursor', /header not found|archive|403|访问被拒绝/i.test(earlySignalState.health.chain.lastError) ? 300_000 : 30_000);
-      saveEarlySignalState(CONFIG.earlySignalMonitor.stateFile, earlySignalState);
-      void deliverEarly();
-    } });
   let fastRetryAt = 0, fastFailures = 0;
   const earlyFastJob = createWakeableJob({ intervalMs: CONFIG.earlySignalMonitor.intervalMs,
+    idle: () => receiptHints.size === 0,
     onError: error => {
       fastRetryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, fastFailures++));
       earlySignalState.health.fast = { lastError: error.message, nextAttemptAtMs: fastRetryAt };
@@ -7618,6 +7067,7 @@ async function startMonitor() {
       if (isShuttingDown || Date.now() < fastRetryAt) return;
       for (const [hash, hint] of receiptHints) if (Number(hint.blockNumber) <= (earlySignalState.realtimeCursor ?? earlySignalState.cursor ?? -1)) receiptHints.delete(hash);
       if (!receiptHints.size) return;
+      const auditWasIdle = !Object.keys(earlySignalState.fastBlocks || {}).length;
       const result = await processEarlyReceiptHints(earlySignalState, [...receiptHints.values()], { ...earlySignalConfig(), fastRuntime: earlyFastRuntime,
         onReceiptCommitted: receipt => {
           saveEarlySignalState(CONFIG.earlySignalMonitor.stateFile, earlySignalState);
@@ -7626,6 +7076,7 @@ async function startMonitor() {
           void deliverEarly();
         } }, bscRpcBatch);
       for (const hash of result.processed) receiptHints.delete(hash);
+      if (auditWasIdle && Object.keys(earlySignalState.fastBlocks || {}).length) void earlyFastAuditJob.wake();
       fastFailures = 0;
       earlySignalState.health.fast = { lastError: "", lastSuccessAt: new Date().toISOString() };
       saveEarlySignalState(CONFIG.earlySignalMonitor.stateFile, earlySignalState);
@@ -7635,6 +7086,7 @@ async function startMonitor() {
     } });
   let fastAuditRetryAt = 0;
   const earlyFastAuditJob = createWakeableJob({ intervalMs: CONFIG.earlySignalMonitor.intervalMs,
+    idle: () => !Object.keys(earlySignalState.fastBlocks || {}).length,
     onError: error => {
       fastAuditRetryAt = Date.now() + 10_000;
       earlySignalState.health.fastAudit = { lastError: error.message, nextAttemptAtMs: fastAuditRetryAt };
@@ -7686,22 +7138,31 @@ async function startMonitor() {
       } }));
   }
   if (CONFIG.earlySignalMonitor.enabled) {
-    earlyChainJob.start(); earlyFastJob.start(); earlyFastAuditJob.start(); earlyHistoryJob.start();
+    earlyChainJob.start(); earlyFastJob.start(); earlyFastAuditJob.start();
     for (const job of externalJobs.values()) job.start();
     refreshEarlyFeeds();
   }
+  const registryAuditIdle = () => !Object.values(snapshot.registryMonitor?.notifications || {}).some(r => !r.revoked && !r.settled);
+  const pendingIdle = () => !Object.keys(snapshot.registryMonitor?.pendingRegistrations || {}).length;
+  const registryHistoryIdle = () => {
+    const s = snapshot.registryMonitor;
+    return !s?.realtimeGaps?.length && !(s?.historyLastBlock < s?.historyEndBlock);
+  };
   const registryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap Vault Portal] ${error.message}`), run: async () => {
       if (isShuttingDown) return;
       try {
-        await checkFlapRegistryLogs(snapshot);
+        const wasIdle = registryHistoryIdle();
+        const result = await checkFlapRegistryLogs(snapshot);
+        if (wasIdle && !registryHistoryIdle()) void registryHistoryJob.wake();
+        if (result.events?.length) void registryAuditJob.wake();
         snapshot.registryMonitor.lastError = "";
       } catch (error) {
         snapshot.registryMonitor.lastError = error.message;
         throw error;
       } finally { saveRegistrySnapshot(snapshot); }
     } });
-  const registryHistoryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
+  const registryHistoryJob = createWakeableJob({ idle: registryHistoryIdle, intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap Vault Portal 历史] ${error.message}`), run: async () => {
       const state = snapshot.registryMonitor;
       if (isShuttingDown || !state || Date.now() < (state.historyNextAt || 0)) return;
@@ -7726,24 +7187,24 @@ async function startMonitor() {
   const vaultUiAuditJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap 金库 UI 核验] ${error.message}`), run: async () => {
       if (isShuttingDown) return;
-      const options = { rpc: (method, params) => bscRpcCall(method, params, { history: true }),
-        portal: CONFIG.registryMonitor.address, persist: () => saveRegistrySnapshot(snapshot),
-        onError: error => log(`[Flap 金库 UI 核验] ${error.message}`) };
-      await auditVaultUi(snapshot.vaultUiMonitor, options);
-      void vaultUiDeliveryJob.wake();
+      await auditVaultUi(snapshot.vaultUiMonitor, {
+        rpc: (method, params) => bscRpcCall(method, params, { history: true }),
+        portal: CONFIG.registryMonitor.address,
+        onError: error => log(`[Flap 金库 UI 核验] ${error.message}`),
+        persist: () => { saveRegistrySnapshot(snapshot); void vaultUiDeliveryJob.wake(); },
+      });
     } });
-  const registryDeliveryJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
+  const registryDeliveryJob = createWakeableJob({ idle: () => registryAuditIdle() && pendingIdle(), intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap 金库注册推送] ${error.message}`), run: async () => {
       if (isShuttingDown) return;
       const result = await deliverRegistryChanges(snapshot);
       if (result.errors.length) throw new Error(result.errors.join('；'));
     } });
-  const registryAuditJob = createWakeableJob({ intervalMs: CONFIG.registryMonitor.intervalMs,
+  const registryAuditJob = createWakeableJob({ idle: registryAuditIdle, intervalMs: CONFIG.registryMonitor.intervalMs,
     onError: error => log(`[Flap 金库注册核验] ${error.message}`), run: async () => {
       if (isShuttingDown) return;
       await auditRegistryNotifications(snapshot.registryMonitor, { rpc: bscRpcCall,
-        persist: () => saveRegistrySnapshot(snapshot) });
-      void registryDeliveryJob.wake();
+        persist: () => { saveRegistrySnapshot(snapshot); void registryDeliveryJob.wake(); } });
     } });
   const receiveRegistryLog = event => {
     if (isShuttingDown) return;
@@ -7757,12 +7218,16 @@ async function startMonitor() {
     if (CONFIG.registryMonitor.confirmations > 0 && !event.removed) { void registryJob.wake(); return; }
     const record = ingestRegistryLog(snapshot.registryMonitor, event, {
       portal: CONFIG.registryMonitor.address, persist: () => saveRegistrySnapshot(snapshot) });
-    if (record) void registryDeliveryJob.wake();
+    if (record) {
+      void registryDeliveryJob.wake();
+      void registryAuditJob.wake();
+    }
   };
   let registryPendingHealth = { status: CONFIG.registryMonitor.pendingEnabled ? 'connecting' : 'disabled' };
-  const registryPendingJob = createWakeableJob({ intervalMs: 1000,
+  const registryPendingJob = createWakeableJob({ idle: pendingIdle, intervalMs: 1000,
     onError: error => log(`[Flap pending 注册] ${error.message}`), run: async () => {
       if (isShuttingDown || !CONFIG.registryMonitor.enabled) return;
+      if (pendingIdle()) return;
       await checkPendingRegistrations(snapshot.registryMonitor, {
         rpc: (method, params) => bscRpcCall(method, params, { history: true }),
         ingestLog: receiveRegistryLog, persist: () => saveRegistrySnapshot(snapshot) });
@@ -7814,14 +7279,14 @@ async function startMonitor() {
         lastHeadKey = key;
         earlyFastRuntime.head = { number: hexToNumber(head.number), hash: head.hash, receivedAt: Date.now() };
         // Heads release confirmed fast hints; periodic HTTP scanning remains independent.
-        if (CONFIG.earlySignalMonitor.enabled && CONFIG.earlySignalMonitor.wsEnabled) void earlyFastJob.wake();
+        if (receiptHints.size && CONFIG.earlySignalMonitor.enabled && CONFIG.earlySignalMonitor.wsEnabled) void earlyFastJob.wake();
         if (CONFIG.registryMonitor.enabled) void registryJob.wake();
       } }).start() : null;
   global.__earlySignalDrain = async () => {
     clearInterval(rpcMetricsTimer);
     earlyFeeds.stop(); registryFeed?.stop(); headFeed?.stop();
     await registryPendingFeed?.stop();
-    await Promise.all([earlyChainJob.stop(), earlyHistoryJob.stop(), earlyFastJob.stop(), earlyFastAuditJob.stop(), registryJob.stop(), registryHistoryJob.stop(),
+    await Promise.all([earlyChainJob.stop(), earlyFastJob.stop(), earlyFastAuditJob.stop(), registryJob.stop(), registryHistoryJob.stop(),
       registryDeliveryJob.stop(), registryAuditJob.stop(), registryPendingJob.stop(), vaultUiDeliveryJob.stop(), vaultUiAuditJob.stop(), ...[...externalJobs.values()].map(job => job.stop())]);
     saveRegistrySnapshot(snapshot);
     if (earlyDeliveryPromise) await earlyDeliveryPromise;
@@ -8589,6 +8054,12 @@ async function startMonitor() {
 
   // SIGUSR1 信号
   process.on("SIGUSR1", () => {
+    if (isShuttingDown) return;
+    if (CONFIG.registryMonitor.enabled) void registryJob.wake();
+    if (CONFIG.earlySignalMonitor.enabled) {
+      void earlyChainJob.wake();
+      for (const job of externalJobs.values()) void job.wake();
+    }
     factoryPoolRealtimePoll().catch(err => log(`[SIGUSR1] Factory 实时检测异常：${err.message}`));
     factoryPoolBackgroundPoll().catch(err => log(`[SIGUSR1] Factory 后台检测异常：${err.message}`));
     contractIntegrityPoll({ forceExtended: true, forceCodeAudit: true }).catch(err => log(`[SIGUSR1] 合约完整性检测异常：${err.message}`));
@@ -8672,12 +8143,9 @@ if (!IS_TEST_MODE) {
 
 export const __testables = {
   startIntegrityChecks,
+  cleanOldSnapshots,
   reportPageWarnings,
-  FLAP_AI_ANALYSIS_ENABLED,
-  shouldUseAiForNotification,
-  sendThenEnrichWithAi,
-  aiSummarize,
-  aiIntroduceCaStoreVault,
+  sendOriginalCard,
   buildFlapRestartCard,
   checkFlapRegistryLogs,
   deliverRegistryChanges,
@@ -8714,10 +8182,8 @@ export const __testables = {
   buildMetadataSchemaWarningContent,
   buildAssetSemanticProfile,
   classifyAssetPath,
-  buildBriefingInput,
   buildCardBriefing,
   buildOperationalNoticeContent,
-  safeProposalDisplay,
   collectSnapshotContractHints,
   syncFlapContractIntegrityCatalog,
   runFlapContractIntegrityPass,
@@ -8780,11 +8246,13 @@ const command = process.argv[2];
 
 if (!IS_TEST_MODE) {
   if (command === "check") {
-    runCheck().then(() => process.exit(0)).catch((err) => { log(`检测异常：${err.message}`); process.exit(1); });
+    // Compatibility entry only. Never launch a second writer against live state.
+    const { execFileSync } = await import('node:child_process');
+    execFileSync('/usr/local/bin/fl-check', [], { stdio: 'inherit' });
   } else if (command === "help" || command === "-h" || command === "--help") {
     console.log(`用法:
   node monitor.mjs          启动持续监控（守护进程模式）
-  node monitor.mjs check    手动触发一次检测
+  node monitor.mjs check    通过 fl-check 唤醒运行中的服务
   node monitor.mjs help     显示帮助
 
 信号:

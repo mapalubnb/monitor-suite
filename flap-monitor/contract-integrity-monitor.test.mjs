@@ -599,3 +599,67 @@ test('全量代码审计的缺值不允许更新完成时间或伪造删除', as
   assert.ok(!state.lastCodeAuditAt);
   assert.equal(state.contracts[FLAP_CORE_CONTRACTS.factory].codeHash, previous);
 });
+
+test('扩展只延后两个高度均明确回滚的可选接口，有值、空响应、代码变更及到期均重新检查', async () => {
+  const { OPTIONAL_REVERT } = await import('./contract-integrity-monitor.mjs');
+  const state = createContractIntegrityState(), fixture = createRpcFixture();
+  const address = '0x' + '21'.repeat(20);
+  state.catalog = { [address]: { address, kind: 'vaultFactory', verified: true } };
+  state.contracts[address] = { codeHash: 'A', getters: {}, slots: {} };
+  let time = 10, calls = 0;
+  const scan = async () => {
+    fixture.values.block++; calls = 0;
+    await runContractIntegrityStateScan({ ...fixture, state, excludeCore:true, extended:true,
+      beforeBatch:async()=>{}, now:()=>time, rpcBatch: async batch=>batch.map(c=>{
+        calls++;
+        if (c.params[0].data === '0xa7b32ef0') return stringResult('ok');
+        if (c.params[0].data === '0x75baf37f') return null;
+        return OPTIONAL_REVERT;
+      }) });
+    return calls;
+  };
+  assert.equal(await scan(),9); assert.equal(await scan(),9); assert.equal(await scan(),2);
+  time += 300001; assert.equal(await scan(),9);
+  state.contracts[address].codeHash = 'B'; assert.equal(await scan(),9);
+});
+
+test('未部署的前端提示先看代码，部署当轮恢复三槽，头块短暂缺失只重试当前批次', async () => {
+  const state = createContractIntegrityState(), fixture = createRpcFixture();
+  state.catalog = {};
+  for (let i=1;i<=9;i++) {
+    const address = '0x'+String(i).repeat(40);
+    state.catalog[address] = {address, kind:'frontendHint', proxy:true};
+    state.contracts[address] = {codeHash:'empty',codeBytes:0, getters:{}, slots:{implementation:'',admin:'',beacon:''}};
+  }
+  const sizes = [];
+  await runContractIntegrityStateScan({state,...fixture,excludeCore:true,extended:true,beforeBatch:async()=>{},
+    rpcBatch: async calls=>{
+      sizes.push(calls.length);
+      if(sizes.length===2) throw Error('header not found');
+      return calls.map(c=>c.method==='eth_getStorageAt' ? uintWord(0) : c.params[0].startsWith('0x9') ? '0x6000' : '0x');
+    }});
+  assert.deepEqual(sizes,[8,1,1,3,1]);
+  assert.equal(state.contracts['0x'+'9'.repeat(40)].codeBytes,2);
+});
+
+test('合约历史独立存储，进度变化复用分片，缺失不得重建空历史，Factory 只跳过已发布的相同状态', async t => {
+  const { saveContractIntegrityState } = await import('./contract-integrity-monitor.mjs');
+  const { saveFactoryPoolState, createFactoryPoolState } = await import('./factory-pool-monitor.mjs');
+  const dir = mkdtempSync(join(tmpdir(),'history-store-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file = join(dir,'state.json'), state = createContractIntegrityState();
+  state.recentEvents.x = { note:'x'.repeat(80000) };
+  saveContractIntegrityState(file,state);
+  state.latestBlock=22; saveContractIntegrityState(file,state);
+  assert.equal(readdirSync(file+'.parts').length,1);
+  assert.deepEqual(loadContractIntegrityState(file).recentEvents,state.recentEvents);
+  writeFileSync(join(file+'.parts',readdirSync(file+'.parts')[0]),'{}');
+  assert.throws(()=>loadContractIntegrityState(file),/校验/);
+  const factory = createFactoryPoolState(), path = join(dir,'pool.json');
+  assert.equal(saveFactoryPoolState(path,factory),true);
+  assert.equal(saveFactoryPoolState(path,factory),false);
+  factory.headLastScannedBlock=22;
+  assert.equal(saveFactoryPoolState(path,factory),true);
+  writeFileSync(path,'{}');
+  assert.equal(saveFactoryPoolState(path,factory),true);
+});

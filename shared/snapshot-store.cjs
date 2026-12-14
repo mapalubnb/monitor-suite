@@ -4,15 +4,19 @@ const { createHash } = require('node:crypto');
 
 // Large fields are immutable blobs. Publish their references and the small
 // cursor/outbox fields together with one atomic manifest rename.
-function readSnapshot(file, { fields } = {}) {
+function readSnapshot(file, { fields, maxBytes = Infinity } = {}) {
   for (let attempt = 0; ; attempt++) {
     const raw = fs.readFileSync(file, 'utf8');
+    let remaining = maxBytes - Buffer.byteLength(raw);
+    if (remaining < 0) throw Error('快照超过容量限制');
     const data = JSON.parse(raw);
     try {
       for (const [key, digest] of Object.entries(data._snapshotFields || {})) {
         if (fields && !fields.has(key)) continue;
         if (!/^[a-f0-9]{64}$/.test(digest) || key === '__proto__') throw new Error('无效快照引用');
-        const content = fs.readFileSync(path.join(file + '.parts', digest + '.json'), 'utf8');
+        const source = path.join(file + '.parts', digest + '.json');
+        if (Number.isFinite(remaining) && (remaining -= fs.statSync(source).size) < 0) throw Error('快照分片超过容量限制');
+        const content = fs.readFileSync(source, 'utf8');
         if (createHash('sha256').update(content).digest('hex') !== digest) throw new Error('快照内容校验失败：' + key);
         data[key] = JSON.parse(content);
       }
@@ -24,7 +28,7 @@ function readSnapshot(file, { fields } = {}) {
   }
 }
 
-function createSnapshotStore(file, { threshold = 65536, now = Date.now } = {}) {
+function createSnapshotStore(file, { threshold = 65536, now = Date.now, shardKeys = null } = {}) {
   const directory = file + '.parts';
   let manifest = null, lastContent = '', lastGc = 0;
   const encoded = new Map();
@@ -69,7 +73,7 @@ function createSnapshotStore(file, { threshold = 65536, now = Date.now } = {}) {
     if (json === undefined) return;
     let cached = encoded.get(key);
     if (cached?.json !== json) {
-      if (Buffer.byteLength(json) < threshold) {
+      if ((shardKeys && !shardKeys.has(key)) || Buffer.byteLength(json) < threshold) {
         // Small unchanged fields already have an immutable parsed value in
         // the last published manifest. Never cache a mutable caller object.
         const value = JSON.parse(json);
@@ -119,4 +123,25 @@ function createSnapshotStore(file, { threshold = 65536, now = Date.now } = {}) {
     },
   };
 }
-module.exports = { readSnapshot, createSnapshotStore };
+// Status panels never consume the raw asset store, static search index or
+// historical evidence. Read the same set for the CLI and the bot.
+const statusFields = {
+  flap: new Set(['pages', 'vaultFactories', 'registryMonitor', 'lastCheck']),
+  fourmeme: new Set(['poolConfig', 'frontendPages', 'apiStructure', 'openFourTemplates', 'openFourModules',
+    'githubSha', 'githubMonitor', 'githubRepos', 'contractFingerprints', 'onchainParams', 'lastCheck',
+    'chainActorMonitor', 'chainActorHistory', 'fourmemeSafe', 'fourmemeAddresses', '_frontendPendingRoutes',
+    '_frontendIgnoredRoutes', '_frontendRouteApprovals', '_frontendRendered', '_notificationOutbox']),
+};
+function readStatusSnapshot(file, service) {
+  return readSnapshot(file, { fields: statusFields[service] });
+}
+
+// One writer and one active file per service. Keep cursor and delivery data inline.
+function createHistoryWriter(key) {
+  let current;
+  return (file, state) => {
+    if (file !== current?.file) current = { file, store: createSnapshotStore(file, { shardKeys: new Set([key]) }) };
+    return current.store.write(state);
+  };
+}
+module.exports = { readSnapshot, readStatusSnapshot, createSnapshotStore, createHistoryWriter };

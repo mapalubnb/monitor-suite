@@ -353,11 +353,21 @@ export function loadFactoryPoolState(path, proxy = FLAP_FACTORY_PROXY) {
   }
 }
 
+let lastFactoryWrite;
 export function saveFactoryPoolState(path, state) {
   const tmp = `${path}.tmp`;
   state.schemaVersion = FACTORY_POOL_SCHEMA_VERSION;
-  writeFileSync(tmp, JSON.stringify(state), "utf-8");
+  const content = JSON.stringify(state);
+  if (lastFactoryWrite?.path === path && lastFactoryWrite.content === content) {
+    const disk = statSync(path, { throwIfNoEntry: false });
+    if (disk && disk.ino === lastFactoryWrite.ino && disk.mtimeMs === lastFactoryWrite.mtimeMs
+        && disk.size === lastFactoryWrite.size) return false;
+  }
+  writeFileSync(tmp, content, "utf-8");
+  const { ino, mtimeMs, size } = statSync(tmp);
   renameSync(tmp, path);
+  lastFactoryWrite = { path, content, ino, mtimeMs, size };
+  return true;
 }
 
 function candidateKey(item) {

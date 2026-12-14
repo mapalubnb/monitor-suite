@@ -114,17 +114,16 @@ fi
 echo "  pm2 $(pm2 -v)"
 
 # ── 3. 部署共享模块 + 配置 ──
-SUITE_DIR="/root/monitor-suite"
 SHARED_DIR="$SUITE_DIR/shared"
 echo "[3/6] 部署共享模块 → ${SHARED_DIR}"
 mkdir -p "$SHARED_DIR"
-# 如果当前目录就是 SUITE_DIR，跳过复制（避免 cp same file 错误）
-CURRENT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$CURRENT_DIR"
 if [ "$CURRENT_DIR" != "$SUITE_DIR" ]; then
   cp shared/ai-client.mjs "$SHARED_DIR/"
   cp shared/feishu-client.mjs "$SHARED_DIR/"
   cp shared/card-markdown.mjs "$SHARED_DIR/"
   cp shared/display-format.cjs "$SHARED_DIR/"
+  cp shared/change-history.mjs "$SHARED_DIR/"
   cp shared/transactional-outbox.mjs "$SHARED_DIR/"
   cp shared/snapshot-store.cjs "$SHARED_DIR/"
   cp shared/rpc-control.mjs "$SHARED_DIR/"
@@ -160,21 +159,25 @@ if [ "$(cd fourmeme-monitor && pwd)" != "$(cd "$FOURMEME_DIR" 2>/dev/null && pwd
     case "$source" in *.test.mjs) continue ;; esac
     cp "$source" "$FOURMEME_DIR/"
   done
-  # Install the whole runtime graph before starting Four.meme Safe.
-  # Install them before starting Four.meme, even on the separate layout.
-  mkdir -p "$FLAP_DIR"
-  for source in flap-monitor/*.mjs; do
-    case "$source" in *.test.mjs) continue ;; esac
-    cp "$source" "$FLAP_DIR/"
-  done
   cp fourmeme-monitor/package.json "$FOURMEME_DIR/"
-  cp fourmeme-monitor/feishu-bot.mjs "$FOURMEME_DIR/"
   # 创建 shared 软链接（让 import "../shared/..." 能正确解析）
   ln -sfn "$SHARED_DIR" "$FOURMEME_DIR/../shared"
   ln -sfn "$SUITE_DIR/ai-models.json" "$FOURMEME_DIR/../ai-models.json"
   ln -sfn "$SUITE_DIR/.env" "$FOURMEME_DIR/../.env"
 fi
 cd "$FOURMEME_DIR" && npm install --omit=dev && cd - >/dev/null
+
+# Four.meme Safe imports Flap modules. Prepare both trees before restarting either service.
+mkdir -p "$FLAP_DIR"
+# 如果源目录和目标不同才复制
+if [ "$(cd flap-monitor && pwd)" != "$(cd "$FLAP_DIR" 2>/dev/null && pwd)" ]; then
+  for source in flap-monitor/*.mjs; do
+    case "$source" in *.test.mjs) continue ;; esac
+    cp "$source" "$FLAP_DIR/"
+  done
+  cp flap-monitor/package.json "$FLAP_DIR/"
+fi
+cd "$FLAP_DIR" && npm install --omit=dev && cd - >/dev/null
 
 pm2 delete fourmeme-monitor 2>/dev/null || true
 # 创建 .env 文件（如不存在）供快捷命令写入配置
@@ -189,21 +192,6 @@ echo "  fourmeme-monitor ✓"
 
 # ── 5. 部署 flap-monitor ──
 echo "[5/6] 部署 flap-monitor → ${FLAP_DIR}"
-mkdir -p "$FLAP_DIR"
-# 如果源目录和目标不同才复制
-if [ "$(cd flap-monitor && pwd)" != "$(cd "$FLAP_DIR" 2>/dev/null && pwd)" ]; then
-  for source in flap-monitor/*.mjs; do
-    case "$source" in *.test.mjs) continue ;; esac
-    cp "$source" "$FLAP_DIR/"
-  done
-  cp flap-monitor/package.json "$FLAP_DIR/"
-  # 创建 shared 软链接
-  ln -sfn "$SHARED_DIR" "$FLAP_DIR/../shared"
-  ln -sfn "$SUITE_DIR/ai-models.json" "$FLAP_DIR/../ai-models.json"
-  ln -sfn "$SUITE_DIR/.env" "$FLAP_DIR/../.env"
-fi
-cd "$FLAP_DIR" && npm install --omit=dev && cd - >/dev/null
-
 pm2 delete flap-monitor 2>/dev/null || true
 pm2 start "$FLAP_DIR/monitor.mjs" --name flap-monitor --log-date-format "YYYY/M/D HH:mm:ss.SSS" --kill-timeout 60000
 
@@ -331,8 +319,7 @@ if [ -f "$SNAP" ]; then
   const displayText=require('/root/monitor-suite/shared/display-format.cjs').formatDisplayText;
   const print=console.log;console.log=(...values)=>print(...values.map(displayText));
     const fs=require('fs');
-    const raw=JSON.parse(fs.readFileSync('$SNAP','utf-8'));
-    const s=raw._snapshotFields?require(require('path').resolve(require('path').dirname('$SNAP'),'../shared/snapshot-store.cjs')).readSnapshot('$SNAP'):raw;
+    const s=require('/root/monitor-suite/shared/snapshot-store.cjs').readStatusSnapshot('$SNAP','fourmeme');
     const actorPath='$SNAP'.replace(/snapshot\.json$/,'actor-state.json');
     const metricsPath='$SNAP'.replace(/snapshot\.json$/,'runtime-metrics.json');
     try{if(!s._atomicNotifications&&fs.existsSync(actorPath)){const a=JSON.parse(fs.readFileSync(actorPath,'utf-8'));if(a.chainActorMonitor)s.chainActorMonitor=a.chainActorMonitor}}catch{}
@@ -598,7 +585,7 @@ cat > "$BIN_DIR/fm-check" << 'EOF'
 echo "====== 触发 fourmeme 全量检测 ======"
 PID=$(pm2 pid fourmeme-monitor 2>/dev/null)
 if [ -n "$PID" ] && [ "$PID" != "0" ]; then
-  kill -USR1 "$PID"
+  kill -USR1 "$PID" || exit 1
   echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 已向 PID $PID 发送 SIGUSR1"
   echo "提示: 使用 fm-log 查看检测结果"
 else
@@ -632,8 +619,7 @@ if [ -f "$SNAP" ]; then
   const displayText=require('/root/monitor-suite/shared/display-format.cjs').formatDisplayText;
   const print=console.log;console.log=(...values)=>print(...values.map(displayText));
     const fs=require('fs');
-    const raw=JSON.parse(fs.readFileSync('$SNAP','utf-8'));
-    const s=raw._snapshotFields?require(require('path').resolve(require('path').dirname('$SNAP'),'../shared/snapshot-store.cjs')).readSnapshot('$SNAP'):raw;
+    const s=require('/root/monitor-suite/shared/snapshot-store.cjs').readStatusSnapshot('$SNAP','flap');
     const fp=fs.existsSync('$FACTORY_STATE')?JSON.parse(fs.readFileSync('$FACTORY_STATE','utf-8')):{};
     const ci=fs.existsSync('$INTEGRITY_STATE')?JSON.parse(fs.readFileSync('$INTEGRITY_STATE','utf-8')):{};
     const sp=fs.existsSync('$SAFE_STATE')?JSON.parse(fs.readFileSync('$SAFE_STATE','utf-8')):{};
@@ -901,23 +887,22 @@ cat > "$BIN_DIR/fl-check" << 'EOF'
 echo "====== 触发 flap 全量检测 ======"
 PID=$(pm2 pid flap-monitor 2>/dev/null)
 if [ -n "$PID" ] && [ "$PID" != "0" ]; then
-  kill -USR1 "$PID"
+  kill -USR1 "$PID" || exit 1
   echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 已向 PID $PID 发送 SIGUSR1"
   echo "提示: 使用 fl-log 查看检测结果"
 else
-  echo "flap-monitor 未运行，使用 fl-restart 启动"
+  echo "flap-monitor 未运行，使用 fl-restart 启动" >&2
+  exit 1
 fi
 echo "========================================="
 EOF
 
+# Existing shortcut now signals the resident process instead of starting a second writer.
 cat > "$BIN_DIR/fl-check-manual" << 'EOF'
 #!/bin/sh
-echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] flap 手动检测（独立进程）..."
-node /root/flap-monitor/monitor.mjs check
-echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 检测完成"
+exec /usr/local/bin/fl-check
 EOF
 
-# feishu-bot
 cat > "$BIN_DIR/bot-status" << 'EOF'
 #!/bin/sh
 echo "飞书机器人状态"
@@ -1015,8 +1000,7 @@ if [ -f "$FM_SNAP" ]; then
   node -e "
   const displayText=require('/root/monitor-suite/shared/display-format.cjs').formatDisplayText;
   const print=console.log;console.log=(...values)=>print(...values.map(displayText));
-    const raw=JSON.parse(require('fs').readFileSync('$FM_SNAP','utf-8'));
-    const s=raw._snapshotFields?require(require('path').resolve(require('path').dirname('$FM_SNAP'),'../shared/snapshot-store.cjs')).readSnapshot('$FM_SNAP'):raw;
+    const s=require('/root/monitor-suite/shared/snapshot-store.cjs').readStatusSnapshot('$FM_SNAP','fourmeme');
     const pools=(s.poolConfig||[]).length;
     const nets={};for(const p of s.poolConfig||[]){const n=p.networkCode||'?';nets[n]=(nets[n]||0)+1}
     const netStr=Object.entries(nets).map(([k,v])=>k+':'+v).join(' ');
@@ -1052,8 +1036,7 @@ if [ -f "$FL_SNAP" ]; then
   node -e "
   const displayText=require('/root/monitor-suite/shared/display-format.cjs').formatDisplayText;
   const print=console.log;console.log=(...values)=>print(...values.map(displayText));
-    const raw=JSON.parse(require('fs').readFileSync('$FL_SNAP','utf-8'));
-    const s=raw._snapshotFields?require(require('path').resolve(require('path').dirname('$FL_SNAP'),'../shared/snapshot-store.cjs')).readSnapshot('$FL_SNAP'):raw;
+    const s=require('/root/monitor-suite/shared/snapshot-store.cjs').readStatusSnapshot('$FL_SNAP','flap');
     const pages=Object.keys(s.pages||{}).length;
     const factories=Object.values(s.vaultFactories||{}).filter(v=>v&&v.showInCAStore).length;
     const registry=Object.keys((s.registryMonitor||{}).knownVaults||{}).length;
@@ -1091,17 +1074,19 @@ EOF
 cat > "$BIN_DIR/mon-log" << 'EOF'
 #!/bin/sh
 LINES=${1:-80}
-echo "====== 全部日志 (最近 ${LINES} 行, 倒序) ======"
+echo "====== 项目日志 (每个进程最近 ${LINES} 行, 倒序) ======"
 echo "时间: $(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')"
 echo "========================================="
-pm2 logs --lines "$LINES" --nostream 2>&1 | tac | _monitor-format
+for service in fourmeme-monitor flap-monitor feishu-bot; do
+  pm2 logs "$service" --lines "$LINES" --nostream 2>&1 | tac | _monitor-format
+done
 EOF
 
 cat > "$BIN_DIR/mon-restart" << 'EOF'
 #!/bin/sh
 echo "====== 重启全部进程 ======"
 echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 正在重启所有监控进程..."
-pm2 restart all
+pm2 restart fourmeme-monitor flap-monitor feishu-bot || exit 1
 echo ""
 echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 重启完成"
 echo ""
@@ -1113,7 +1098,7 @@ EOF
 
 cat > "$BIN_DIR/mon-stop" << 'EOF'
 #!/bin/sh
-pm2 stop all
+pm2 stop fourmeme-monitor flap-monitor feishu-bot || exit 1
 echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 全部进程已停止"
 EOF
 
@@ -1283,7 +1268,7 @@ cat << 'INNER'
   fl-restart          重启
   fl-stop             停止
   fl-check            SIGUSR1 触发检测
-  fl-check-manual     独立进程完整检测
+  fl-check-manual     fl-check 兼容别名
 
 ── feishu-bot (bot-*) ───────────────────────────────
   bot-status          进程 + 端口状态
@@ -1293,7 +1278,7 @@ cat << 'INNER'
 
 ── 飞书 bot 内置指令 ────────────────────────────────
   help / ai <问题> / history [N]
-  直接输入任意 shell 命令亦可执行
+  route list / add / ignore，管理命令限项目状态、日志、检查、重启与停止
 
 ══════════════════════════════════════════════════════
 INNER
@@ -1313,5 +1298,5 @@ echo ""
 pm2 status
 echo ""
 echo "输入 mon-help 查看所有快捷命令"
-echo "（命令在任何 shell 中均可使用，包括飞书 bot）"
+echo "（飞书 bot 仅支持 help 列出的项目管理命令）"
 echo ""

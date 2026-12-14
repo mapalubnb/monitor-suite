@@ -22,10 +22,13 @@ contract-integrity-state.json
 contract-integrity-state.json.tmp
 safe-proposal-state.json
 safe-proposal-state.json.tmp
+safe-proposal-state.json.parts/
+contract-integrity-state.json.parts/
 safe-ai-state.json
 safe-ai-state.json.tmp
 lastpoll.txt
 history.jsonl
+history.jsonl.tmp
 diffs/
 snapshots/
 

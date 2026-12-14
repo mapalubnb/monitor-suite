@@ -3,6 +3,7 @@ import test from "node:test";
 test('separate deployment includes the durable outbox runtime', async () => {
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('./install.sh', import.meta.url), 'utf8');
+  assert.ok(source.includes('cp shared/change-history.mjs "$SHARED_DIR/"'));
   assert.match(source, /cp shared\/transactional-outbox\.mjs "\$SHARED_DIR\/"/);
   assert.match(source, /cp shared\/startup-notifier\.mjs "\$SHARED_DIR\/"/);
 });
@@ -26,7 +27,8 @@ function extractHeredoc(commandName, marker = "EOF") {
 }
 
 function extractNodeEvalScripts(source) {
-  return [...source.matchAll(/node -e "([\s\S]*?)"(?:\s+2>\/dev\/null)?/g)].map(match => match[1].replaceAll("'/root/monitor-suite/shared/display-format.cjs'", JSON.stringify(join(process.cwd(), 'shared/display-format.cjs'))));
+  return [...source.matchAll(/node -e "([\s\S]*?)"(?:\s+2>\/dev\/null)?/g)].map(match => match[1].replaceAll("'/root/monitor-suite/shared/display-format.cjs'", JSON.stringify(join(process.cwd(), 'shared/display-format.cjs')))
+    .replaceAll("'/root/monitor-suite/shared/snapshot-store.cjs'", JSON.stringify(join(process.cwd(), 'shared/snapshot-store.cjs'))));
 }
 
 function renderFourmemeStatus(snapshot, runtime = {}) {
@@ -136,7 +138,7 @@ test("embedded status command JavaScript is syntactically valid", () => {
 
 test("separate Flap deployment copies every runtime module", () => {
   const loops = installSource.match(/for source in flap-monitor\/\*\.mjs; do[\s\S]+?done/g);
-  assert.equal(loops.length, 2);
+  assert.equal(loops.length, 1);
   for (const loop of loops) {
     assert.ok(loop.includes('*.test.mjs) continue'));
     assert.ok(loop.includes('cp "$source" "$FLAP_DIR/"'));

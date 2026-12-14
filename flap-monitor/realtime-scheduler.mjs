@@ -1,5 +1,5 @@
 // One in-flight run per job. Wakes during a run are coalesced, never discarded.
-export function createWakeableJob({ run, intervalMs, onError = () => {}, setTimer = setTimeout, clearTimer = clearTimeout }) {
+export function createWakeableJob({ run, intervalMs, idle, onError = () => {}, setTimer = setTimeout, clearTimer = clearTimeout }) {
   let timer = null, running = null, dirty = false, stopped = false;
   const health = { intervalMs, runs: 0, lastStartedAtMs: 0, lastFinishedAtMs: 0, lastError: '' };
   function arm(delay) {
@@ -20,7 +20,8 @@ export function createWakeableJob({ run, intervalMs, onError = () => {}, setTime
     }).finally(() => {
       health.lastFinishedAtMs = Date.now();
       running = null;
-      const delay = dirty ? 0 : Math.max(0, intervalMs - (Date.now() - started));
+      const period = !dirty && !health.lastError && idle?.() ? Math.max(intervalMs, 10_000) : intervalMs;
+      const delay = dirty ? 0 : Math.max(0, period - (Date.now() - started));
       dirty = false;
       arm(delay);
     });

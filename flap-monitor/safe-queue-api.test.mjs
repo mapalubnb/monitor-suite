@@ -114,9 +114,12 @@ test('Queue 与执行共享原凭证标识，旧额度和冷却不因迁移重�
   assert.deepEqual(f.state.apiAccountIds, [id]);
 });
 
-test('Flap 手动与持续入口、Four.meme 入口均启用 Queue，调度常量不变', () => {
+test('Flap 手动检查复用唯一常驻 Queue，Four.meme 入口启用 Queue，调度常量不变', () => {
   const flap = readFileSync(new URL('./monitor.mjs', import.meta.url), 'utf8');
-  assert.equal(flap.match(/queueApiBaseUrl: SAFE_QUEUE_API_BASE_URL/g)?.length, 2);
+  assert.equal(flap.match(/queueApiBaseUrl: SAFE_QUEUE_API_BASE_URL/g)?.length, 1);
+  assert.ok(flap.includes("execFileSync('/usr/local/bin/fl-check'"));
+  const installer = readFileSync(new URL('../install.sh', import.meta.url), 'utf8');
+  assert.match(installer, /fl-check-manual" << 'EOF'\s+#!\/bin\/sh\s+exec \/usr\/local\/bin\/fl-check\s+EOF/);
   const four = readFileSync(new URL('../fourmeme-monitor/safe-monitor.mjs', import.meta.url), 'utf8');
   assert.match(four, /queueApiBaseUrl: SAFE_QUEUE_API_BASE_URL/);
   assert.match(four, /intervalMs = 10_000, activeIntervalMs = 5_000/);

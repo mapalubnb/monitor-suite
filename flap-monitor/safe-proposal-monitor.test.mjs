@@ -765,3 +765,19 @@ test('超过500条时活动和待发记录仍全部保留', async () => {
   assert.equal(Object.keys(s.proposals).length,502);
   assert.ok(s.proposals.done && !s.proposals.old);
 });
+
+test('已结束提案分片不因活跃状态更新而改写，重启保留执行证据和首次时间', t => {
+  const dir = mkdtempSync(join(tmpdir(),'safe-cold-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file = join(dir,'state.json'), state=createSafeProposalState();
+  state.proposals = { old:{status:'executed',firstSeenAt:'old',data:'x'.repeat(70000),actions:[]},
+    live:{status:'pending',actions:[]} };
+  saveSafeProposalState(file,state);
+  const before = JSON.parse(readFileSync(file));
+  assert.ok(before._snapshotFields.closedProposals);
+  state.proposals.live.status='ready';saveSafeProposalState(file,state);
+  const after = JSON.parse(readFileSync(file));
+  assert.equal(after._snapshotFields.closedProposals,before._snapshotFields.closedProposals);
+  assert.equal(after.proposals.live.status,'ready');
+  assert.deepEqual(loadSafeProposalState(file).proposals,state.proposals);
+});

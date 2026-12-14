@@ -86,6 +86,18 @@ export function selectPublicPoolNotification(state, nowMs = Date.now()) {
     // Counts describe retained evidence, not lifetime totals; reorg removal is reflected.
     const rows = Object.values(state.events || {}).filter(e => e.token === token && isPublicPoolEvent(e)
       && (selectedIds.has(e.id) || e.notificationDisposition?.startsWith('public-')));
+    // Batch only repeated, unrelated activity. A new pool or the first change
+    // of direction is still delivered at the ordinary retry deadline.
+    const last = Date.parse(previous.lastUpdatedAt);
+    // Release bursts early, well before the shared 2,000-event queue fills.
+    if (changes.length < 50 && state.pendingChanges.length < 250
+        && previous.messageId && !previous.failures && previous.messageId !== previous.expiredMessageId
+        && nowMs >= last && nowMs - last < 300_000) {
+      const seen = new Set(rows.filter(e => !selectedIds.has(e.id) && e.poolAddress && !e.revertedAt)
+        .map(e => e.poolAddress + ':' + e.kind));
+      if (changes.every(e => e.kind !== 'poolCreated' && e.poolAddress
+          && seen.has(e.poolAddress + ':' + e.kind))) continue;
+    }
     const count = kind => rows.filter(e => e.kind === kind).length;
     const latest = [...rows].sort((a,b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex).at(-1) || changes.at(-1);
     const name = assetName(state, token);
@@ -94,7 +106,7 @@ export function selectPublicPoolNotification(state, nowMs = Date.now()) {
       `资产：[${name}](https://bscscan.com/address/${token})`, `合约：${token}`,
       '这些活动不代表 Flap 官方加池、撤池或开放底池。',
       `保留记录：建池 ${count('poolCreated')}｜加池 ${count('liquidityAdded')}｜撤池 ${count('liquidityRemoved')}`,
-      '后续活动更新本卡，监控钱包的重要操作另行即时提醒。',
+      '同池同类普通活动每 5 分钟合并更新，监控钱包的重要操作另行即时提醒。',
       `[最近交易](https://bscscan.com/tx/${latest.transactionHash})｜区块 ${latest.blockNumber}`,
       `🕒 ${latest.observedAt}`].join('\n');
     return { changes, title: 'Flap 公共池观察', template: 'grey', content,

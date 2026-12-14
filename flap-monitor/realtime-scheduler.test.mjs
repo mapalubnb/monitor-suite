@@ -55,3 +55,19 @@ test("subscription updates keep unchanged feeds and stop obsolete pool filters",
   assert.deepEqual(stopped, [poolA]);
   feeds.stop(); assert.equal(stopped.length, 3);
 });
+
+test('空闲休眠可被新工作立即唤醒，失败仍按正常周期重试', async () => {
+  let delay, runs = 0, idle = true;
+  const job = createWakeableJob({ run() { if (++runs === 3) throw Error('retry'); },
+    intervalMs: 500, idle: () => idle, setTimer(fn, ms) { delay = ms; return 1; }, clearTimer() {} });
+  await job.wake();
+  assert.ok(delay > 5000);
+  idle = false;
+  await job.wake();
+  assert.ok(delay <= 500);
+  idle = true;
+  await job.wake();
+  assert.equal(job.snapshot().lastError, 'retry');
+  assert.ok(delay <= 500);
+  await job.stop();
+});

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRpcControl, rpcCacheTtl } from './rpc-control.mjs';
+import { shareLiveBatches, createRpcControl, rpcCacheTtl } from './rpc-control.mjs';
 
 test('coalesces concurrent reads without retaining mutable block results', async () => {
   const rpc = createRpcControl(); let calls = 0;
@@ -112,4 +112,25 @@ test('RPC failure diagnostics expose filter shape without credentials or calldat
   assert.equal(info.category, 'access_denied'); assert.equal(info.addressCount, 1);
   assert.deepEqual(info.topicChoices, [2]); assert.equal(info.fromBlock, '0x10');
   assert.doesNotMatch(JSON.stringify(summary), /private-key|private-address|secret-topic/);
+});
+
+test('live RPC overlaps only share strict in-flight full blocks and receipts, retaining input order', async () => {
+  const seen = [], strict = { requireAllResults: true };
+  const read = shareLiveBatches(async calls => {
+    seen.push(calls.length);
+    return calls.map(c => c.params[0]);
+  });
+  const block = { method: 'eth_getBlockByNumber', params: ['0xa', true] };
+  const receipt = { method: 'eth_getTransactionReceipt', params: ['0x' + 'f'.repeat(64)] };
+  const header = { method: block.method, params: ['0xa', false] };
+  const [, both] = await Promise.all([read([block], strict), read([receipt, block], strict),
+    read([block], { ...strict, history: true }), read([header], strict), read([header], strict)]);
+  assert.deepEqual(both, [receipt.params[0], '0xa']);
+  assert.deepEqual(seen, [1,1,1,1,1]);
+  await read([block], strict);
+  assert.equal(seen.length, 6);
+  let attempts = 0;
+  const retry = shareLiveBatches(async () => ++attempts === 1 ? [null] : ['ok']);
+  await assert.rejects(retry([receipt], strict), /不完整/);
+  assert.deepEqual(await retry([receipt], strict), ['ok']);
 });
