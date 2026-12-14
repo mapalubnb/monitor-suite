@@ -231,8 +231,11 @@ function claim(logs, { native = 0n, ...extra } = {}) {
   return { from: X, to: keeper.address, value: '0x0', input, logs: [...logs, completion], ...extra };
 }
 
-test('Keeper 按交易折算总额，过滤小额并记录内部 BNB，同一资产累加超限推送', async () => {
-  const f = fixture({}, { catalog: [keeper], keeperTransferPrices: { priceOf: keeperPriceOf, refresh() {} } });
+test('Keeper 普通领取不估值，零额、大额、重复币种均静默，跨重启保留原始数量和旧计数', async () => {
+  let quotes = 0;
+  const f = fixture({}, { catalog: [keeper], keeperTransferPrices: {
+    priceOf() { quotes++; }, refresh() { quotes++; },
+  } });
   await f.monitor.poll();
   const first = payout(stock, 32687671412000000n);
   const companion = { ...first, topics: [companionTopic, ...first.topics.slice(1)], data: first.data + word(32687671412000000n) };
@@ -242,22 +245,22 @@ test('Keeper 按交易折算总额，过滤小额并记录内部 BNB，同一资
   f.data.head = 102;
   await f.monitor.poll();
   assert.equal(f.disk.fourmemeAddresses.cursor, 101);
-  assert.equal(f.disk.fourmemeAddresses.keeperSmallRebates, 2);
-  assert.deepEqual(f.disk.fourmemeAddresses.passive.map(x => [x.reason, x.eventCount]), [['keeper_small_rebate', 2], ['keeper_small_rebate', 0]]);
-  assert.equal(BigInt(f.disk.fourmemeAddresses.passive[0].events[0].rawAmount), 32687671412000000n);
-  assert.equal(f.disk.fourmemeAddresses.passive[0].keeperNativeWei, '461360303000000');
-  assert.equal(f.disk.fourmemeAddresses.passive[0].keeperValueWei, '6998940785400000');
-  assert.equal(f.disk._notificationOutbox.length, 1);
-  const card = f.disk._notificationOutbox[0].payload.content;
-  assert.match(card, /资产转移 · 2 项/);
-  assert.match(card, /0\.3 BNCB/);
-  assert.match(card, /Keeper 返佣路径/);
-  assert.equal(card.match(new RegExp('→ \\[' + X + '\\]', 'g')).length, 1);
-  await createFourmemeAddressMonitor(f.opts).poll();
-  assert.equal(f.disk.fourmemeAddresses.keeperSmallRebates, 2);
+  const state = f.disk.fourmemeAddresses;
+  assert.equal(state.keeperRebates, 3);
+  assert.equal(quotes, 0);
+  assert.deepEqual(state.passive.map(x => [x.reason, x.eventCount]), [['keeper_rebate', 2], ['keeper_rebate', 0], ['keeper_rebate', 2]]);
+  assert.equal(BigInt(state.passive[0].events[0].rawAmount), 32687671412000000n);
+  assert.equal(state.passive[0].keeperNativeWei, '461360303000000');
+  assert.equal('keeperValueWei' in state.passive[0], false);
+  assert.equal(f.disk._notificationOutbox?.length || 0, 0);
+  const restarted = fixture({ ...f.disk, fourmemeAddresses: { ...state, keeperSmallRebates: 185 } }, { catalog: [keeper] });
+  restarted.data.head = 102;
+  await restarted.monitor.poll();
+  assert.equal(restarted.monitor.summary().keeperSmallRebates, 185);
+  assert.equal(restarted.monitor.summary().keeperRebates, 3);
 });
 
-test('Keeper 领取锚点或金额不匹配、不同收款方、未知精度、授权和失败持续告警', () => {
+test('Keeper 领取锚点或金额不匹配、不同收款方、授权和失败持续告警', () => {
   const f = fixture({}, { catalog: [keeper, ...cat] });
   const small = payout(stock, 1n);
   const samples = [
@@ -265,7 +268,13 @@ test('Keeper 领取锚点或金额不匹配、不同收款方、未知精度、�
     claim([small], { logs: [small, { ...completion, data: h(22) }] }),
     claim([small], { logs: [{ ...small, data: h(2) }, completion] }),
     claim([payout(stock, 1n, A)]),
-    claim([payout('0x' + '67'.repeat(20), 1n)]),
+    claim([small], { logs: [small] }),
+    claim([small], { logs: [small, { ...completion, address: X }] }),
+    claim([small], { logs: [small, { ...completion, topics: [completionTopic, h(1)] }] }),
+    claim([small], { logs: [small, { address: keeper.address, topics: [h(54)], data: '0x' }, completion] }),
+    claim([small], { input: claim([small]).input.slice(0, -64) }),
+    claim([payout(A, 1n)]),
+    claim([small], { from: B }),
     claim([small, { ...small, topics: [APPROVAL, ...small.topics.slice(1)] }]),
     claim([], { status: '0x0' }),
     claim([small], { value: '0x1' }),
@@ -294,21 +303,57 @@ test('Keeper 直接 BNB 入账严格大于阈值才发送，其他地址独立�
   assert.match(f.disk._notificationOutbox[0].payload.content, /0\.100000000000000001 BNB/);
 });
 
-test('Keeper 领取的 BNB、WBNB 与多种币按单笔合计，缺报价时保留原推送', () => {
+test('Keeper 领取不因数量、币种、精度或报价影响静默，未知币原始数量可审计', () => {
   const f = fixture({}, { catalog: [keeper] });
-  const observe = (sample, priceOf = keeperPriceOf) => {
+  const unknown = '0xd721c192d612db77621df57a9fab38418033c02e';
+  for (const sample of [
+    claim([], { native: 10n ** 20n }),
+    claim([payout(WBNB, 10n ** 20n), payout(stock, 200n), payout(bem, 100n)]),
+    claim([payout(unknown, 8612574271000000n)], { native: 163882353000000n }),
+  ]) {
     const { tx, r } = f.add(101, sample);
-    return observeFourmemeAddressTx(tx, r, [keeper], { keeperPriceOf: priceOf });
+    const result = observeFourmemeAddressTx(tx, r, [keeper], { keeperPriceOf: () => assert.fail('不应估值') });
+    assert.deepEqual(result.lines, []);
+    assert.equal(result.silentReason, 'keeper_rebate');
+    if (result.silent[0]?.token === unknown) assert.equal(BigInt(result.silent[0].rawAmount), 8612574271000000n);
+  }
+});
+
+test('Keeper 仅接受紧随同一资产同方向同数量的已知伴随事件，混合交易继续推送', () => {
+  const f = fixture({}, { catalog: [keeper] });
+  const first = payout(stock, 11n);
+  const indexed = { ...first, topics: ['0xb4b510017fa3548bf934bbeafb570ebc4f19982ace19ae88d2de59a13addebf1', ...first.topics.slice(1), h(103438278)] };
+  const detail = { ...first, topics: ['0x9a8d7f00134dbeb247c794c30e4a85c26fe32a8a29dab58289e81e1aa3e66cc9', ...first.topics.slice(1)], data: h(45) + word(11) + word(0) };
+  const observe = logs => {
+    const { tx, r } = f.add(101, claim([first], {logs: [...logs, completion]}));
+    return observeFourmemeAddressTx(tx, r, [keeper]);
   };
-  const internal = observe(claim([], { native: KEEPER_TRANSFER_LIMIT_WEI + 1n }));
-  assert.match(internal.lines[0], /0\.100000000000000001 BNB/);
-  const exact = claim([payout(WBNB, 30000000000000000n), payout(stock, 200000000000000000n), payout(bem, 200000000n)], { native: 10000000000000000n });
-  assert.equal(observe(exact).keeperValueWei, '100000000000000000');
-  assert.equal(observe(exact, () => undefined).silentReason, undefined);
-  const over = claim([payout(WBNB, 30000000000000001n), payout(stock, 200000000000000000n), payout(bem, 200000000n)], { native: 10000000000000000n });
-  assert.equal(observe(over).silentReason, undefined);
-  const fractional = claim([payout(stock, 1n)], { native: KEEPER_TRANSFER_LIMIT_WEI });
-  assert.ok(observe(fractional).lines.length);
+  for (const rows of [[first, indexed], [first, indexed, detail]]) {
+    const result = observe(rows);
+    assert.equal(result.silentReason, 'keeper_rebate');
+    assert.equal(result.silent.length, 1);
+  }
+  for (const rows of [
+    [indexed, first], [first, detail], [first, indexed, indexed],
+    [first, { ...indexed, data: h(12) }], [first, { ...indexed, address: bem }],
+    [first, indexed, { ...detail, data: h(45) + word(12) + word(0) }],
+    [first, indexed, { ...first, topics: [APPROVAL, topic(stock), topic(A)] }, detail],
+    [first, indexed, payout(stock, 1n, B), detail],
+  ]) assert.ok(observe(rows).lines.length);
+});
+
+test('独立出账按整笔合计并向上取整，超出门槛或缺价仍告警', () => {
+  const f = fixture({}, { catalog: [keeper] });
+  const observe = (native, price = keeperPriceOf) => {
+    const recipient = '0x701ddcf02092fa120733a7ef432005286110136d';
+    const input = '0xffc3a769' + [64, 192, 3, WBNB, stock, NATIVE_BNB, 3, 30000000000000000n, 1n, native].map(word).join('');
+    const {tx,r} = f.add(101, { from: X, to: keeper.address, value: '0x0', input,
+      logs: [payout(WBNB, 30000000000000000n, recipient), payout(stock, 1n, recipient)] });
+    return observeFourmemeAddressTx(tx, r, [keeper], {keeperPriceOf: price});
+  };
+  assert.equal(observe(69999999999999999n).keeperValueWei, KEEPER_TRANSFER_LIMIT_WEI.toString());
+  assert.ok(observe(70000000000000000n).lines.length);
+  assert.ok(observe(1n, () => undefined).lines.length);
 });
 
 test('Keeper 可核验的独立出账适用门槛，带额外授权或未识别调用仍保留', () => {
@@ -382,13 +427,29 @@ test('Keeper 备用行情只使用合约和报价币匹配且有成交及流动�
 
 test('Keeper 报价未返回时区块照常提交，单笔告警无需等待报价', async () => {
   const pending = new Promise(() => {});
-  const f = fixture({}, { catalog: [keeper], keeperTransferPrices: { refresh: () => pending, priceOf: () => undefined } });
+  let refreshes = 0;
+  const f = fixture({}, { catalog: [keeper], keeperTransferPrices: {
+    refresh() { refreshes++; return pending; }, priceOf: () => undefined,
+  } });
   await f.monitor.poll();
-  f.add(101, claim([payout(stock, 1n)]));
+  f.add(101, { from: X, to: keeper.address, value: '0x0',
+    input: '0x9db5dbe4' + [X, stock, 1n].map(word).join(''), logs: [payout(stock, 1n)] });
   f.data.head = 102;
   await f.monitor.poll();
   assert.equal(f.monitor.summary().cursor, 101);
   assert.equal(f.disk._notificationOutbox.length, 1);
+  assert.equal(refreshes, 1);
+});
+
+test('Keeper 纯被动代币入账不触发估值或通知', () => {
+  const f = fixture({}, { catalog: [keeper] });
+  const { tx, r } = f.add(101, { from: X, to: token, value: '0x0',
+    input: '0xa9059cbb' + [keeper.address, 1n].map(word).join(''),
+    logs: [{ address: token, topics: [TRANSFER, topic(X), topic(keeper.address)], data: h(1) }] });
+  const result = observeFourmemeAddressTx(tx, r, [keeper], { keeperPriceOf: () => assert.fail('被动收款无需估值') });
+  assert.equal(result.passiveIncoming, true);
+  assert.equal(result.silent.length, 1);
+  assert.deepEqual(result.lines, []);
 });
 
 test('已验证精度显示 BEM 的八位小数，展示资产不扩大被动监听', () => {

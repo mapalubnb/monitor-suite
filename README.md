@@ -2,7 +2,7 @@
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控。由两个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.12.128、Four.meme 1.5.58、Flap 1.10.71。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.12.129、Four.meme 1.5.59、Flap 1.10.71。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -20,7 +20,7 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控。由�
 | 合约与链上参数 | 代理实现地址、合约代码、关键参数及 Agent NFT 注册列表变化 |
 | 创建者动作 | 已识别创建者及手动配置地址发起的交易、合约部署和管理操作 |
 | GitHub | 默认分支提交与文件 diff。自动发现 Four.meme、flap-sh、bnb-chain 新公开仓库，实时覆盖以 fm-status 为准 |
-| 独立地址 | BSC 关联地址动作、权限和资产流，零额外确认块，保留重组更正与被动收款降噪 |
+| 独立地址 | BSC 关联地址动作、权限和资产流，零额外确认块，保留重组更正与被动收款降噪。[Keeper 常规返佣](fourmeme-monitor/ADDRESS_MONITORING.md)经核实后仅记录，异常及独立大额转账仍通知 |
 | Safe | BSC 核心 Safe 的提案、签名、执行与身份变化 |
 
 ### Flap.sh

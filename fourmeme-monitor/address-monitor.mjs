@@ -22,6 +22,10 @@ const REBATE_KEEPER = '0xee5617402708bc9560772f753213ddae852c38ed';
 const REBATE_SELECTOR = '0xffb83a52';
 const REBATE_COMPLETION = '0x0b930379a90ac974f8f7af77345b7d40a967fc4ea295de11245b4045781ecdf3';
 const REBATE_TRANSFER_COMPANION = '0x0226a2f5c1ae0e071aeec3d4ebafcefdc5c549be11f40ed27e76e802acccf374';
+// Additional token-side evidence observed in verified claims. These logs must
+// immediately follow the matching ERC-20 payout and never count as a second payout.
+const REBATE_INDEXED_TRANSFER = '0xb4b510017fa3548bf934bbeafb570ebc4f19982ace19ae88d2de59a13addebf1';
+const REBATE_TRANSFER_DETAIL = '0x9a8d7f00134dbeb247c794c30e4a85c26fe32a8a29dab58289e81e1aa3e66cc9';
 const uintWord = /^0x[a-f0-9]{64}$/i;
 const displayAsset = (token, assets) => assets[token] ?? VERIFIED_ASSET_DISPLAY[token];
 
@@ -51,21 +55,32 @@ function decodeKeeperPayouts(words, claim) {
   return totals;
 }
 
-function verifyKeeperPayout(logs, watched, recipient, totals) {
+function verifyKeeperPayout(logs, watched, recipient, totals, claim) {
   if (!totals || !addressOK(recipient) || recipient === REBATE_KEEPER || watched.has(recipient)) return false;
   let previous = null;
   const actual = new Map();
   for (const l of logs) {
     const token = lower(l.address), topic = lower(l.topics?.[0]), data = lower(l.data);
-    if (!addressOK(token) || token === NATIVE_BNB || watched.has(token) || l.topics?.length !== 3
-        || topicAddress(l.topics[1]) !== REBATE_KEEPER || topicAddress(l.topics[2]) !== recipient) return false;
-    if (topic === TRANSFER && uintWord.test(data)) {
+    if (!addressOK(token) || token === NATIVE_BNB || watched.has(token)
+        || topicAddress(l.topics?.[1]) !== REBATE_KEEPER || topicAddress(l.topics?.[2]) !== recipient) return false;
+    if (topic === TRANSFER && l.topics.length === 3 && uintWord.test(data)) {
       addAmount(actual, token, BigInt(data));
-      previous = { token, data };
-    } else if (topic === REBATE_TRANSFER_COMPANION && previous?.token === token
-        && /^0x[a-f0-9]{128}$/.test(data) && data.slice(0, 66) === previous.data) {
-      previous = null;
-    } else return false;
+      previous = { token, data, indexed: false };
+      continue;
+    }
+    if (previous?.token !== token) return false;
+    if (claim && topic === REBATE_INDEXED_TRANSFER && !previous.indexed && l.topics.length === 4
+        && uintWord.test(l.topics[3]) && data === previous.data) {
+      previous.indexed = true;
+      continue;
+    }
+    if (l.topics.length !== 3) return false;
+    if (previous.indexed) {
+      if (topic !== REBATE_TRANSFER_DETAIL || !/^0x[a-f0-9]{192}$/.test(data)
+          || data.slice(66, 130) !== previous.data.slice(2)) return false;
+    } else if (topic !== REBATE_TRANSFER_COMPANION || !/^0x[a-f0-9]{128}$/.test(data)
+        || data.slice(0, 66) !== previous.data) return false;
+    previous = null;
   }
   for (const [asset, raw] of actual) if (totals.get(asset) !== raw) return false;
   for (const [asset, raw] of totals) if (asset !== NATIVE_BNB && actual.get(asset) !== raw) return false;
@@ -94,6 +109,7 @@ function matchKeeperTransfer(tx, receipt, watched) {
     const claim = selector === REBATE_SELECTOR;
     let totals, recipient, payoutLogs = logs;
     if (claim) {
+      if (!/^0x0+$/i.test(tx.value || '')) return null;
       const end = logs.at(-1);
       if (lower(end?.address) !== REBATE_KEEPER || end.topics?.length !== 1 || lower(end.topics[0]) !== REBATE_COMPLETION
           || lower(end.data) !== '0x' + words[0]) return null;
@@ -113,7 +129,7 @@ function matchKeeperTransfer(tx, receipt, watched) {
       recipient = KEEPER_BATCH_RECIPIENT;
       totals = decodeKeeperPayouts(words, claim);
     } else return null;
-    if (!verifyKeeperPayout(payoutLogs, watched, recipient, totals)) return null;
+    if (!verifyKeeperPayout(payoutLogs, watched, recipient, totals, claim)) return null;
     return { totals, claim, internalRecipient: recipient };
   }
   let sender, recipient, raw;
@@ -122,8 +138,8 @@ function matchKeeperTransfer(tx, receipt, watched) {
   } else if (selector === '0x23b872dd' && words.length === 3) {
     [sender, recipient, raw] = [wordAddress(words[0]), wordAddress(words[1]), words[2]];
   } else return null;
-  if (!sender || !recipient || sender === recipient || [sender, recipient].some(a => a !== REBATE_KEEPER && watched.has(a))
-      || (sender !== REBATE_KEEPER && recipient !== REBATE_KEEPER)
+  // Plain token receipts already follow the passive-income policy without a quote.
+  if (sender !== REBATE_KEEPER || !recipient || watched.has(recipient)
       || topicAddress(log.topics[1]) !== sender || topicAddress(log.topics[2]) !== recipient || lower(log.data) !== '0x' + raw) return null;
   return { totals: new Map([[to, wordNumber(raw)]]) };
 }
@@ -159,8 +175,11 @@ export function observeFourmemeAddressTx(tx, receipt, catalog, { actorCovered = 
   const active = direct || operations.length > 0;
   const lines = [], silent = [], tokenEvents = [];
   const keeperTransfer = matchKeeperTransfer(tx, receipt, watched);
-  const keeperValue = keeperTransfer && keeperTransferValueWei(keeperTransfer.totals, keeperPriceOf, token => displayAsset(token, assets));
-  const smallKeeperTransfer = typeof keeperValue === 'bigint' && keeperValue <= KEEPER_TRANSFER_LIMIT_WEI;
+  // A verified, isolated claim is routine at any size. Only independent
+  // transfers need a price; never assign a zero valuation to an unpriced claim.
+  const keeperValue = keeperTransfer && !keeperTransfer.claim
+    ? keeperTransferValueWei(keeperTransfer.totals, keeperPriceOf, token => displayAsset(token, assets)) : undefined;
+  const silentKeeper = keeperTransfer?.claim || (typeof keeperValue === 'bigint' && keeperValue <= KEEPER_TRANSFER_LIMIT_WEI);
   let transfers = null;
   function flushTransfers() {
     if (!transfers) return;
@@ -179,7 +198,7 @@ export function observeFourmemeAddressTx(tx, receipt, catalog, { actorCovered = 
     if (!uintWord.test(raw || '')) continue;
     const event = { token, from: a, to: b, kind: topic === TRANSFER ? 'transfer' : 'approval', rawAmount: raw, logIndex: l.logIndex, nft: l.topics.length === 4 };
     tokenEvents.push(event);
-    if (smallKeeperTransfer) continue;
+    if (silentKeeper) continue;
     if (!active && !assets[token]) { silent.push(event); continue; }
     if (watched.has(a)) touched.add(a); if (watched.has(b)) touched.add(b);
     const quantity = l.topics.length === 4 ? `NFT ID ${BigInt(raw)}` : meta ? `${amount(raw, meta.decimals)} ${meta.symbol}` : `数量原始整数 ${BigInt(raw)}（精度未知）`;
@@ -193,10 +212,11 @@ export function observeFourmemeAddressTx(tx, receipt, catalog, { actorCovered = 
     }
   }
   flushTransfers();
-  if (smallKeeperTransfer) {
+  if (silentKeeper) {
     return { lines, touched: [...touched], silent: tokenEvents, failed: false, passiveIncoming: false,
-      silentReason: keeperTransfer.claim ? 'keeper_small_rebate' : 'keeper_small_transfer',
-      keeperValueWei: keeperValue.toString(), keeperNativeWei: (keeperTransfer.totals.get(NATIVE_BNB) || 0n).toString() };
+      silentReason: keeperTransfer.claim ? 'keeper_rebate' : 'keeper_small_transfer',
+      ...(!keeperTransfer.claim && { keeperValueWei: keeperValue.toString() }),
+      keeperNativeWei: (keeperTransfer.totals.get(NATIVE_BNB) || 0n).toString() };
   }
   const failed = num(receipt.status) === 0;
   const native = BigInt(tx.value || '0x0');
@@ -206,7 +226,6 @@ export function observeFourmemeAddressTx(tx, receipt, catalog, { actorCovered = 
   const actorOnly = watched.get(from)?.role === 'creator' && actorCovered.includes(from) && (!watched.has(to) || watched.get(to)?.role === 'creator');
   if (direct && (!actorOnly || lines.length)) {
     if (!to) lines.push(`创建合约：${failed ? '失败' : link(lower(receipt.contractAddress))}`);
-    else if (keeperTransfer?.claim) lines.push(`调用：Keeper 返佣路径 / ${REBATE_SELECTOR}（回执已核验）`);
     else if ((tx.input || '0x').length >= 10) {
       const action = decodeOperationalCall({ to, data: tx.input, value: tx.value || '0x0' });
       lines.push(`${failed ? '调用尝试（交易失败，未生效）' : '调用解码（内部效果仍以事件核验）'}：${describeOperationalAction(action, assets, { formatOwner: link })}`);
@@ -273,9 +292,15 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
   const read = () => store.state.fourmemeAddresses || { anchors: [], seen: {}, passive: [], health: {}, catalog: [] };
   const notice = (title, content, detail = {}) => ({ title: `Four.meme 地址 ${title}`, content, template: title === '监控恢复' ? 'green' : title === '监控异常' ? 'yellow' : 'orange', skipAi: true,
     moduleContext: 'Four.meme 独立地址监控', fourmemeAddress: { detectedAt: now(), ...detail } });
+  // Cold or stale quotes still fail open. Never wait for price APIs in a scan.
+  const keeperPriceOf = asset => {
+    if (!keeperTransferPrices) return undefined;
+    const price = keeperTransferPrices.priceOf(asset);
+    if (price === undefined && (asset === NATIVE_BNB || displayAsset(asset, KNOWN_ASSETS))) keeperTransferPrices.refresh();
+    return price;
+  };
   async function poll() {
     if (!enabled || stopped() || task) return false;
-    keeperTransferPrices?.refresh();
     const deadline = createDeadlineSignal(roundTimeoutMs, undefined, '地址监控单轮超时，保留游标，下轮恢复');
     const current = { signal: deadline.signal, startedAt: now(), deadlineAt: now() + roundTimeoutMs }; task = current;
     let roundRpc = rpcBatch;
@@ -363,14 +388,15 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
               const r = receipts[j], n = num(tx.blockNumber), b = byNumber.get(n);
               if (!r || lower(r.transactionHash) !== lower(tx.hash) || lower(r.blockHash) !== lower(b.hash) || num(r.blockNumber) !== n || !['0x0', '0x1'].includes(r.status) || !Array.isArray(r.logs) || r.logs.some(l => l.removed || lower(l.blockHash) !== lower(b.hash) || lower(l.transactionHash) !== lower(tx.hash) || num(l.blockNumber) !== n)) throw Error('地址监控回执不完整或已重组');
               const eligible = draft.catalog.filter(a => n > a.activationBlock);
-              const result = observeFourmemeAddressTx(tx, r, eligible, { actorCovered: actorCovered(), keeperPriceOf: keeperTransferPrices?.priceOf });
+              const result = observeFourmemeAddressTx(tx, r, eligible, { actorCovered: actorCovered(), keeperPriceOf });
               const id = `${lower(b.hash)}:${lower(tx.hash)}`;
               if (result.silent.length || result.silentReason) {
                 const reason = result.silentReason || (result.passiveIncoming ? 'passive_token_income' : 'unknown_asset');
                 draft.passive.push({ id, block: n, tx: tx.hash, observedAt: now(), reason, eventCount: result.silent.length, events: result.silent.slice(0, 100),
-                  ...(result.silentReason && { keeperValueWei: result.keeperValueWei, keeperNativeWei: result.keeperNativeWei }) });
+                  ...(result.silentReason && { keeperNativeWei: result.keeperNativeWei }),
+                  ...(result.keeperValueWei !== undefined && { keeperValueWei: result.keeperValueWei }) });
                 draft.silentTransactions = (draft.silentTransactions || 0) + 1;
-                if (reason === 'keeper_small_rebate') draft.keeperSmallRebates = (draft.keeperSmallRebates || 0) + 1;
+                if (reason === 'keeper_rebate') draft.keeperRebates = (draft.keeperRebates || 0) + 1;
                 if (reason === 'keeper_small_transfer') draft.keeperSmallTransfers = (draft.keeperSmallTransfers || 0) + 1;
               }
               if (!result.lines.length || draft.seen[id]) continue;
@@ -417,7 +443,7 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
       gaps: (s.realtimeGaps || []).map(({ from, to, cursor, recordedAt }) => ({ from, to, cursor, recordedAt })),
       cursor: s.cursor, head: observedHead, lagBlocks: s.cursor === undefined ? null : Math.max(0, observedHead - confirmations - s.cursor),
       activatedAt: s.activatedAt, activationBlock: s.activationBlock, lastProgressAt: s.lastProgressAt, health: s.health, passiveRecords: s.passive.length, silentTransactions: s.silentTransactions || 0, keeperSmallRebates: s.keeperSmallRebates || 0, passivePolicy: 'flap-passive-token-silent',
-      keeperSmallTransfers: s.keeperSmallTransfers || 0, keeperQuotes: keeperTransferPrices?.summary?.(),
+      keeperRebates: s.keeperRebates || 0, keeperSmallTransfers: s.keeperSmallTransfers || 0, keeperQuotes: keeperTransferPrices?.summary?.(),
       lastAttemptAt: runtime.lastAttemptAt, reorgs: s.reorgs || 0, feed: currentFeed,
       pendingNotifications: (store.state._notificationOutbox || []).filter(n => n.payload?.fourmemeAddress).length,
       activeTask: task ? { startedAt: task.startedAt, deadlineAt: task.deadlineAt } : null };
