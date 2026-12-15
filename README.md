@@ -2,7 +2,7 @@
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控。由两个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.12.129、Four.meme 1.5.59、Flap 1.10.71。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.12.130、Four.meme 1.5.59、Flap 1.10.72。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -32,7 +32,7 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控。由�
 | Vault Factory | Vault Portal 中的工厂注册与配置变化；Safe、链上及页面金库卡片附带对应 Flap 金库链接 |
 | 机制模板与小程序 | 机制模板详情变化；小程序目录增删仅显示名称，资源与配置静默校验 |
 | Safe 提案 | 计价代币、兑换路径、创建开关、Vault Factory、资金、授权和流动性相关操作，跟踪签名及执行状态 |
-| 提前信号 | 采购订单、关联地址资金流、包装资产、建池、LP 仓位及流动性变化 |
+| 提前信号 | 采购订单、关联地址资金流、包装资产、建池、LP 仓位及流动性变化。已确认的仿冒代币转账和符合投毒特征的批量转账仅留审计 |
 | 合约完整性 | 核心代理升级、权限、关键配置、资产黑名单与信任状态变化 |
 
 提前信号用于发现准备动作。**采购、包装或加池不代表底池已经开放，Safe 提案也不保证执行。** 监控只读，不签名或发送链上交易；未公开的 Safe 提案无法提前获取。详细范围见 [Flap 监控说明](flap-monitor/MONITORING.md)。

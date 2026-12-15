@@ -10,7 +10,8 @@ import { createEarlySignalState, decodeEarlyReceipt, ingestCowOrders, earlyAsset
   saveEarlySignalState, acknowledgeEarlySignals, runEarlySignalScan, earlyLogFilters, recoverEarlyTokenCapacity,
   processEarlyReceiptHints, shouldPrioritizeEarlyLog, scanAddressDiscovery } from "./early-signal-monitor.mjs";
 import { extractFlapProposalActions, DEFAULT_FLAP_ADMIN_SAFES } from "./safe-proposal-monitor.mjs";
-import { DEX, EXECUTION_WALLETS, CORE_SAFES, ALLOWANCE_MODULE } from "./early-signal-catalog.mjs";
+import { ENTRY_POINT_V07 } from './erc4337-codec.mjs';
+import { DEX, COW_SETTLEMENT, EXECUTION_WALLETS, CORE_SAFES, ALLOWANCE_MODULE } from "./early-signal-catalog.mjs";
 import { TOPICS } from "./early-signal-topics.mjs";
 import { decodeOperationalCall } from "./operational-call-codec.mjs";
 import { planCardParts } from '../shared/feishu-client.mjs';
@@ -932,7 +933,7 @@ function poisonSample(token, count = 100) {
  return {status:1,blockNumber:100,blockHash:'0x'+'a'.repeat(64),transactionHash:'0x'+'b'.repeat(64),
  from:'0x'+'c'.repeat(40),to:token,logs};
 }
-test('两个已确认投毒资产只留审计，不通知、不新增候选；重启重放幂等', () => {
+test('已确认投毒资产只留审计，不通知、不新增候选；重启重放幂等', () => {
  for(const token of POISON_TRANSFER_TOKENS){
  const state=createEarlySignalState(), receipt=poisonSample(token);
  assert.deepEqual(decodeEarlyReceipt(receipt,state),[]);
@@ -971,6 +972,132 @@ test('投毒混合正常转账只静默投毒部分，其他金额和通知保�
  r.logs.push({...r.logs[0],address:good,logIndex:1});const s=createEarlySignalState();
  const events=decodeEarlyReceipt(r,s);assert.equal(events.length,1);assert.equal(events[0].token,good);
  assert.equal(s.pendingChanges.length,1);assert.equal(Object.values(s.events).length,2);
+});
+
+const baseUsdc = '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d';
+const previousPayee = '0x897168c207f09c7c2d084c5e2e2cfcb236e346ef';
+const imitation = '0x89711d1138315696f60d06354d29726d242546ef';
+const freshToken = '0x' + 'd'.repeat(40);
+const copiedAmount = 1835978139511440010938n;
+function copiedPayment(count = 3, payee = previousPayee) {
+  const state = createEarlySignalState(), batch = poisonSample(freshToken, count);
+  const payment = { ...poisonSample(baseUsdc, 1), blockNumber: 90, transactionHash: topic(99), from: poisonWallet };
+  payment.logs[0].topics[2] = topic(payee);
+  payment.logs[0].data = topic(copiedAmount);
+  batch.logs[0].topics[2] = topic(imitation);
+  batch.logs[0].data = topic(copiedAmount);
+  for (const r of [payment, batch]) {
+    r.blockHash = topic(r.blockNumber);
+    for (const log of r.logs) Object.assign(log, { blockHash: r.blockHash, transactionHash: r.transactionHash, blockNumber: r.blockNumber });
+  }
+  const [original] = decodeEarlyReceipt(payment, state);
+  assert.equal(original.kind, 'transfer');
+  assert.equal(state.pendingChanges.length, 1);
+  acknowledgeEarlySignals(state, [original.id]);
+  return { state, batch, original };
+}
+
+test('更换合约的 31 人投毒批次匹配原付款，静默记录可溯源，重播不重复计数或加入候选', () => {
+  const { state, batch, original } = copiedPayment(31);
+  assert.deepEqual(decodeEarlyReceipt(batch, state), []);
+  const audit = Object.values(state.events).find(e => e.kind === 'transferNoise');
+  assert.equal(audit.reason, 'external-batch-copied-payment');
+  assert.equal(audit.referenceTransactionHash, original.transactionHash);
+  assert.equal(audit.amount, String(copiedAmount));
+  assert.equal(audit.raw.logIndex, 0);
+  assert.equal(audit.transactionFrom, batch.from);
+  assert.equal(audit.notificationDisposition, 'silent');
+  const restored = JSON.parse(JSON.stringify(state));
+  delete restored.events[original.id];
+  assert.deepEqual(decodeEarlyReceipt(batch, restored), []);
+  assert.deepEqual(restored.notificationStats.transferNoiseByReason, { 'external-batch-copied-payment': 1 });
+  assert.equal(restored.tokens[freshToken], undefined);
+  assert.equal(restored.candidates[imitation], undefined);
+  assert.equal(restored.pendingChanges.length, 0);
+});
+
+test('回执包含多币种时只过滤匹配历史付款的日志，正常转账与授权继续通知', () => {
+  const { state, batch } = copiedPayment(11, '0x897a' + '7'.repeat(32) + '46ef');
+  const good = '0x' + 'e'.repeat(40);
+  batch.logs.push({ ...batch.logs[0], address: good, logIndex: 11, data: topic(77) },
+    { ...batch.logs[0], address: good, logIndex: 12, topics: [TOPICS.Approval, topic(poisonWallet), topic(DEX.v3Positions)] });
+  const events = decodeEarlyReceipt(batch, state);
+  assert.deepEqual(events.map(e => e.kind), ['transfer', 'approval']);
+  assert.equal(events[0].amount, '77');
+  assert.equal(state.pendingChanges.length, 2);
+  assert.equal(state.tokens[freshToken], undefined);
+  assert.ok(state.tokens[good]);
+  assert.equal(earlyNotificationPriority(state.pendingChanges, state, Date.now()), 'immediate');
+});
+
+test('仅有两个发送方时须同时匹配历史和缓存的仿冒标签，单笔及仅名称相似不拦截', () => {
+  for (const symbol of ['U5ᎠᏣ', 'U\u200bЅ\u200dᎠС', 'Ｕ５ＤＴ', 'USDT']) {
+    const { state, batch, original } = copiedPayment(2);
+    const classify = () => classifyTransferNoise(batch, null, [poisonWallet], state);
+    assert.equal(classify().size, 0);
+    state.tokens[freshToken] = { symbol };
+    assert.equal(classify().size, 1);
+    delete state.events[original.id];
+    assert.equal(classify().size, 0);
+  }
+  const { state, batch } = copiedPayment(1);
+  state.tokens[freshToken] = { symbol: 'U5DT' };
+  assert.equal(decodeEarlyReceipt(batch, state)[0].kind, 'transfer');
+});
+
+test('相同收款人、真实曾用地址、金额不同、过期或非可信记录均不作投毒依据', () => {
+  for (const change of [
+    (e, r) => { r.logs[0].topics[2] = topic(previousPayee); },
+    (e, r) => { r.logs[0].topics[2] = topic('0x' + '9'.repeat(40)); },
+    (e, r) => { r.logs[0].data = topic(copiedAmount + 1n); },
+    (e, r) => { r.blockNumber = e.blockNumber + 200001; },
+    e => { e.blockNumber = 100; }, e => { e.token = freshToken; },
+    e => { e.revertedAt = 'reorg'; }, e => { e.chainId = 1; },
+    e => { e.from = previousPayee; }, e => { e.kind = 'transferNoise'; },
+    e => { e.observationOnly = true; }, e => { e.passiveIncoming = true; },
+    (e, r, s) => { s.events.prior = { ...e, id: 'prior', to: imitation }; },
+  ]) {
+    const { state, batch, original } = copiedPayment();
+    change(state.events[original.id], batch, state);
+    assert.equal(decodeEarlyReceipt(batch, state)[0].kind, 'transfer', String(change));
+  }
+});
+
+test('历史金额匹配时仍保护直接操作、Safe、已开放资产、授权、DEX、CoW 和账户抽象', () => {
+  for (const change of [
+    r => { r.from = poisonWallet; }, r => { r.to = CORE_SAFES[0][0]; },
+    r => { r.to = DEX.v3Positions; }, r => { r.to = COW_SETTLEMENT; }, r => { r.to = ENTRY_POINT_V07; },
+    r => { r.from = ''; }, r => { r.to = ''; },
+    r => { r.logs[0].address = baseUsdc; },
+    r => { r.logs.push({ ...r.logs[0], topics: [TOPICS.Approval, topic(poisonWallet), topic(imitation)], logIndex: 3 }); },
+    (r, s) => { s.tokens[freshToken] = { effectiveEnabled: true }; },
+  ]) {
+    const { state, batch } = copiedPayment();
+    change(batch, state);
+    assert.ok(decodeEarlyReceipt(batch, state).some(e => e.kind === 'transfer'), String(change));
+  }
+});
+
+test('重组撤回付款和静默证据，新链同形交易在缺少依据时继续提醒', () => {
+  const { state, batch } = copiedPayment();
+  assert.deepEqual(decodeEarlyReceipt(batch, state), []);
+  rewindEarlySignals(state, 90);
+  assert.equal(Object.values(state.events).some(e => e.kind === 'transferNoise'), false);
+  batch.blockHash = topic(555);
+  for (const log of batch.logs) log.blockHash = batch.blockHash;
+  assert.equal(decodeEarlyReceipt(batch, state)[0].kind, 'transfer');
+});
+
+test('已确认仿冒合约的被动收款在观察层仅保留静默审计，不连带拦截 NFT 和授权', () => {
+  const state = createEarlySignalState(), token = '0x0d41911327ba84ddd6fa6e3418e07b6a4eb15068';
+  const batch = poisonSample(token, 1);
+  batch.logs[0].topics[2] = topic(previousPayee);
+  batch.logs.push({ ...batch.logs[0], topics: [...batch.logs[0].topics, topic(8)], data: '0x', logIndex: 1 },
+    { ...batch.logs[0], topics: [TOPICS.Approval, topic(poisonWallet), topic(imitation)], logIndex: 2 });
+  state.observationCoverage = { [previousPayee]: 1 };
+  const events = decodeEarlyReceipt(batch, state, { transaction: { from: batch.from, to: token, input: '0x' } });
+  assert.deepEqual(events.map(e => e.kind), ['nftTransfer', 'approval']);
+  assert.equal(Object.values(state.events).filter(e => e.kind === 'transferNoise').length, 1);
 });
 
 test('用户停用历史不移动断点或删除证据，实时仍发起扫描', async () => {
