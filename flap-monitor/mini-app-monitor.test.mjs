@@ -198,6 +198,129 @@ test('描述、资源和配置更新静默保存，重启后沿用新基线', as
   assert.deepEqual(saved.errors || {}, {});
 });
 
+const catalogPage = (...slugs) => JSON.stringify({ total: slugs.length, items: slugs.map(slug => ({ slug })), nextCursor: null });
+const deferred = () => Object.assign(Error('[退避中] flap.sh/api/apps-directory'), { code: 'HTTP_BACKOFF' });
+
+test('真实失败才计数，短恢复和重启不重复通知，稳定后可再次告警', async () => {
+  let at = 1800000000000, saved = {}, mode = '503';
+  const cards = [];
+  const make = () => createMiniAppMonitor({ initial: structuredClone(saved), now: () => at,
+    persist: s => { saved = structuredClone(s); }, deliver: async p => { cards.push(p); return 'sent'; },
+    fetchText: async (_, { onAttempt }) => {
+      if (mode === 'skip') throw deferred();
+      if (mode === 'ok') { onAttempt(200); return catalogPage(); }
+      onAttempt(503);
+      throw Object.assign(Error('HTTP 503'), { retryAtMs: at + 5000 });
+    } });
+  let m = make();
+  const step = async (what, ms = 5000) => { mode = what; at += ms; await m.run(); };
+  await step('ok'); const baseline = saved.lastSuccess;
+  await step('503'); await step('skip', 1000); await step('skip', 1000);
+  assert.equal(cards.length, 0); assert.equal(saved.failures, 1); assert.equal(saved.lastError, 'HTTP 503');
+  assert.equal(m.status().directory.ageMs, 7000); assert.equal(m.status().directory.skipped, 2);
+  assert.equal(m.status().directory.requests, 2); assert.equal(m.status().directory.ok, 1);
+  assert.equal(m.status().directory.retryAtMs, at + 3000);
+  await step('503'); m = make(); await step('503');
+  assert.equal(cards.length, 1); assert.match(cards[0].content, /连续 3 轮采集失败：HTTP 503/);
+  assert.equal(saved.lastSuccess, baseline);
+  await step('ok'); m = make();
+  for (let i = 0; i < 3; i++) await step('503');
+  assert.equal(cards.length, 1);
+  await step('ok'); await step('ok', 59000); assert.ok(m.status().directory.alerted);
+  await step('ok', 1000); assert.equal(m.status().directory.alerted, false);
+  assert.equal(saved.lastError, ''); assert.equal(saved.failures, 0);
+  for (let i = 0; i < 3; i++) await step('503');
+  assert.equal(cards.length, 2);
+});
+
+test('目录和分页中断仍核验上次名单、资源与模板，不替换目录或误报增删', async () => {
+  const registration = structuredClone(fixture.registration);
+  registration.slug = 'sample'; registration.appId = 'sample-id';
+  const texts = { manifest: JSON.stringify({ ...fixture.manifest, slug: 'sample', artifactId: 'sample-id' }),
+    metadata: '{"updated":true}', i18n: '{}', component: 'code' };
+  for (const [name, text] of Object.entries(texts)) registration.artifact.assetHashes[name + 'Sha256'] = createHash('sha256').update(text).digest('hex');
+  let saved = { catalog: [{ slug: 'sample', name: '示例' }], lastSuccess: '此前成功' };
+  const initial = structuredClone(saved), cards = [];
+  let phase = 0, checks = 0;
+  const monitor = createMiniAppMonitor({ initial, persist: s => { saved = structuredClone(s); },
+    deliver: async p => { cards.push(p); return 'sent'; },
+    fetchText: async url => {
+      if (url.includes('/api/apps-directory')) {
+        if (phase === 0) throw Error('HTTP 503');
+        if (phase === 1) throw deferred();
+        if (phase === 2) {
+          if (url.includes('cursor=')) throw Error('HTTP 503');
+          return JSON.stringify({ total: 2, items: [{ slug: 'impostor' }], nextCursor: 'next' });
+        }
+        return catalogPage('sample');
+      }
+      if (url.includes('/apps/sample')) { checks++; return flight({ registration }); }
+      if (url.includes('/CAstore/')) return '<div><h1>模板</h1><p>正文</p></div>';
+      return texts[Object.keys(texts).find(k => registration.artifact.assets[k + 'Url'] === url)];
+    } });
+  monitor.setTemplates([{ factory: addr(2), sourceUrl: `https://flap.sh/bnb/CAstore/vault/${addr(2)}?lang=zh` }]);
+  for (; phase < 3; phase++) await monitor.run();
+  assert.equal(checks, 3); assert.equal(saved.failures, 2);
+  assert.deepEqual(saved.catalog, initial.catalog); assert.equal(saved.lastSuccess, '此前成功');
+  assert.ok(saved.appSuccessAt['sample-id']); assert.equal(saved.apps['sample-id'].config.metadata.updated, true);
+  assert.equal(saved.templateDetails[addr(2)].name, '模板'); assert.equal(monitor.status().directory.source, 'cache');
+  await monitor.run(); assert.equal(monitor.status().directory.source, 'api');
+  assert.equal(saved.catalog[0].appId, 'sample-id'); assert.equal(saved.failures, 0); assert.equal(cards.length, 0);
+});
+
+test('仅详情持续 404 降频，重启保留截止时间，成功即恢复正常频率', async () => {
+  const registration = structuredClone(fixture.registration);
+  registration.slug = 'sample'; registration.appId = 'sample-id';
+  const texts = { manifest: JSON.stringify({ ...fixture.manifest, slug: 'sample', artifactId: 'sample-id' }),
+    metadata: '{}', i18n: '{}', component: 'code' };
+  for (const [name, text] of Object.entries(texts)) registration.artifact.assetHashes[name + 'Sha256'] = createHash('sha256').update(text).digest('hex');
+  let saved = {}, at = 1800000000000, active = 0, broken = 0, restored = false;
+  const cards = [];
+  const make = () => createMiniAppMonitor({ initial: structuredClone(saved), now: () => at,
+    persist: s => { saved = structuredClone(s); }, deliver: async p => { cards.push(p); return 'sent'; },
+    fetchText: async url => {
+      if (url.includes('/api/apps-directory')) return catalogPage('sample', 'other');
+      if (url.includes('/apps/other')) { active++; throw deferred(); }
+      if (url.includes('/apps/sample')) {
+        broken++;
+        if (restored) return flight({ registration });
+        if (broken === 1) throw Error('HTTP 404');
+        return 'NEXT_HTTP_ERROR_FALLBACK;404';
+      }
+      return texts[Object.keys(texts).find(k => registration.artifact.assets[k + 'Url'] === url)];
+    } });
+  let m = make();
+  for (let i = 0; i < 3; i++) await m.run();
+  assert.equal(saved.errors.sample.retryAtMs, at + 300000);
+  at += 299999; restored = true; m = make(); await m.run();
+  assert.equal(active, 4); assert.equal(broken, 3); assert.equal(saved.errors.other, undefined);
+  at++; await m.run(); await m.run();
+  assert.equal(broken, 5); assert.equal(active, 6); assert.deepEqual(saved.errors, {});
+  assert.equal(cards.length, 1); assert.equal(saved.catalog.length, 2);
+});
+
+test('旧退避计数不能触发升级后的首轮假告警，冷启动失败不生成空目录', async () => {
+  let saved = { failures: 2, lastError: '[退避中] flap.sh/api/apps-directory' };
+  const cards = [];
+  const m = createMiniAppMonitor({ initial: saved, persist: s => { saved = structuredClone(s); },
+    fetchText: async () => { throw Error('HTTP 503'); }, deliver: async p => { cards.push(p); return 'sent'; } });
+  await m.run(); assert.equal(saved.failures, 1); assert.equal(m.status().directory.source, 'none');
+  assert.equal(cards.length, 0); assert.equal(saved.catalog, undefined);
+});
+
+test('目录写盘失败不计网络错误，不发布半份变更，重试时仅投递一次', async () => {
+  let saved = { catalog: [] }, broken = true;
+  const cards = [];
+  const m = createMiniAppMonitor({ initial: saved, persist: s => {
+    if (broken && s.catalog.length) throw Error('写盘失败');
+    saved = structuredClone(s);
+  }, fetchText: async url => url.includes('/api/') ? catalogPage('new') : 'loading',
+  deliver: async p => { cards.push(p); return 'sent'; } });
+  await assert.rejects(m.run(), /写盘失败/);
+  assert.equal(m.status().directory.failedReads, 0); assert.equal(m.status().catalog, 0); assert.equal(cards.length, 0);
+  broken = false; await m.run(); assert.equal(cards.length, 1); assert.equal(saved.catalog.length, 1);
+});
+
 test('遗留详情待发归档且重启不补发，模板及增删待发保持原投递身份', async () => {
   const entry = (id, title, content) => ({ id, payload: { title, content }, attempts: 2, nextAttemptAt: 0, parts: [] });
   const detail = entry('detail', 'Flap 小程序｜描述、资源或配置变更', '应用\n大量描述');

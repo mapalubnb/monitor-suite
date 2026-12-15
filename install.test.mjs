@@ -509,6 +509,18 @@ test('Flap 状态分别显示小程序、页面和执行补查错误以及主动
  assert.match(output,/SHA256 不匹配/); assert.match(output,/已停用/); assert.match(output,/执行索引暂缺/); assert.match(output,/3 项已归档/);
 });
 
+test('Flap 状态区分目录真实请求、退避和单应用复查', () => {
+  const later = Date.now() + 60_000;
+  const output = renderFlapStatus({}, {}, {}, {}, {}, {miniApps:{
+    catalog:18, lastError:'HTTP 503', errors:{test:{message:'HTTP 404',retryAtMs:later}},
+    directory:{source:'cache',ageMs:45000,requests:4,ok:1,httpErrors:{503:3},durationMs:3210,
+      failures:1,skipped:2,retryAtMs:later}
+  }});
+  assert.match(output,/沿用上次完整目录 · 45 秒前更新 · 连续失败 1 轮/);
+  assert.match(output,/1\/4 成功（25.0%） · 退避跳过 2 轮 · 上轮耗时 3210 ms · HTTP 503 × 3/);
+  assert.match(output,/目录最早重试/); assert.match(output,/HTTP 404 · 下次复查/);
+});
+
 test('状态报告区分实时健康、历史缺口与纯心跳 Pending',()=>{
   const a=renderFourmemeStatus({}, {addresses:{enabled:true,gaps:[{from:10,to:90}]}});
   assert.match(a,/未完成历史区间.*10–90/);

@@ -827,7 +827,18 @@ if [ -f "$SNAP" ]; then
     console.log(es.historyPolicy?.enabled===false?'钱包资金历史：用户已停用；保留断点 '+(es.cursor??'未建立')+' / '+(es.historyEndBlock??'未知')+' · 实时缺口 '+gaps(es.realtimeGaps):'历史补扫：'+(es.cursor??'未建立')+' / '+(es.historyEndBlock??'未知')+' · 待补 '+gaps(es.realtimeGaps));
     if(runtime.publicPoolArchive?.count)console.log('公共池历史归档：'+runtime.publicPoolArchive.count+' 条 · 摘要 '+(runtime.publicPoolArchive.summarySentAt?fmtTime(runtime.publicPoolArchive.summarySentAt):'待送达'));
     if(Number.isInteger(runtime.miniApps?.catalog))console.log('小程序目录：'+runtime.miniApps.catalog+' 项 · '+(runtime.miniApps.lastError||runtime.miniApps.lastSuccess||'待检查'));
-    for(const [key,e] of miniErrors.slice(0,3))error('小程序 '+key,e.message||e);
+    const directory=runtime.miniApps?.directory;
+    if(directory){
+      const source=({api:'接口',page:'官网页面',cache:'沿用上次完整目录',none:'尚无可用目录'})[directory.source]||'待检查';
+      const age=directory.ageMs==null?'暂无成功记录':Math.round(directory.ageMs/1000)+' 秒前更新';
+      const recovery=directory.alerted&&!runtime.miniApps.lastError?' · 恢复观察中':'';
+      console.log('目录来源：'+source+' · '+age+' · 连续失败 '+directory.failures+' 轮'+recovery);
+      const rate=directory.requests?(100*directory.ok/directory.requests).toFixed(1)+'%':'暂无';
+      const errors=Object.entries(directory.httpErrors||{}).map(([k,n])=>(k==='network'?'网络异常':'HTTP '+k)+' × '+n).join('，');
+      console.log('本次运行目录请求：'+directory.ok+'/'+directory.requests+' 成功（'+rate+'） · 退避跳过 '+directory.skipped+' 轮'+(directory.durationMs==null?'':' · 上轮耗时 '+directory.durationMs+' ms')+(errors?' · '+errors:''));
+      if(directory.retryAtMs>Date.now())console.log('目录最早重试：'+fmtTime(directory.retryAtMs));
+    }
+    for(const [key,e] of miniErrors.slice(0,3))error('小程序 '+key,(e.message||e)+(e.retryAtMs>Date.now()?' · 下次复查 '+fmtTime(e.retryAtMs):''));
     for(const [key,e] of detailErrors.slice(0,3))error('机制模板 '+key,e.message||e);
     for(const [url,e] of pageErrors.slice(0,3))error('页面 '+url,e.lastError);
     if(runtime.miniApps?.retiredErrors)console.log('已移除小程序历史异常：'+runtime.miniApps.retiredErrors+' 项已归档');

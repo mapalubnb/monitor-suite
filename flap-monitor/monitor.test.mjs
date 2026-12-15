@@ -93,6 +93,29 @@ test("conditional page fetch reuses a 304 body and never caches a region error",
   assert.equal(cache.get(url).body, body);
 });
 
+test('目录 503 两次重试和随后两次退避，真实 HTTP 三次只计一轮失败', async t => {
+  const { createMiniAppMonitor } = await import('./mini-app-monitor.mjs');
+  let calls = 0, saved;
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return new Response('unavailable', { status: 503 });
+  });
+  const monitor = createMiniAppMonitor({
+    fetchText: (url, options) => __testables.fetchPage(url, options),
+    persist: s => { saved = structuredClone(s); },
+    deliver: async p => { sent.push(p); return 'id'; }
+  });
+  await Promise.all([monitor.run(), monitor.run()]);
+  await monitor.run(); await monitor.run();
+  assert.equal(calls, 3); assert.equal(saved.failures, 1);
+  assert.match(saved.lastError, /HTTP 503/);
+  const d = monitor.status().directory;
+  assert.equal(d.requests, 3); assert.equal(d.ok, 0); assert.deepEqual(d.httpErrors, { 503: 3 });
+  assert.equal(d.skipped, 2); assert.equal(d.reads, 1); assert.equal(d.failedReads, 1);
+  assert.equal(sent.length, 0);
+});
+
 test('metadata API body timeout still returns successful on-chain metadata', async () => {
   const token = '0x' + 'ab'.repeat(20);
   const result = await __testables.resolveFactoryPoolTokenMetadata([token], {

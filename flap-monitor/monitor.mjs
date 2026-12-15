@@ -818,6 +818,7 @@ function recordFail(domain, statusCode) {
   b.lastFail = Date.now();
   domainBackoff.set(domain, b);
   log(`[退避] ${domain} → ${(b.delayMs / 1000).toFixed(0)}s`);
+  return b.lastFail + b.delayMs;
 }
 
 function recordSuccess(domain) {
@@ -2315,29 +2316,36 @@ function buildCardBriefing(url, assetStats, textChangeCount, i18nChangeCount, i1
 const appendHistory = createHistoryLog(join(__dirname, "history.jsonl"), { log });
 
 /* ── HTTP 请求（含反风控 + 5xx 静默重试）── */
-async function fetchSafe(url, opts = {}) {
+async function fetchSafe(url, { onAttempt, ...opts } = {}) {
   const backoffKey = getBackoffKey(url);
-  if (shouldBackoff(backoffKey)) throw new Error(`[退避中] ${backoffKey}`);
+  if (shouldBackoff(backoffKey)) {
+    const { lastFail, delayMs } = domainBackoff.get(backoffKey);
+    throw Object.assign(Error(`[退避中] ${backoffKey}`), { code: 'HTTP_BACKOFF', retryAtMs: lastFail + delayMs });
+  }
   const maxRetries = 2;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let received = false;
     try {
       const res = await withDeadline(async signal => {
         const response = await fetchSite(url, { ...opts, signal });
         const body = await response.text();
         return { ok: response.ok, status: response.status, headers: response.headers, url: response.url, text: async () => body };
       }, CONFIG.fetchTimeoutMs, opts.signal, '页面请求或响应体读取超时');
+      received = true;
+      onAttempt?.(res.status);
       if (res.status === 429 || res.status === 403) {
-        recordFail(backoffKey, res.status);
-        throw new Error(`HTTP ${res.status} (风控)`);
+        const retryAtMs = recordFail(backoffKey, res.status);
+        throw Object.assign(Error(`HTTP ${res.status} (风控)`), { retryAtMs });
       }
       if (res.status >= 500) {
         if (attempt < maxRetries) { await sleep(1_000 * (attempt + 1)); continue; }
-        recordFail(backoffKey, res.status);
-        throw new Error(`HTTP ${res.status} (服务端错误，重试${maxRetries}次仍失败)`);
+        const retryAtMs = recordFail(backoffKey, res.status);
+        throw Object.assign(Error(`HTTP ${res.status} (服务端错误，重试${maxRetries}次仍失败)`), { retryAtMs });
       }
-      if (res.ok) recordSuccess(backoffKey);
+      if (res.ok || (onAttempt && res.status === 304)) recordSuccess(backoffKey);
       return res;
     } catch (err) {
+      if (!received) onAttempt?.(0);
       if (['AbortError', 'TimeoutError'].includes(err.name) && !opts.signal?.aborted) {
         if (attempt < maxRetries) { await sleep(1_000 * (attempt + 1)); continue; }
         throw new Error(`请求超时 (重试${maxRetries}次): ${url}`);
@@ -2348,12 +2356,12 @@ async function fetchSafe(url, opts = {}) {
 }
 
 const pageResponseCache = new Map();
-async function fetchPage(url, { fetchFn = fetchSafe, cache = pageResponseCache } = {}) {
+async function fetchPage(url, { fetchFn = fetchSafe, cache = pageResponseCache, onAttempt } = {}) {
   const previous = cache.get(url);
   const headers = browserHeaders();
   if (previous?.etag) headers["If-None-Match"] = previous.etag;
   else if (previous?.lastModified) headers["If-Modified-Since"] = previous.lastModified;
-  const res = await fetchFn(url, { headers });
+  const res = await fetchFn(url, { headers, onAttempt });
   if (res.status === 304) {
     if (!previous) throw new Error("页面返回 304 但无本地缓存");
     return previous.body;
@@ -6865,8 +6873,8 @@ function getMiniAppMonitor() {
   const store = createSnapshotStore(file);
   miniAppMonitor = createMiniAppMonitor({
     initial: existsSync(file) ? readSnapshot(file) : {}, persist: state => store.write(state),
-    fetchText: async url => {
-      if (new URL(url).hostname === 'flap.sh') return fetchPage(url);
+    fetchText: async (url, { onAttempt } = {}) => {
+      if (new URL(url).hostname === 'flap.sh') return fetchPage(url, { onAttempt });
       const response = await fetchSafe(url);
       if (!response.ok) throw Error(`小程序资源 HTTP ${response.status}`);
       return response.text();
