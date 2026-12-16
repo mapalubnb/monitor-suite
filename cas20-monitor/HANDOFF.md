@@ -20,7 +20,20 @@ BSC 主网（chainId 56）只读服务。实现依据为 [BEP-702](https://githu
 
 ## 发布记录
 
-### 2026/12/16 Suite 1.13.0 / CAS20 1.0.0，本地接入，未发布
+### 2026/12/16 Suite 1.13.0 / CAS20 1.0.0，已部署
+
+业务提交 `30a8226`。服务器隔离运行 CAS20 和安装测试 56/56，通过 GitHub main 快进。备份目录 `/root/monitor-suite-backups/cas20-20261216-1.13.0-30a8226/` 保留发布前源码、配置、PM2 保存文件、管理命令及切换节点前的 CAS20 快照。未重启 Flap、Four.meme 和机器人，根 .env 比对一致。
+
+17:47:34 主网订阅成功。默认备用节点查询历史日志返回 HTTP 403，服务保留 139658047–139659842 缺口。Pocket 与 FastNode 的同高度区块哈希一致，另查两块 WBNB 存款日志均为 15 条且首笔交易相同。仅停 CAS20 备份快照，调整 PM2 节点列表后于 17:51:05 恢复订阅，17:51:23 已补齐，17:51:40 实时游标推进至 139660433，待发 0。17:51:43 两类发行开关及策略注册表均关闭，管理员尚未设置。未观测真实新币，真实投递时延待后续观察。
+
+当前 CAS20 参数已随 PM2 保存，常规重启保留。若删除进程重建或重新运行 install.sh，须先保留快照并在根配置指定下列节点列表，避免退回曾拒绝历史查询的默认备用节点。起点仅首次无快照时生效。
+
+```env
+CAS20_RPC_URLS=https://bsc.api.pocket.network,https://public-bsc-mainnet.fastnode.io,https://bsc-rpc.publicnode.com
+CAS20_START_BLOCK=139658047
+```
+
+### 本地接入与验证
 
 新增 events.mjs、transport.mjs、scanner.mjs、monitor.mjs、monitor.test.mjs 和本记录。更新根 package.json、.env.example、install.sh、README.md 和 docs/PROJECT_STATE.md。没有新增依赖、修改现有监控进程或迁移状态。
 
