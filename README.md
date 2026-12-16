@@ -2,7 +2,7 @@
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.13.0、Four.meme 1.5.59、Flap 1.10.73、CAS20 1.0.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.13.1、Four.meme 1.5.59、Flap 1.10.73、CAS20 1.0.1。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -46,7 +46,7 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以�
 ## 通知与运行方式
 
 - **飞书卡片**：展示变化内容和相关链接，长内容自动分片，完整差异可下载。
-- **启动通知**：Four.meme 与 Flap 启动后各发送单张卡片，后台更新首轮检查进度和异常数量；发送或更新失败会自动重试。Flap 日志记录启动卡片的发送结果，便于排查漏发。CAS20 只发事件和重组更正，运行进度见 `mon-status`。
+- **启动通知**：三个监控进程各自发送一张卡片，后台更新首轮检查结果。CAS20 展示订阅、管理员、两类发行开关、策略注册表和历史补查状态，日志记录发送与更新结果。
 - Flap Safe 可对新提案独立异步分析。机器人按需回答问题，普通变更不生成 AI 摘要。
 - **实时与轮询结合**：链上模块使用 WSS 触发及 HTTP 兜底；页面、API、GitHub 和 Safe 服务按各自频率查询。
 - **Four.meme 与 Flap 故障恢复**：实时扫描与历史补扫分别保存进度，实时扫描落后超过 2000 块时，保存未扫描区间并恢复最近 20 块扫描，旧积压进入补扫队列；失败退避并重试待发送通知。金库注册同样将实时与历史扫描分离；历史节点不可用时按区块范围保留缺口并退避，不阻塞实时扫描。状态命令分别显示实时延迟、连接状态和历史补扫异常。Factory 启动回扫限制在近期 5000 块内，较早区间由持续补扫处理。
@@ -156,13 +156,15 @@ pm2 status
 | --- | --- |
 | `mon-status` / `mon-log [N]` | 查看本项目状态或分进程日志 |
 | `mon-restart` | 重启本项目的四个进程 |
+| `cas-status` / `cas-log [N]` | 服务器终端查看 CAS20 进程、订阅及队列状态或最近日志，默认 80 行 |
+| `cas-restart` / `cas-stop` | 服务器终端单独重启或停止 CAS20，保留 PM2 节点设置及扫描进度 |
 | `node cas20-monitor/monitor.mjs --status` | 在项目根目录读取 CAS20 最近成功高度、历史缺口、待首次铸造数及待发数 |
 | `fm-status` / `fm-log [N]` | 查看 Four.meme 状态或日志 |
 | `fm-check` / `fl-check` | 唤醒对应常驻进程。服务器上的 `fl-check-manual` 和 `node flap-monitor/monitor.mjs check` 均复用 `fl-check`，服务离线时返回失败 |
 | `fl-status` / `fl-log [N]` | 查看 Flap 状态、扫描进度或日志 |
 | `bot-status` / `bot-log [N]` | 查看机器人状态或日志 |
 
-飞书支持 `help`、`history [N]`、`ai <问题>`、`mon-help`、上述查询与检查命令，以及 `fm/fl/bot/mon` 各自的 `-restart` 和 `-stop`。日志行数限定为 1–1000，附件只含本次输出。任意 Shell 与聊天切换模型入口已移除。
+飞书支持 `help`、`history [N]`、`ai <问题>`、`mon-help`、`fm/fl/bot/mon` 的状态、日志、重启与停止命令，以及 `fm-check` 和 `fl-check`。CAS20 独立命令仅在服务器终端使用。日志行数限定为 1–1000，附件只含本次输出。任意 Shell 与聊天切换模型入口已移除。
 
 白名单用户可在飞书中使用 `route list` 查看待确认的 Four.meme 路由，使用 `route add <完整URL>` 加入监控，或用 `route ignore <完整URL>` 忽略。
 
@@ -176,6 +178,6 @@ npm run check
 npm test
 ```
 
-Four.meme 与 Flap 的启动卡片标明实际进程启动时间和 PID，在启动后 5 分钟内重试并更新首轮检查进度，过期后不再补发或更新。
+启动卡片标明本次进程启动时间和 PID，在启动后 5 分钟内重试并更新首轮检查进度，过期后不再补发或更新。
 
 Safe API Key 逐个录入：在服务器 SSH 终端执行 `sudo fl-safe-api`，粘贴一个 Key 后按回车，再输入下一个；最后直接按空回车保存退出并自动重启 Flap。输入隐藏，已有 Key 保留并自动去重；`Ctrl+C` 取消且不保存。

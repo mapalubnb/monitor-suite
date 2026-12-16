@@ -878,6 +878,33 @@ else
 fi
 EOF
 
+cat > "$BIN_DIR/cas-status" << 'EOF'
+#!/bin/sh
+echo "CAS20｜BSC Mainnet"
+pm2 jlist 2>/dev/null | _pm2-proc-info cas20-monitor
+exec node /root/monitor-suite/cas20-monitor/monitor.mjs --status
+EOF
+
+cat > "$BIN_DIR/cas-log" << 'EOF'
+#!/bin/sh
+LINES=${1:-80}
+case "$LINES" in
+  [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|1000) ;;
+  *) echo "用法：cas-log [1-1000]" >&2; exit 2 ;;
+esac
+pm2 logs cas20-monitor --lines "$LINES" --nostream 2>&1 | tac | _monitor-format
+EOF
+
+cat > "$BIN_DIR/cas-restart" << 'EOF'
+#!/bin/sh
+exec pm2 restart cas20-monitor
+EOF
+
+cat > "$BIN_DIR/cas-stop" << 'EOF'
+#!/bin/sh
+exec pm2 stop cas20-monitor
+EOF
+
 cat > "$BIN_DIR/fl-log" << 'EOF'
 #!/bin/sh
 LINES=${1:-80}
@@ -1298,6 +1325,12 @@ cat << 'INNER'
   fl-check            SIGUSR1 触发检测
   fl-check-manual     fl-check 兼容别名
 
+── CAS20 (cas-*，服务器终端) ───────────────────────
+  cas-status          进程、最近扫描、订阅和队列状态
+  cas-log [N]         日志（默认 80 行，1–1000 行，倒序）
+  cas-restart         单独重启 CAS20
+  cas-stop            单独停止 CAS20
+
 ── feishu-bot (bot-*) ───────────────────────────────
   bot-status          进程 + 端口状态
   bot-log [N]         日志（默认 80 行, 倒序）
@@ -1313,7 +1346,7 @@ INNER
 HELPEOF
 
 # 给所有命令加执行权限
-chmod +x "$BIN_DIR"/fm-* "$BIN_DIR"/fl-* "$BIN_DIR"/bot-* "$BIN_DIR"/mon-*
+chmod +x "$BIN_DIR"/fm-* "$BIN_DIR"/fl-* "$BIN_DIR"/bot-* "$BIN_DIR"/mon-* "$BIN_DIR"/cas-{status,log,restart,stop}
 
 # 清理旧版 alias 文件（如果存在）
 rm -f /etc/profile.d/monitor-aliases.sh

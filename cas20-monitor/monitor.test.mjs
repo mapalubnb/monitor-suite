@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { buildCardJson, sendCard } from '../shared/feishu-client.mjs';
 import { createScanner } from './scanner.mjs';
+import { createCasStartup, readRegistry, startupCard } from './startup.mjs';
 import { subscribe, endpoints, createReader } from './transport.mjs';
 import { ADMIN, OPEN, CLOSED, FEATURES, CREATED, REGISTRY, FACTORY, FILTER, ZERO,
   TRANSFER, decode, hex, quantity, selector } from './events.mjs';
@@ -284,6 +285,100 @@ test('安装和管理命令覆盖独立服务与复制路径', () => {
   assert.match(script, /for source in cas20-monitor\/\*\.mjs/);
   assert.match(script, /pm2 start "\$CAS20_DIR\/monitor.mjs" --name cas20-monitor/);
   for (const action of ['stop', 'restart']) assert.match(script, new RegExp('pm2 ' + action + ' .*cas20-monitor'));
+});
+
+test('启动检查固定同一高度，区分管理员、两类发行与未知状态', async () => {
+  const calls = [];
+  const result = await readRegistry(async (method, [arg, at], validate) => {
+    calls.push(arg.data);
+    assert.equal(method, 'eth_call');
+    assert.equal(arg.to, REGISTRY);
+    assert.equal(at, hex(H));
+    if (arg.data === selector('admin()')) return validate(topic(from));
+    if (arg.data.endsWith(features[0].slice(2))) return validate(topic(1));
+    if (arg.data.endsWith(features[1].slice(2))) return validate(ZERO);
+    return validate(topic(2));
+  }, H);
+  assert.equal(calls.length, 4);
+  const card = startupCard({ connected: false, scan: true, registry: result, gaps: 1 });
+  assert.equal(card.template, 'orange');
+  assert.ok(card.content.includes(from));
+  assert.match(card.content, /Asset .*已开启/);
+  assert.match(card.content, /Stablecoin .*未开启/);
+  assert.match(card.content, /策略注册表.*未核实/);
+  assert.match(card.content, /HTTP 兜底/);
+  assert.match(card.content, /剩余 1 个区间/);
+  assert.doesNotMatch(card.content, /\*\*/);
+});
+
+test('每次启动仅创建一张卡，首轮成功后原位更新，后续扫描不重复读开关', async () => {
+  const sent = [], patched = [], logs = [];
+  let calls = 0, done;
+  const updated = new Promise(resolve => { done = resolve; });
+  const startup = createCasStartup({
+    chatId: 'oc_test', log: line => logs.push(line),
+    read: async (_, params, validate) => { calls++; return validate(ZERO); },
+    sendCard: async (...args) => { sent.push(args); return 'om_once'; },
+    patchCard: async (...args) => { patched.push(args); done(); },
+  });
+  let timer;
+  try {
+    await startup.start();
+    assert.equal(sent[0][0], 'CAS20 监控已启动');
+    assert.match(sent[0][1], /本次进程启动.*PID/);
+    assert.equal(sent[0][3].chatId, 'oc_test');
+    assert.ok(sent[0][3].deliveryId && sent[0][3].expiresAt > Date.now());
+    startup.subscription(true);
+    await startup.scan(true, { through: H, gaps: [] });
+    await Promise.race([updated, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('卡片未更新')), 4000);
+    })]);
+    await startup.scan(true, { through: H + 1, gaps: [] });
+    assert.equal(calls, 4);
+    assert.equal(sent.length, 1);
+    assert.equal(patched.length, 1);
+    const [id, title, content, template] = patched[0];
+    assert.equal(id, 'om_once');
+    assert.equal(template, 'green');
+    for (const part of ['已连接', '尚未设置', '已完成', '首次铸造', '新代币创建', 'cas-status', '1.0.1']) {
+      assert.ok(content.includes(part));
+    }
+    assert.equal(content.match(/未开启/g).length, 3);
+    assert.doesNotMatch(buildCardJson(title, content, template), /\*\*/);
+    assert.ok(logs.some(x => x.includes('已更新 om_once')));
+  } finally { clearTimeout(timer); startup.stop(); }
+});
+
+test('首轮失败不读旧快照，部分读取失败退避，停机或超过五分钟后不再读', async () => {
+  let calls = 0, time = 1000;
+  const startup = createCasStartup({ now: () => time, log() {},
+    read: async (_, params, validate) => { if (++calls === 1) throw Error('offline'); return validate(ZERO); } });
+  const state = { through: H, gaps: [] };
+  try {
+    await startup.scan(false, state);
+    assert.equal(calls, 0);
+    await startup.scan(true, state);
+    await startup.scan(true, state);
+    assert.equal(calls, 4);
+    time += 30_001;
+    await startup.scan(true, state);
+    assert.equal(calls, 8);
+    time += 300_000;
+    await startup.scan(true, state);
+    assert.equal(calls, 8);
+  } finally { startup.stop(); }
+  const stopped = createCasStartup({ read: () => { calls++; }, log() {} });
+  stopped.stop();
+  await stopped.scan(true, state);
+  assert.equal(calls, 8);
+});
+
+test('状态快照保留最近一次扫描的订阅状态', async () => {
+  const f = fixture();
+  await f.s.live(true);
+  assert.equal(f.disk.subscribed, true);
+  await f.s.live(false);
+  assert.equal(f.disk.subscribed, false);
 });
 
 test('恢复跳转后实时请求失败，历史先追完也不会二次入队', async () => {

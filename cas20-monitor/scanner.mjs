@@ -135,7 +135,7 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       if (e.block < state.next - OVERLAP && !state.gaps.some(g => e.block >= g.from && e.block <= g.to)) delete state.recent[id];
     }
   }
-  async function live() {
+  async function live(subscribed) {
     const tip = await head();
     if (!state.next) {
       const first = startBlock ?? tip - OVERLAP + 1;
@@ -163,6 +163,7 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       state.next = tip + 1;
       if (state.through !== tip) state.advancedAt = now();
       state.through = tip;
+      if (typeof subscribed === 'boolean') state.subscribed = subscribed;
       state.checkedAt = now();
       prune();
     });

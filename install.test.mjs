@@ -117,6 +117,20 @@ test("PM2 status parser accepts ANSI-prefixed JSON", () => {
   assert.doesNotMatch(result.stdout, /解析失败|●|○/);
 });
 
+test('CAS20 四个管理命令只作用于独立进程，重启保留原 PM2 配置', () => {
+  const help = extractHeredoc('mon-help', 'HELPEOF');
+  for (const name of ['cas-status','cas-log','cas-restart','cas-stop']) {
+    const script = extractHeredoc(name);
+    assert.ok(help.includes(name));
+    assert.match(script, /cas20-monitor/);
+    assert.doesNotMatch(script, /flap-monitor|fourmeme-monitor|feishu-bot|--update-env/);
+  }
+  assert.match(extractHeredoc('cas-status'), /monitor\.mjs --status/);
+  assert.match(extractHeredoc('cas-log'), /pm2 logs cas20-monitor --lines "\$LINES" --nostream/);
+  assert.match(extractHeredoc('cas-restart'), /exec pm2 restart cas20-monitor\s*$/);
+  assert.match(extractHeredoc('cas-stop'), /exec pm2 stop cas20-monitor\s*$/);
+});
+
 test("other status commands retain their existing plain layout", () => {
   for (const name of ["bot-status", "mon-status"]) {
     const source = extractHeredoc(name);

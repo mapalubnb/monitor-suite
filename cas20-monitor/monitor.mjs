@@ -5,14 +5,15 @@ import { createSnapshotStore } from '../shared/snapshot-store.cjs';
 import { formatBeijingTime } from '../shared/display-format.cjs';
 import { createReader, endpoints, HTTP, WS, subscribe } from './transport.mjs';
 import { createScanner } from './scanner.mjs';
-import { FEATURES, REGISTRY, selector, isHash, requireValid, hex } from './events.mjs';
+import { createCasStartup, readRegistry, VERSION } from './startup.mjs';
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const file = join(dir, 'snapshot.json');
 const store = createSnapshotStore(file);
 const log = text => console.log('[' + formatBeijingTime() + '] CAS20 ' + text);
 function summary(s) {
-  return '实时已查至 ' + (s.through ?? '未知') + '｜最近成功 ' + formatBeijingTime(s.checkedAt)
+  return 'v' + VERSION + '｜实时已查至 ' + (s.through ?? '未知') + '｜最近成功 ' + formatBeijingTime(s.checkedAt)
+    + (typeof s.subscribed === 'boolean' ? '｜上次扫描时 ' + (s.subscribed ? 'WSS 在线' : 'HTTP 兜底') : '')
     + '｜补查区间 ' + (s.gaps?.length ?? 0) + '｜待首次铸造 ' + Object.keys(s.watches || {}).length
     + '｜待发 ' + (s._notificationOutbox?.length ?? 0);
 }
@@ -22,21 +23,15 @@ async function probe() {
   const scanner = createScanner({ read, persist() {}, deliver() { throw Error('只读模式'); } });
   await scanner.live();
   log(summary(scanner.state));
-  const at = hex(scanner.state.next - 1);
-  for (const [feature, name] of FEATURES) {
-    const data = selector('isActivated(bytes32)') + feature.slice(2);
-    const enabled = await read('eth_call', [{ to: REGISTRY, data }, at], result => {
-      requireValid(isHash(result) && BigInt(result) <= 1n);
-      return BigInt(result) === 1n;
-    });
-    log(name + (enabled ? '已开启' : '未开启'));
-  }
+  const result = await readRegistry(read, scanner.state.through);
+  for (const { label, value } of result.rows) log(label + '：' + value);
+  if (result.failed) process.exitCode = 1;
 }
 
 async function run() {
   // Only the service loads the shared credentials. The probe and offline
   // status command never initialize the Feishu client or modify state.
-  const { sendCard } = await import('../shared/feishu-client.mjs');
+  const { sendCard, patchCard } = await import('../shared/feishu-client.mjs');
   const urls = endpoints(process.env.CAS20_WS_URLS || WS, 'wss:');
   const read = createReader({ urls: endpoints(process.env.CAS20_RPC_URLS || HTTP, 'https:'),
     directory: join(dir, '..', '.rpc-cooldowns') });
@@ -50,6 +45,7 @@ async function run() {
     },
     onError: () => log('飞书投递失败，已保留待发卡片'),
   });
+  const startup = createCasStartup({ read, sendCard, patchCard, chatId: process.env.CAS20_CHAT_ID, log });
   let stopped = false, online = false, timer, scanning = false, again = false;
   let catchingUp = false, failures = 0, processing = false;
   const hints = new Map();
@@ -60,7 +56,7 @@ async function run() {
     scanning = true;
     clearTimeout(timer);
     try {
-      await scanner.live();
+      await scanner.live(online);
       if (failures) log('实时扫描恢复');
       failures = 0;
     } catch (err) {
@@ -68,6 +64,7 @@ async function run() {
     } finally {
       scanning = false;
       void flush();
+      void startup.scan(failures === 0, scanner.state).catch(() => log('启动状态核验异常'));
       const pause = failures ? Math.min(30_000, 1000 * 2 ** Math.min(failures, 5)) : online ? 15_000 : 4000;
       if (!stopped) timer = setTimeout(live, again ? 250 : pause);
       again = false;
@@ -86,6 +83,7 @@ async function run() {
   }
   const close = subscribe({ urls, status(connected) {
     online = connected;
+    startup.subscription(connected);
     log(online ? 'BSC 主网事件订阅就绪' : '订阅断线，切换 HTTP 补查');
     void live();
   }, hint(item) {
@@ -112,6 +110,7 @@ async function run() {
   const heartbeat = setInterval(() => log((online ? 'WSS 在线｜' : 'HTTP 兜底｜') + summary(scanner.state)), 300_000);
   function stop() {
     stopped = true;
+    startup.stop();
     clearInterval(heartbeat);
     clearInterval(background);
     clearTimeout(timer);
@@ -119,6 +118,7 @@ async function run() {
   }
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
+  void startup.start();
   void flush();
   void live();
 }
