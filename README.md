@@ -1,8 +1,8 @@
 # Monitor Suite 📡
 
-Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控。由两个独立监控进程和一个飞书机器人组成。
+Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.12.131、Four.meme 1.5.59、Flap 1.10.73。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.13.0、Four.meme 1.5.59、Flap 1.10.73、CAS20 1.0.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -37,21 +37,27 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控。由�
 
 提前信号用于发现准备动作。**采购、包装或加池不代表底池已经开放，Safe 提案也不保证执行。** 监控只读，不签名或发送链上交易；未公开的 Safe 提案无法提前获取。详细范围见 [Flap 监控说明](flap-monitor/MONITORING.md)。
 
+### CAS20
+
+独立进程 `cas20-monitor` 订阅 BSC 主网官方工厂和激活管理合约。管理员变更、资产代币发行、稳定币发行、策略注册表的开关变化及新币创建均触发飞书提醒。创建卡片显示交易发起人、初始管理员授权、精度及创建交易结束时的供应量。交易发起人可能是中间人，创建成功不代表已开放交易或获得币安背书。
+
+创建交易中的首次正数铸造随创建卡片展示。尚未铸造的代币单独补查，首次正数铸造后停止追踪。普通转账不提醒。详细范围、配置和单独启用步骤见 [CAS20 监控说明](cas20-monitor/HANDOFF.md)。
+
 ## 通知与运行方式
 
 - **飞书卡片**：展示变化内容和相关链接，长内容自动分片，完整差异可下载。
-- **启动通知**：进程启动后独立发送单张卡片，后台更新首轮检查进度和异常数量；发送或更新失败会自动重试。Flap 日志记录启动卡片的发送结果，便于排查漏发。详细运行状态使用 `fm-status` 或 `fl-status` 查看。
+- **启动通知**：Four.meme 与 Flap 启动后各发送单张卡片，后台更新首轮检查进度和异常数量；发送或更新失败会自动重试。Flap 日志记录启动卡片的发送结果，便于排查漏发。CAS20 只发事件和重组更正，运行进度见 `mon-status`。
 - Flap Safe 可对新提案独立异步分析。机器人按需回答问题，普通变更不生成 AI 摘要。
 - **实时与轮询结合**：链上模块使用 WSS 触发及 HTTP 兜底；页面、API、GitHub 和 Safe 服务按各自频率查询。
-- **故障恢复**：实时扫描与历史补扫分别保存进度，实时扫描落后超过 2000 块时，保存未扫描区间并恢复最近 20 块扫描，旧积压进入补扫队列；失败退避并重试待发送通知。金库注册同样将实时与历史扫描分离；历史节点不可用时按区块范围保留缺口并退避，不阻塞实时扫描。状态命令分别显示实时延迟、连接状态和历史补扫异常。Factory 启动回扫限制在近期 5000 块内，较早区间由持续补扫处理。
+- **Four.meme 与 Flap 故障恢复**：实时扫描与历史补扫分别保存进度，实时扫描落后超过 2000 块时，保存未扫描区间并恢复最近 20 块扫描，旧积压进入补扫队列；失败退避并重试待发送通知。金库注册同样将实时与历史扫描分离；历史节点不可用时按区块范围保留缺口并退避，不阻塞实时扫描。状态命令分别显示实时延迟、连接状态和历史补扫异常。Factory 启动回扫限制在近期 5000 块内，较早区间由持续补扫处理。
 - 飞书白名单用户可查看状态和历史、管理路由、下载差异，或执行下方列出的项目命令。
 - 纯公共池的同资产、同池、同方向重复活动最多按 5 分钟聚合。首条、建池、换向、新池、失败恢复仍按原投递规则处理。关联钱包提醒优先。聚合不会改变链上扫描周期。
 
-默认情况下，Four.meme 高频配置模块每 2 秒检查，前端每 7 秒、API 每 10 秒；Flap 页面与 Factory 实时轮询为 1 秒。具体间隔、RPC、监听地址和功能开关见 [.env.example](.env.example)，实际延迟受确认块、网络和服务限流影响。
+默认情况下，Four.meme 高频配置模块每 2 秒检查，前端每 7 秒、API 每 10 秒；Flap 页面与 Factory 实时轮询为 1 秒。具体间隔、RPC、监听地址和功能开关见 [.env.example](.env.example)，实际延迟受确认块、网络和服务限流影响。CAS20 使用事件订阅，正常时每 15 秒执行 HTTP 兜底，WSS 断开时改为每 4 秒一次，查询失败时退避。
 
 ## 安装与配置
 
-适用环境：Ubuntu 24.04、Node.js 20+。安装脚本负责安装 Node.js、PM2 和依赖，并启动 `fourmeme-monitor`、`flap-monitor`、`feishu-bot` 三个进程。
+适用环境：Ubuntu 24.04、Node.js 20+。安装脚本负责安装 Node.js、PM2 和依赖，并启动 `fourmeme-monitor`、`flap-monitor`、`cas20-monitor`、`feishu-bot` 四个进程。
 
 ```bash
 cd /root
@@ -80,6 +86,8 @@ FEISHU_CHAT_ID=oc_xxxxxxxxxxxx
 | `GITHUB_TOKEN` | GitHub 高频 GraphQL 监控必填；部署前核验权限与实际额度 |
 | `DOUBAO_API_KEY` / `DEEPSEEK_API_KEY` / `QWEN_API_KEY` / `OPENAI_API_KEY` | 机器人问答按所选模型配置，在服务器用 `mon-ai` 管理 |
 | `FLAP_SAFE_AI_ENABLED` / `FLAP_SAFE_AI_DEEPSEEK_API_KEY` | Flap Safe 提案分析使用独立开关和凭证 |
+| `CAS20_RPC_URLS` / `CAS20_WS_URLS` | CAS20 独立 HTTPS 和 WSS 节点列表。默认公共节点，仍受跨进程 RPC 预算约束 |
+| `CAS20_CHAT_ID` / `CAS20_START_BLOCK` | 目标群默认沿用主群。首次启动默认覆盖最近 48 块，可指定更早的起始块，已保存的进度优先 |
 
 完整配置和每项说明见 [.env.example](.env.example)。保留 `.env` 和运行状态文件，不要提交凭证或删除用于恢复进度的快照。
 
@@ -147,7 +155,8 @@ pm2 status
 | 命令 | 用途 |
 | --- | --- |
 | `mon-status` / `mon-log [N]` | 查看本项目状态或分进程日志 |
-| `mon-restart` | 重启本项目的三个进程 |
+| `mon-restart` | 重启本项目的四个进程 |
+| `node cas20-monitor/monitor.mjs --status` | 在项目根目录读取 CAS20 最近成功高度、历史缺口、待首次铸造数及待发数 |
 | `fm-status` / `fm-log [N]` | 查看 Four.meme 状态或日志 |
 | `fm-check` / `fl-check` | 唤醒对应常驻进程。服务器上的 `fl-check-manual` 和 `node flap-monitor/monitor.mjs check` 均复用 `fl-check`，服务离线时返回失败 |
 | `fl-status` / `fl-log [N]` | 查看 Flap 状态、扫描进度或日志 |
@@ -167,6 +176,6 @@ npm run check
 npm test
 ```
 
-启动卡片标明实际进程启动时间和 PID，在启动后 5 分钟内重试并更新首轮检查进度，过期后不再补发或更新。
+Four.meme 与 Flap 的启动卡片标明实际进程启动时间和 PID，在启动后 5 分钟内重试并更新首轮检查进度，过期后不再补发或更新。
 
 Safe API Key 逐个录入：在服务器 SSH 终端执行 `sudo fl-safe-api`，粘贴一个 Key 后按回车，再输入下一个；最后直接按空回车保存退出并自动重启 Flap。输入隐藏，已有 Key 保留并自动去重；`Ctrl+C` 取消且不保存。

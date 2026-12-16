@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# install.sh — 一键部署 fourmeme-monitor + flap-monitor
+# install.sh — 一键部署 fourmeme-monitor + flap-monitor + cas20-monitor
 # 适用于 Ubuntu 24.04 (LTS) x64 / DigitalOcean
 # 用法: sudo bash install.sh
 # ============================================================
@@ -8,6 +8,7 @@
 set -euo pipefail
 
 SUITE_DIR="/root/monitor-suite"
+CAS20_DIR="$SUITE_DIR/cas20-monitor"
 CURRENT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # 如果从源码目录运行，PM2 直接从源码子目录启动（不复制到外面）
@@ -179,6 +180,15 @@ if [ "$(cd flap-monitor && pwd)" != "$(cd "$FLAP_DIR" 2>/dev/null && pwd)" ]; th
 fi
 cd "$FLAP_DIR" && npm install --omit=dev && cd - >/dev/null
 
+# CAS20 uses only the shared root dependencies and its own snapshot.
+mkdir -p "$CAS20_DIR"
+if [ "$CURRENT_DIR" != "$SUITE_DIR" ]; then
+  for source in cas20-monitor/*.mjs; do
+    case "$source" in *.test.mjs) continue ;; esac
+    cp "$source" "$CAS20_DIR/"
+  done
+fi
+
 pm2 delete fourmeme-monitor 2>/dev/null || true
 # 创建 .env 文件（如不存在）供快捷命令写入配置
 touch "$FOURMEME_DIR/.env"
@@ -196,6 +206,10 @@ pm2 delete flap-monitor 2>/dev/null || true
 pm2 start "$FLAP_DIR/monitor.mjs" --name flap-monitor --log-date-format "YYYY/M/D HH:mm:ss.SSS" --kill-timeout 60000
 
 echo "  flap-monitor ✓"
+
+pm2 delete cas20-monitor 2>/dev/null || true
+pm2 start "$CAS20_DIR/monitor.mjs" --name cas20-monitor --log-date-format "YYYY/M/D HH:mm:ss.SSS" --kill-timeout 60000 --restart-delay 5000
+echo "  cas20-monitor ✓"
 
 # pm2 持久化 + 开机自启
 pm2 save
@@ -983,6 +997,7 @@ pm2 jlist 2>/dev/null | node -e "
       const services=[
         {name:'fourmeme-monitor', label:'Four.meme 监控', desc:'OpenFour + 多模块全面监控'},
         {name:'flap-monitor',     label:'Flap.sh 监控',   desc:'页面/metadata/合约完整性监控'},
+        {name:'cas20-monitor',    label:'CAS20 监控',     desc:'发行开关与新代币'},
         {name:'feishu-bot',       label:'飞书交互机器人',   desc:'WebSocket 长连接'},
       ];
       for(const svc of services){
@@ -1068,6 +1083,7 @@ else
 fi
 echo ""
 # 磁盘和日志
+node /root/monitor-suite/cas20-monitor/monitor.mjs --status || echo 'CAS20 快照读取失败'
 echo "04｜磁盘占用"
 FM_DIR="/root/monitor-suite/fourmeme-monitor"
 [ -d "$FM_DIR" ] || FM_DIR="/root/fourmeme-monitor"
@@ -1088,7 +1104,7 @@ LINES=${1:-80}
 echo "====== 项目日志 (每个进程最近 ${LINES} 行, 倒序) ======"
 echo "时间: $(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')"
 echo "========================================="
-for service in fourmeme-monitor flap-monitor feishu-bot; do
+for service in fourmeme-monitor flap-monitor feishu-bot cas20-monitor; do
   pm2 logs "$service" --lines "$LINES" --nostream 2>&1 | tac | _monitor-format
 done
 EOF
@@ -1097,19 +1113,20 @@ cat > "$BIN_DIR/mon-restart" << 'EOF'
 #!/bin/sh
 echo "====== 重启全部进程 ======"
 echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 正在重启所有监控进程..."
-pm2 restart fourmeme-monitor flap-monitor feishu-bot || exit 1
+pm2 restart fourmeme-monitor flap-monitor feishu-bot cas20-monitor || exit 1
 echo ""
 echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 重启完成"
 echo ""
 pm2 jlist 2>/dev/null | _pm2-proc-info fourmeme-monitor --brief
 pm2 jlist 2>/dev/null | _pm2-proc-info flap-monitor --brief
 pm2 jlist 2>/dev/null | _pm2-proc-info feishu-bot --brief
+pm2 jlist 2>/dev/null | _pm2-proc-info cas20-monitor --brief
 echo "========================================="
 EOF
 
 cat > "$BIN_DIR/mon-stop" << 'EOF'
 #!/bin/sh
-pm2 stop fourmeme-monitor flap-monitor feishu-bot || exit 1
+pm2 stop fourmeme-monitor flap-monitor feishu-bot cas20-monitor || exit 1
 echo "[$(TZ=Asia/Shanghai date '+%Y/%-m/%-d %H:%M:%S.%3N')] 全部进程已停止"
 EOF
 
