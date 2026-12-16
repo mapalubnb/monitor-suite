@@ -4,11 +4,11 @@
 
 保留各模块正常周期、监控名单和通知开关。独立地址遇到日志裁剪时可走整块回执，合约四类检查分别调度，CAS20 首铸核验按币重试。Four.meme 服务器错误按接口路径退避，429 遵守主机冷却。可选 FOURMEME_ADDRESS_RPC_URLS 追加支持钱包主题的 HTTPS 节点，节点需支持 BSC 主网、批量日志及回执。区块池需支持 eth_getBlockReceipts 才能使用整块恢复。供应商共用同一额度时用 RPC_PROVIDER_LIMITS 的 group 显式归组。新增专用节点需要先核对能力与配额。
 
-fm-status、fl-status 展示本地等待与暂拒、进程 CPU、调度及耗时分位数，cas-status 显示进度及重试数。各服务目录 runtime-health-0~7.jsonl 每分钟最多一条，按北京时间轮换，保留约一周。耗时为进程内最近最多 240 个样本，单位毫秒。任务耗时、链上发现延迟及飞书接口确认分开统计，不能用耗时推断卡片已读。详情见[独立地址策略](fourmeme-monitor/ADDRESS_MONITORING.md)及[生产验收](docs/PROJECT_STATE.md)。
+fm-status、fl-status 展示本地等待与暂拒、进程 CPU、调度及耗时分位数，cas-status 显示进度及重试数。Four.meme 复用未变的静态索引，后台补查主动让行单独计数。各服务目录 runtime-health-0~7.jsonl 每分钟最多一条，按北京时间轮换，保留约一周。耗时为进程内最近最多 240 个样本，单位毫秒。任务耗时、链上发现延迟及飞书接口确认分开统计，不能用耗时推断卡片已读。详情见[独立地址策略](fourmeme-monitor/ADDRESS_MONITORING.md)及[生产验收](docs/PROJECT_STATE.md)。
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.14.0、Four.meme 1.5.61、Flap 1.10.74、CAS20 1.0.2。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.14.1、Four.meme 1.5.62、Flap 1.10.74、CAS20 1.0.2。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)

@@ -671,3 +671,16 @@ test('历史补查在实时扫描读块期间提交，不能复活已关闭的�
   assert.equal(f.disk.fourmemeAddresses.cursor,101);
   assert.equal(f.disk.fourmemeAddresses.realtimeGaps.length,0);
 });
+
+test('历史额度让行不记为业务异常，保留断点和下一轮资格', async () => {
+  const f = fixture();
+  await f.monitor.poll();
+  const live = f.store.state.fourmemeAddresses;
+  live.realtimeGaps = [{cursor:90,from:91,to:92,endHash:h(1092),anchors:[{number:90,hash:h(1090)}],catalog:live.catalog}];
+  const monitor = createFourmemeAddressMonitor({ ...f.opts,
+    rpcFactory: () => async () => { throw Object.assign(Error('等待'),{rpcBudget:true}); } });
+  assert.equal(await monitor.backfill(),false);
+  assert.equal(monitor.summary().replayYields,1);
+  assert.equal(monitor.summary().gaps[0].failures,0);
+  assert.equal(await f.monitor.backfill(),true);
+});

@@ -755,7 +755,7 @@ function scheduleRuntimeMetricsWrite() {
         renameSync(tmpFile, CONFIG.runtimeMetricsFile);
         const { addresses: a, rpc, http, performance } = payload;
         recordHealth(__dirname, performance, { cursor: a.cursor, lag: a.lagBlocks, age: a.chainAgeMs,
-          gaps: a.gaps.map(g => g.to - g.cursor), pending: a.pendingNotifications, fallback: a.receiptFallback,
+          gaps: a.gaps.map(g => g.to - g.cursor), pending: a.pendingNotifications, fallback: a.receiptFallback, replayYields: a.replayYields,
           waits: rpc.budgetWaits, rejected: rpc.budgetRejected, throttled: rpc.upstream429,
           skipped: http.counters.skipped, serverErrors: http.counters.serverErrors });
       } catch (err) {
@@ -4225,9 +4225,10 @@ function mergeStaticAssetIndexFromPages(state, pages = {}) {
       const canonical = canonicalStaticAssetPath(path);
       if (!canonical) continue;
       const data = page.assetContents?.[canonical] || page.assetContents?.[path] || {};
-      const summary = buildStaticAssetSummary(canonical, data);
       const prev = index.assets[canonical];
-      if (!prev || prev.contentHash !== summary.contentHash || prev.size !== summary.size) {
+      if (!prev || prev.contentHash !== (data.contentHash || '') || prev.size !== (data.size || 0)) {
+        const summary = buildStaticAssetSummary(canonical, data);
+        summary.strings = [...summary.strings];
         index.assets[canonical] = {
           ...prev,
           ...summary,
@@ -4239,8 +4240,7 @@ function mergeStaticAssetIndexFromPages(state, pages = {}) {
       } else {
         const seenOnPages = mergeGlobalI18nPages(prev.seenOnPages || [], [{ key: canonicalFrontendUrl(page.originalUrl), label: urlLabel(page.originalUrl), url: page.originalUrl }]);
         if (seenOnPages.length !== (prev.seenOnPages || []).length) {
-          prev.seenOnPages = seenOnPages;
-          prev.lastSeenAt = Date.now();
+          index.assets[canonical] = { ...prev, seenOnPages, lastSeenAt: Date.now() };
           if (index.failedAssets?.[canonical]) delete index.failedAssets[canonical];
           changed = true;
         }
@@ -4310,10 +4310,10 @@ async function refreshFrontendStaticIndex(state, pages = {}, assetCache = null) 
   let fetched = 0;
 
   for (let round = 0; round < CONFIG.frontendStaticIndex.maxRounds; round++) {
+    const remaining = CONFIG.frontendStaticIndex.maxAssets - Object.keys(state._frontendStaticIndex?.assets || {}).length;
+    if (remaining <= 0) break;
     const candidates = collectStaticAssetExpansionPaths(state, pages);
     if (candidates.length === 0) break;
-    const remaining = Math.max(0, CONFIG.frontendStaticIndex.maxAssets - Object.keys(state._frontendStaticIndex?.assets || {}).length);
-    if (remaining <= 0) break;
     const selected = candidates.slice(0, remaining);
     const assetMap = new Map(selected.map(path => [path, staticAssetUrl(path)]));
     const contents = await downloadAssetContents(assetMap, assetCache);
@@ -9128,6 +9128,7 @@ function startActorBlockFeed(actorRunner) {
 /* ── 全局状态 ── */
 const monitorStore = createTransactionalOutbox({
   initial: loadSnapshot() || {},
+  immutableFields: new Set(['_frontendStaticIndex']),
   persist: persistMonitorSnapshot,
   deliver: async (payload, deliveryOptions) => {
     const send = (p, options) => deliverNotification({ ...p, cardOpts: { ...p.cardOpts, ...options } });
@@ -9142,6 +9143,7 @@ const monitorStore = createTransactionalOutbox({
       log(`[GitHub 送达] ${payload.github.repo} ${payload.github.kind}｜发现至送达 ${Date.now() - payload.github.detectedAt}ms`);
     }
     if (id && payload.fourmemeSafe) log(`[Four.meme Safe 送达] 发现至送达 ${Date.now() - payload.fourmemeSafe.detectedAt}ms`);
+    if (id && payload.fourmemeAddress) timingSample('address.delivery', Date.now() - payload.fourmemeAddress.detectedAt);
     if (id && payload.fourmemeAddress) log(`[Four.meme 地址 送达] ${payload.fourmemeAddress.txHash || '状态通知'}｜发现至送达 ${Date.now() - payload.fourmemeAddress.detectedAt}ms`);
     return id;
   },
@@ -9823,8 +9825,16 @@ async function runFrontendCheck() {
   for (const page of pendingRoutePages) {
     if (page?.originalUrl) confirmationPages[urlToKey(page.originalUrl)] = page;
   }
-  const staticIndexResult = await refreshFrontendStaticIndex(snapshot, confirmationPages);
-  if (staticIndexResult.changed) snapshotDirty = true;
+  // Only replace the index when a record changed. All existing records are
+  // immutable, including string lists used by the evidence search.
+  const previousIndex = snapshot._frontendStaticIndex;
+  const indexDraft = { _frontendStaticIndex: { ...previousIndex, assets: { ...previousIndex?.assets },
+    failedAssets: { ...previousIndex?.failedAssets } } };
+  const staticIndexResult = await refreshFrontendStaticIndex(indexDraft, confirmationPages);
+  if (staticIndexResult.changed) {
+    snapshot._frontendStaticIndex = indexDraft._frontendStaticIndex;
+    snapshotDirty = true;
+  }
   const globalI18nConfirm = Date.now() - (snapshot._globalI18nConfirmAt || 0) >= 30_000
     ? await confirmGlobalI18nResourceWatchesAsync(snapshot, confirmationPages, { maxItems: 4 })
     : { notifications: [], changed: false };
@@ -10083,13 +10093,7 @@ if (fourmemeSafeConfig.enabled) modules.push(createModuleRunner("safe", async ()
 }, fourmemeSafeConfig.intervalMs, false, { interval: fourmemeSafeMonitor.interval }));
 const addressRunner = fourmemeAddressConfig.enabled ? createModuleRunner('addresses', fourmemeAddressMonitor.poll, 1000, false) : null;
 if (addressRunner) modules.push(addressRunner,
-  createModuleRunner('addressHistory', async () => {
-    try { return await fourmemeAddressMonitor.backfill(); }
-    catch (error) {
-      log('[地址历史补查] 保留断点 ' + error.message);
-      throw error;
-    }
-  }, 10_000, false));
+  createModuleRunner('addressHistory', fourmemeAddressMonitor.backfill, 10_000, false));
 
 function calculateNextModuleDueAt(nextDueAt, intervalMs, now = Date.now()) {
   let next = nextDueAt + intervalMs;

@@ -4,7 +4,7 @@ import { withAbortSignal } from './request-deadline.mjs';
 
 // Each scan sees isolated root fields. Only changed fields are merged at commit;
 // snapshot and notifications are persisted by one atomic rename before delivery.
-export function createTransactionalOutbox({ initial = {}, persist, deliver, onError = () => {} }) {
+export function createTransactionalOutbox({ initial = {}, persist, deliver, onError = () => {}, immutableFields = new Set() }) {
   let root = initial;
   let draining = false, requestedAgain = false;
   const context = new AsyncLocalStorage();
@@ -16,8 +16,28 @@ export function createTransactionalOutbox({ initial = {}, persist, deliver, onEr
     if (tx?.cancelled) throw tx.cancelled;
     return tx?.active ? tx : undefined;
   };
+  // Opt-in for JSON indexes whose writer replaces whole records. Frozen
+  // children may be shared between revisions, never mutated by stale work.
+  const frozen = new WeakSet();
+  function immutable(value) {
+    if (value && typeof value === 'object' && !frozen.has(value)) {
+      for (const child of Array.isArray(value) ? value : Object.values(value)) immutable(child);
+      Object.freeze(value);
+      frozen.add(value);
+    }
+    return value;
+  }
   function field(key) {
     const tx = scope();
+    if (immutableFields.has(key)) {
+      const value = immutable(root[key]);
+      if (!tx) return value;
+      if (!tx.values.has(key)) {
+        tx.before.set(key, value);
+        tx.values.set(key, value);
+      }
+      return tx.values.get(key);
+    }
     if (!tx) return root[key];
     if (!tx.values.has(key)) {
       tx.before.set(key, encode(root[key]));
@@ -28,6 +48,7 @@ export function createTransactionalOutbox({ initial = {}, persist, deliver, onEr
   const state = new Proxy({}, {
     get: (_, key) => field(key),
     set: (_, key, value) => {
+      if (immutableFields.has(key)) immutable(value);
       if (scope()) { field(key); scope().values.set(key, value); }
       else root[key] = value;
       return true;
@@ -54,15 +75,16 @@ export function createTransactionalOutbox({ initial = {}, persist, deliver, onEr
       const next = { ...root };
       let dirty = false;
       for (const [key, value] of tx.values) {
-        const encoded = encode(value);
+        const byReference = immutableFields.has(key);
+        const encoded = byReference ? value : encode(value);
         if (encoded === tx.before.get(key)) continue;
-        if (encode(root[key]) !== tx.before.get(key)) {
+        if ((byReference ? root[key] : encode(root[key])) !== tx.before.get(key)) {
           throw new Error(`并发快照字段冲突：${String(key)}，下轮重试`);
         }
         if (value === undefined) delete next[key];
         // Abortable work may retain nested references after returning. Do not
         // publish those references into the live snapshot.
-        else next[key] = signal ? structuredClone(value) : value;
+        else next[key] = signal && !byReference ? structuredClone(value) : value;
         dirty = true;
       }
       if (tx.notifications.length) {

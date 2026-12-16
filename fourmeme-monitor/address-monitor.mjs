@@ -412,7 +412,7 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
       const rpc = rpcFactory ? rpcFactory({ history: true, receiptsMode: receiptRecovery, startedAt: now(), signal: deadline.signal }) : rpcBatch;
       const call = calls => withDeadline(async () => {
         deadline.signal.throwIfAborted();
-        if (stopped() || Math.max(runtime.head, feed().latestHeadBlock || 0) - confirmations - read().cursor > 8) throw Error('让行实时地址扫描');
+        if (stopped() || Math.max(runtime.head, feed().latestHeadBlock || 0) - confirmations - read().cursor > 8) throw Object.assign(Error('让行实时地址扫描'), { yieldLive: true });
         const result = await rpc(calls);
         if (!Array.isArray(result) || result.length !== calls.length) throw Error('补查批次不完整');
         return result;
@@ -442,6 +442,10 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
       wake();
       return true;
     } catch (error) {
+      if (error.yieldLive || error.rpcBudget || error.rpcCooldown) {
+        runtime.replayYields = (runtime.replayYields || 0) + 1;
+        return false;
+      }
       if (!stopped()) await store.transaction(async () => {
         const g = locate();
         if (!g) return;
@@ -557,7 +561,7 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
   return { poll, backfill, summary() {
     const s = read(), currentFeed = feed(), observedHead = Math.max(runtime.head || s.head || 0, currentFeed.latestHeadBlock || 0);
     return { enabled, intervalMs: 1000, confirmations, aiEnabled: false, catalog: s.catalog.length ? s.catalog : catalog,
-      receiptFallback: runtime.fallbackUntil > now(), replayProgressAt: s.replayProgressAt, replaying,
+      replayYields: runtime.replayYields || 0, receiptFallback: runtime.fallbackUntil > now(), replayProgressAt: s.replayProgressAt, replaying,
       gaps: (s.realtimeGaps || []).map(g => ({ from: g.from, to: g.to, cursor: g.cursor, recordedAt: g.recordedAt,
         cold: cold(g), failures: g.failures || 0, retryAt: g.retryAt, lastError: g.lastError })),
       chainAgeMs: s.lastChainAt ? Math.max(0, now() - s.lastChainAt) : null,

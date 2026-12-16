@@ -142,3 +142,20 @@ test('发送中唤醒能紧随当前消息投递，无需额外轮询', async ()
   await store.enqueue('first');await store.drain();
   assert.deepEqual(delivered,['first','second']);
 });
+
+test('只读索引共享不可变记录，替换检测冲突，回滚不污染原快照', async () => {
+  const store = createTransactionalOutbox({ initial:{ index:{ a:{ strings:['a'] } } },
+    immutableFields:new Set(['index']), persist(){} });
+  const original = store.state.index;
+  await assert.rejects(store.transaction(async () => { store.state.index.a.strings.push('b'); }), TypeError);
+  assert.deepEqual(original.a.strings,['a']);
+  await assert.rejects(store.transaction(async () => { store.state.index = { b:2 }; throw Error('rollback'); }), /rollback/);
+  assert.equal(store.state.index,original);
+  let release;
+  const gate = new Promise(resolve=>{release=resolve;});
+  const old = store.transaction(async () => { const prev=store.state.index; await gate; store.state.index={...prev,b:2}; });
+  await store.transaction(async () => { store.state.index={...store.state.index,c:3}; });
+  release(); await assert.rejects(old,/冲突/);
+  assert.equal(store.state.index.a,original.a);
+  assert.equal(store.state.index.c,3);
+});

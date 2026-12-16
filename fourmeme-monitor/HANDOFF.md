@@ -1,5 +1,9 @@
 # Four.meme 监控交接
 
+## 2026/12/16 发布复核（Four.meme 1.5.62）
+
+29f7757 上线后历史补查可推进，日志发现主动让行会错误计入失败。原静态索引 1140 个资源，约 27 MiB。二次调整 monitor、address-monitor、shared/transactional-outbox 及测试、README、版本。未变化的索引记录在事务间冻结复用，修改时替换并保留冲突检测。只由 Four.meme 启用，其他模块保持原有深拷贝。正常让行单列，真实回执异常仍保留缺口并退避。本地 1079 项通过。仅重启 Four.meme，监测页面和历史进度。
+
 ## 2026/12/16 发布记录（Four.meme 1.5.61）
 
 共用层涉及 shared/rpc-budget、rpc-control、runtime-health、feishu-client、测试、安装脚本、版本及说明。全量本地 1077 项通过。无需新增依赖或必填配置。逐服务保留快照、队列与历史。 本模块修改 address-monitor、address-rpc、monitor、http-recovery、frontend-render-worker、feishu-bot、对应测试和地址策略。降低日志节点整块压力，补查最高每 10 秒 2 块，需关注回执流量、实时游标与通知去重。重启 Four.meme 和机器人。
