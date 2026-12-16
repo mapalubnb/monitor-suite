@@ -4,6 +4,9 @@ import { pendingStreamFailure } from './pending-stream.mjs';
 import { decodePendingOperation } from './pending-operations.mjs';
 import { decodePendingRegistration } from './pending-registry.mjs';
 
+import { followFeed } from '../shared/cas20-feed.mjs';
+const cas = followFeed();
+
 // Keep the full-chain stream off the monitor's event loop. Use one connection,
 // fail over between configured endpoints, and never fetch hash-only payloads.
 const urls = workerData.urls.filter(url => /^wss:\/\//.test(url));
@@ -62,6 +65,7 @@ function connect() {
     if (!/^0x[0-9a-f]{64}$/i.test(tx.hash) || !/^0x[0-9a-f]{40}$/i.test(tx.from) || tx.nonce == null) return;
     let nonce; try { nonce = BigInt(tx.nonce).toString(); } catch { return; }
     health.lastTransactionAtMs = workerSeenMs;
+    cas.pending(tx);
     health.fullTransactions = (health.fullTransactions || 0) + 1;
     health.silentStreak = 0;
     health.lastError = '';

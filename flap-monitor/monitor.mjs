@@ -7,6 +7,8 @@ import { observedSafeConfig } from './safe-observation.mjs';
 import { createMiniAppMonitor } from './mini-app-monitor.mjs';
 import { VAULT_UI_TOPICS, initializeVaultUi, acceptVaultUiRange, removeVaultUiLog, drainVaultUi, migrateVaultUiState, auditVaultUi, vaultUiStatus } from './vault-ui-monitor.mjs';
 import { SAFE_QUEUE_API_BASE_URL } from './safe-queue-api.mjs';
+import { followFeed } from '../shared/cas20-feed.mjs';
+const casQueue = followFeed();
 import { createDeadlineSignal, withDeadline } from '../shared/request-deadline.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
 import { shareLiveBatches, createRpcControl, rpcCacheTtl, createRpcErrorLogger, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
@@ -7519,7 +7521,7 @@ async function startMonitor() {
           rpcBatch: bscRpcBatch,
           apiBaseUrl: CONFIG.safeProposalMonitor.apiBaseUrl,
           queueApiBaseUrl: SAFE_QUEUE_API_BASE_URL,
-          queueBatchEnabled: true,
+          queueBatchEnabled: true, queueObserver: casQueue,
           apiKey: CONFIG.safeProposalMonitor.apiKey,
           apiKeys: CONFIG.safeProposalMonitor.apiKeys,
           timeoutMs: CONFIG.safeProposalMonitor.requestTimeoutMs,

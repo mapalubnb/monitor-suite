@@ -15,7 +15,7 @@ export function endpoints(value, protocol) {
 // Only use spare provider capacity. Do not publish module-specific failures
 // into other monitors' cooldowns, or race duplicate requests across providers.
 export function createReader({ urls, directory, fetchImpl = fetch, control = createRpcControl({ directory, concurrency: 2 }) }) {
-  const nodes = urls.map(url => ({ url, verifiedUntil: 0, retry: 0, height: 0 }));
+  const nodes = urls.map(url => ({ url, verifiedUntil: 0, retry: 0, height: 0, slowUntil: 0 }));
   let seq = 0;
   async function request(url, method, params, history) {
     const payload = { id: ++seq, jsonrpc: '2.0', method, params };
@@ -30,7 +30,10 @@ export function createReader({ urls, directory, fetchImpl = fetch, control = cre
     }, undefined, opts);
   }
   return async function read(method, params, validate = value => value, history = false) {
-    const ready = nodes.filter(n => n.retry <= Date.now()).sort((a, b) => control.pressure(a.url, { history }) - control.pressure(b.url, { history }));
+    const now = Date.now();
+    const ready = nodes.filter(n => n.retry <= now).sort((a, b) =>
+      control.pressure(a.url, { history }) - control.pressure(b.url, { history })
+      || Number(a.slowUntil > now) - Number(b.slowUntil > now));
     let reason = '节点退避中', empty = false;
     for (const node of ready) {
       try {
@@ -44,7 +47,9 @@ export function createReader({ urls, directory, fetchImpl = fetch, control = cre
           node.height = quantity(await request(node.url, 'eth_blockNumber', [], history));
           requireValid(node.height >= quantity(params[0].toBlock));
         }
+        const started = Date.now();
         const value = await request(node.url, method, params, history);
+        if (!history && Date.now() - started > 650) node.slowUntil = Date.now() + 120_000;
         const result = validate(value);
         if (method === 'eth_blockNumber') node.height = quantity(value);
         if (history && method === 'eth_getLogs' && !value.length && nodes.length > 1 && !empty) {
@@ -54,6 +59,7 @@ export function createReader({ urls, directory, fetchImpl = fetch, control = cre
         }
         return result;
       } catch (err) {
+        if (!history && !err.rpcBudget && !err.rpcCooldown) node.slowUntil = Date.now() + 15_000;
         // A missing archive range or a receipt not propagated yet is local to
         // this read. Never quarantine the live lane for an archive miss.
         if (err.rpcBudget || err.rpcCooldown) reason = '让出 RPC 配额';

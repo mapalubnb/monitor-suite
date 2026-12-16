@@ -48,7 +48,7 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
     }, history);
   }
   async function verify(e, history, watch) {
-    const found = now();
+    const found = e.found ?? now();
     // An emitted event is not enough. Require the same log in a successful
     // receipt and a canonical block. Match by logIndex, not by array offset.
     const receipt = await read('eth_getTransactionReceipt', [e.tx], r => {
@@ -77,7 +77,11 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
     const canonical = await header(e.block, history);
     requireValid(canonical.hash === e.hash, '区块已变更');
     const result = makeCard(e, receipt, canonical.time, found, watch);
-    if (!history) sample('discovery', now() - canonical.time);
+    if (!history) {
+      sample('discovery', found - canonical.time);
+      sample(e.source === 'WSS' ? 'discoveryWs' : 'discoveryHttp', found - canonical.time);
+      sample('verification', now() - found);
+    }
     return result;
   }
   const inFlight = new Map();
@@ -95,19 +99,25 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       if (!history && e.block < state.next - OVERLAP) return;
       const delivery = await enqueue(card);
       state.recent[e.id] = { block: e.block, hash: e.hash, tx: e.tx, token: e.token, delivery, title: card.title };
+      if (!history) {
+        if (e.admin && (!state.adminChange || state.adminChange.block <= e.block))
+          state.adminChange = { block: e.block, admin: e.admin, id: e.id };
+        state.lastEvent = { source: e.source, block: e.block, found: e.found, verified: now() };
+      }
       if (e.topic === CREATED && !firstMint) {
         state.watches[e.token] = { symbol: e.symbol, decimals: e.decimals, next: e.block, creation: e.id };
       }
     });
   }
-  async function hint(log) {
+  async function hint(log, found = now()) {
     if (!state.next || log?.removed) return;
     const e = decode(log);
-    if (e && e.block >= Math.max(state.liveFrom, state.next - OVERLAP)) await collect(e);
+    if (e && e.block >= Math.max(state.liveFrom, state.next - OVERLAP)) await collect({ ...e, found, source: 'WSS' });
   }
   async function scan(from, to, history) {
     const filter = { ...FILTER, fromBlock: hex(from), toBlock: hex(to) };
     const events = await read('eth_getLogs', [filter], logsIn(from, to), history);
+    const found = now();
     const ids = new Set(events.map(e => e.id));
     let failure;
     // Never retract a notification just because a provider omitted a log.
@@ -120,6 +130,7 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       await transaction(async () => {
         if (!state.recent[id]) return;
         delete state.recent[id];
+        if (state.adminChange?.id === id) delete state.adminChange;
         if (prev.token && state.watches[prev.token]?.creation === id) delete state.watches[prev.token];
         // Remove unsent originals, including retried messages, in the same commit.
         state._notificationOutbox = (state._notificationOutbox || []).filter(item => item.id !== prev.delivery);
@@ -128,7 +139,7 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       });
     }
     for (const e of events) {
-      try { await collect(e, history); }
+      try { await collect({ ...e, found, source: history ? '补查' : 'HTTP' }, history); }
       catch (error) { failure ??= error; }
     }
     // Other valid events can be sent while a receipt is propagating. Do not

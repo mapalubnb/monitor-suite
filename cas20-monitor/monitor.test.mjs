@@ -340,7 +340,7 @@ test('每次启动仅创建一张卡，首轮成功后原位更新，后续扫�
     const [id, title, content, template] = patched[0];
     assert.equal(id, 'om_once');
     assert.equal(template, 'green');
-    for (const part of ['已连接', '尚未设置', '已完成', '首次铸造', '新代币创建', 'cas-status', '1.0.2']) {
+    for (const part of ['已连接', '尚未设置', '已完成', '首次铸造', '新代币创建', 'cas-status', '1.1.0']) {
       assert.ok(content.includes(part));
     }
     assert.equal(content.match(/未开启/g).length, 3);
@@ -403,7 +403,11 @@ test('WSS 与 HTTP 同时发现时共享回执核验，保留一条通知', asyn
   const f = fixture();
   await f.s.live();
   f.logs.push(created(asset, 0, ++f.tip));
-  await Promise.all([f.s.hint(f.logs[0]), f.s.live(), f.s.hint(f.logs[0])]);
+  const first = Date.now() - 50;
+  await Promise.all([f.s.hint(f.logs[0], first), f.s.live(), f.s.hint(f.logs[0])]);
+  assert.equal(f.disk.lastEvent.source, 'WSS');
+  assert.equal(f.disk.lastEvent.found, first);
+  assert.ok(f.disk.lastEvent.verified >= first);
   assert.equal(f.calls.filter(c => c.method === 'eth_getTransactionReceipt').length, 1);
   assert.equal(f.disk._notificationOutbox.length, 1);
 });

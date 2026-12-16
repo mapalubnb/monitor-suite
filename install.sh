@@ -133,6 +133,7 @@ if [ "$CURRENT_DIR" != "$SUITE_DIR" ]; then
   cp shared/rpc-budget.mjs "$SHARED_DIR/"
   cp shared/startup-notifier.mjs "$SHARED_DIR/"
   cp shared/scan-recovery.mjs "$SHARED_DIR/"
+  cp shared/cas20-feed.mjs "$SHARED_DIR/"
   cp shared/safe-api-setup.mjs "$SHARED_DIR/"
   cp .env.example "$SUITE_DIR/.env.example"
   if [ ! -f "$SUITE_DIR/ai-models.json" ]; then

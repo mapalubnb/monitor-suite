@@ -440,6 +440,28 @@ export async function fetchSafeProposals({
   return results;
 }
 
+// The observer never enters Flap selection, threshold reads, history or alerts.
+// Restore the original query on address rejection. Never retry a quota error.
+export async function fetchObservedBatch(observer, options) {
+  const safes = options.safes;
+  const extra = observer?.address();
+  if (!extra || safes.length >= 100 || !safes.length) return fetchQueueProposals(options);
+  const added = !safes.some(safe => safe.toLowerCase() === extra);
+  let rows;
+  try {
+    rows = await fetchQueueProposals({ ...options, safes: added ? [...safes, extra] : safes });
+  } catch (error) {
+    if (!added || !([400, 422].includes(error.status) || error.code === 'QUEUE_PAGE_LIMIT'
+      || error.message.startsWith('Safe Queue 分页'))) throw error;
+    observer.pause();
+    return fetchQueueProposals(options);
+  }
+  const matches = rows.filter(row => row.safe.toLowerCase() === extra);
+  if (added && matches.length >= 100) observer.pause();
+  try { observer.queue(extra, matches); } catch { /* fail open for Flap */ }
+  return added ? rows.filter(row => row.safe.toLowerCase() !== extra) : rows;
+}
+
 async function fetchSafeJson(url, { apiKey, timeoutMs, fetchFn, signal: parentSignal }) {
   await withDeadline(() => fetchFn.waitForTurn?.(), timeoutMs + 5000, parentSignal, 'Safe API 排队超时');
   return withDeadline(async signal => {
@@ -655,7 +677,7 @@ export async function runSafeProposalScan({
   fetchFn = globalThis.fetch,
   apiBaseUrl = DEFAULT_SAFE_API_BASE_URL,
   queueApiBaseUrl = '',
-  queueBatchEnabled = false,
+  queueBatchEnabled = false, queueObserver,
   apiKey = "",
   apiKeys = [],
   timeoutMs = 5_000,
@@ -746,7 +768,7 @@ export async function runSafeProposalScan({
   if (batchSelection) {
     let requests = 0;
     try {
-      const rows = await fetchQueueProposals({ safes: batchSelection.safes, baseUrl: queueApiBaseUrl,
+      const rows = await fetchObservedBatch(queueObserver, { safes: batchSelection.safes, baseUrl: queueApiBaseUrl,
         readJson: url => { requests++; return fetchSafeJson(url, { apiKey, timeoutMs, fetchFn }); } });
       for (const safe of selected) batchRows.set(safe, []);
       for (const row of rows) batchRows.get(row.safe.toLowerCase()).push(row);

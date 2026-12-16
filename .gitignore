@@ -53,5 +53,6 @@ early-signal-state.json.parts/
 # 内容寻址快照与跨进程 RPC 冷却（不提交运行数据）
 snapshot.json.parts/
 .rpc-cooldowns/
+cas20-monitor/admin-state.json*
 
 runtime-health-*.jsonl

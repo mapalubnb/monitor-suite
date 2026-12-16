@@ -1,7 +1,7 @@
 import { createStartupNotifier } from '../shared/startup-notifier.mjs';
 import { FEATURES, REGISTRY, hex, isHash, requireValid, selector } from './events.mjs';
 
-export const VERSION = '1.0.2';
+export const VERSION = '1.1.0';
 const WINDOW_MS = 5 * 60_000;
 
 // All four values refer to one scanned height. A failed call must never be
@@ -40,6 +40,7 @@ export function startupCard({ connected, scan, gaps, registry }) {
       '新代币创建：' + progress,
       '首次铸造：' + (scan ? '随创建核验，未铸造时后台跟踪' : progress),
       '历史补查：' + (gaps === undefined ? '检查中' : gaps ? '剩余 ' + gaps + ' 个区间' : '✅ 已完成'),
+      '管理员多签：提案、签名与权限状态见 cas-status',
       '详情：cas-status',
     ].join('\n'),
   };
