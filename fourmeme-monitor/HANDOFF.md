@@ -1,5 +1,11 @@
 # Four.meme 监控交接
 
+## 2026/12/16 飞书管理 CAS20（Suite 1.13.2 / Four.meme 包 1.5.60）
+
+修改 bot-commands.mjs、bot-commands.test.mjs、feishu-bot.mjs、install.sh 中的 mon-help、两份 package.json、README、两模块交接及项目状态。飞书现有白名单用户可执行 cas-status、cas-log、cas-restart、cas-stop。复用发送者校验、限流、去重、日志附件及行数限制。成功的进程操作仅回报 CAS20 执行结果。重启和停止会实际改变 CAS20 状态，未新增其他控制入口。
+
+无需配置、依赖或状态迁移。仅更新 mon-help 并重启 feishu-bot，三个监控进程保持运行。测试使用模拟消息与回包，停止和重启使用模拟执行器。
+
 ## 2026/12/14 Keeper 返佣降噪发布记录（Suite 1.12.129 / Four.meme 1.5.59）
 
 修改 address-monitor.mjs 及对应测试、两份 package.json、README、ADDRESS_MONITORING 和交接文档。普通领取不再受币种精度、价格和金额影响，核实后用 keeper_rebate 留痕。已支持的独立转账按需异步刷新报价，首次或过期时可能保守提醒。未知事件、授权、失败、其他关注地址及独立大额转账继续通知。新旧计数分开。无配置调整或状态迁移，仅重启 Four.meme。

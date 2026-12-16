@@ -1325,7 +1325,7 @@ cat << 'INNER'
   fl-check            SIGUSR1 触发检测
   fl-check-manual     fl-check 兼容别名
 
-── CAS20 (cas-*，服务器终端) ───────────────────────
+── CAS20 (cas-*，飞书与服务器终端) ─────────────────
   cas-status          进程、最近扫描、订阅和队列状态
   cas-log [N]         日志（默认 80 行，1–1000 行，倒序）
   cas-restart         单独重启 CAS20

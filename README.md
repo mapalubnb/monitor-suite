@@ -2,7 +2,7 @@
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.13.1、Four.meme 1.5.59、Flap 1.10.73、CAS20 1.0.1。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.13.2、Four.meme 1.5.60、Flap 1.10.73、CAS20 1.0.1。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -156,15 +156,15 @@ pm2 status
 | --- | --- |
 | `mon-status` / `mon-log [N]` | 查看本项目状态或分进程日志 |
 | `mon-restart` | 重启本项目的四个进程 |
-| `cas-status` / `cas-log [N]` | 服务器终端查看 CAS20 进程、订阅及队列状态或最近日志，默认 80 行 |
-| `cas-restart` / `cas-stop` | 服务器终端单独重启或停止 CAS20，保留 PM2 节点设置及扫描进度 |
+| `cas-status` / `cas-log [N]` | 在飞书或服务器终端查看 CAS20 进程、订阅及队列状态或最近日志，默认 80 行 |
+| `cas-restart` / `cas-stop` | 在飞书或服务器终端单独重启或停止 CAS20，保留 PM2 节点设置及扫描进度 |
 | `node cas20-monitor/monitor.mjs --status` | 在项目根目录读取 CAS20 最近成功高度、历史缺口、待首次铸造数及待发数 |
 | `fm-status` / `fm-log [N]` | 查看 Four.meme 状态或日志 |
 | `fm-check` / `fl-check` | 唤醒对应常驻进程。服务器上的 `fl-check-manual` 和 `node flap-monitor/monitor.mjs check` 均复用 `fl-check`，服务离线时返回失败 |
 | `fl-status` / `fl-log [N]` | 查看 Flap 状态、扫描进度或日志 |
 | `bot-status` / `bot-log [N]` | 查看机器人状态或日志 |
 
-飞书支持 `help`、`history [N]`、`ai <问题>`、`mon-help`、`fm/fl/bot/mon` 的状态、日志、重启与停止命令，以及 `fm-check` 和 `fl-check`。CAS20 独立命令仅在服务器终端使用。日志行数限定为 1–1000，附件只含本次输出。任意 Shell 与聊天切换模型入口已移除。
+飞书白名单用户可使用 `help`、`history [N]`、`ai <问题>`、`mon-help`、`fm/fl/cas/bot/mon` 的状态、日志、重启与停止命令，以及 `fm-check` 和 `fl-check`。例如在群里 @机器人 并发送 `cas-log 30` 可查最近 30 行。日志行数限定为 1–1000，附件只含本次输出。任意 Shell 与聊天切换模型入口已移除。
 
 白名单用户可在飞书中使用 `route list` 查看待确认的 Four.meme 路由，使用 `route add <完整URL>` 加入监控，或用 `route ignore <完整URL>` 忽略。
 

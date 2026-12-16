@@ -523,6 +523,8 @@ function cmdHelp() {
     "状态：`fm-status` / `fl-status` / `mon-status`",
     "日志：`fm-log` / `fl-log` / `bot-log` / `mon-log`（可加 1–1000 行，附本次查询结果）",
     "检查：`fm-check` / `fl-check`",
+    "CAS20：`cas-status` / `cas-log` / `cas-restart` / `cas-stop`",
+    "例如 `cas-log 30` 查看最近 30 行并附日志，重启与停止仅影响 CAS20。",
     "管理：fm、fl、bot 或 mon 加 -restart、-stop。模型管理请在服务器使用 mon-ai。",
   ].join("\n");
 }
@@ -541,6 +543,7 @@ function cleanShellOutput(text) {
 const LOG_FILE_NAMES = {
   "fm-log": "fourmeme-monitor",
   "fl-log": "flap-monitor",
+  "cas-log": "cas20-monitor",
   "bot-log": "feishu-bot",
   "mon-log": "all-monitors",
 };
@@ -581,6 +584,10 @@ const CMD_CARD_MAP = [
   { re: /^fm-status$/,               title: "Four.meme 状态", color: "green",  markdown: true },
   { re: /^mon-status$/,              title: "状态总览",   color: "green",  markdown: true },
   { re: /^fl-status$/,               title: "Flap 状态",  color: "green",  markdown: true },
+  { re: /^cas-status$/,              title: "CAS20 状态", color: "green",  markdown: true },
+  { re: /^cas-log$/,                 title: "CAS20 日志", color: "indigo", markdown: false },
+  { re: /^cas-restart$/,             title: "CAS20 重启", color: "yellow", markdown: true },
+  { re: /^cas-stop$/,                title: "CAS20 停止", color: "red",    markdown: true },
   { re: /^bot-status$/,              title: "Bot 状态",   color: "green",  markdown: true },
   { re: /^(fm|fl|bot|mon)-log$/,     title: "日志",       color: "indigo", markdown: false },
   { re: /^(fm|fl|bot|mon)-restart$/, title: "重启",       color: "yellow", markdown: true },
@@ -620,6 +627,9 @@ async function runManagement({ name, args }) {
       cwd: CONFIG.monitorDir,
       env: { ...process.env, PATH: `/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ""}` },
     });
+    // PM2 prints the entire server process table for these two terminal commands.
+    if (name === 'cas-stop') return { ok: true, text: 'CAS20 监控已停止。发送 `cas-restart` 可重新启动。' };
+    if (name === 'cas-restart') return { ok: true, text: 'CAS20 进程已重启。发送 `cas-status` 可查看订阅和扫描进度。' };
     let result = "";
     if (stdout.trim()) result += stdout;
     if (stderr.trim()) result += (result ? "\n\n" : "") + "标准错误：\n" + stderr;
