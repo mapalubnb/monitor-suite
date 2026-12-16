@@ -1,10 +1,12 @@
 # Four.meme 监控交接
 
-## 2026/12/16 飞书管理 CAS20（Suite 1.13.2 / Four.meme 包 1.5.60）
+## 2026/12/16 飞书管理 CAS20（Suite 1.13.2 / Four.meme 包 1.5.60，已部署）
 
 修改 bot-commands.mjs、bot-commands.test.mjs、feishu-bot.mjs、install.sh 中的 mon-help、两份 package.json、README、两模块交接及项目状态。飞书现有白名单用户可执行 cas-status、cas-log、cas-restart、cas-stop。复用发送者校验、限流、去重、日志附件及行数限制。成功的进程操作仅回报 CAS20 执行结果。重启和停止会实际改变 CAS20 状态，未新增其他控制入口。
 
 无需配置、依赖或状态迁移。仅更新 mon-help 并重启 feishu-bot，三个监控进程保持运行。测试使用模拟消息与回包，停止和重启使用模拟执行器。
+
+业务提交 `11decbc` 经 GitHub main 核对后快进。全量 1065/1065、服务器专项 64/64 通过。服务器隔离消息测试调用真实 cas-status、cas-log 15 并核对卡片、附件、重复消息和未授权请求，未实际发送群消息。北京时间 18:08:19 仅重启 feishu-bot，PID 从 2131519 变为 3048235，凭证验证成功且长连接就绪。Four.meme、Flap、CAS20 的 PID 和重启次数均未变，CAS20 进度推进至 139662658，待发与补查为 0。备份目录 `/root/monitor-suite-backups/bot-cas20-20261216-1.13.2-11decbc/`。
 
 ## 2026/12/14 Keeper 返佣降噪发布记录（Suite 1.12.129 / Four.meme 1.5.59）
 
