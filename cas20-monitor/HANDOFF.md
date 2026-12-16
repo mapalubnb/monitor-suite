@@ -1,5 +1,9 @@
 # CAS20 监控
 
+## 2026/12/16 发布记录（CAS20 1.0.2）
+
+共用层涉及 shared/rpc-budget、rpc-control、runtime-health、feishu-client、测试、安装脚本、版本及说明。全量本地 1077 项通过。无需新增依赖或必填配置。逐服务保留快照、队列与历史。 修改 scanner、monitor、transport、startup、测试和示例。首铸按币退避，缺失旧日志时仍处理其他事件且不越过未核验范围。HTTP 默认节点同步已验证组合，生产沿用既有 PM2 配置。重启 CAS20 后核对订阅、进度、真实事件与重组风险。
+
 BSC 主网（chainId 56）只读服务。实现依据为 [BEP-702](https://github.com/bnb-chain/BEPs/blob/master/BEPs/BEP-702.md)、[工厂](https://github.com/bnb-chain/bsc/blob/v1.8.2/core/vm/cas20_factory.go)、[激活管理](https://github.com/bnb-chain/bsc/blob/v1.8.2/core/vm/cas20_activation.go) 和 [铸造实现](https://github.com/bnb-chain/bsc/blob/v1.8.2/core/vm/cas20_admin.go)。
 
 ## 监控边界

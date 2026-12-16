@@ -1,3 +1,4 @@
+import { runtimeHealth, sample } from '../shared/runtime-health.mjs';
 import { createTransactionalOutbox } from '../shared/transactional-outbox.mjs';
 import { FACTORY, FILTER, CREATED, TRANSFER, ZERO, decode, hex, isHash, makeCard,
   quantity, requireValid, sameLog, selector } from './events.mjs';
@@ -75,7 +76,9 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
     }
     const canonical = await header(e.block, history);
     requireValid(canonical.hash === e.hash, '区块已变更');
-    return makeCard(e, receipt, canonical.time, found, watch);
+    const result = makeCard(e, receipt, canonical.time, found, watch);
+    if (!history) sample('discovery', now() - canonical.time);
+    return result;
   }
   const inFlight = new Map();
   function collect(e, history = false) {
@@ -106,11 +109,14 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
     const filter = { ...FILTER, fromBlock: hex(from), toBlock: hex(to) };
     const events = await read('eth_getLogs', [filter], logsIn(from, to), history);
     const ids = new Set(events.map(e => e.id));
+    let failure;
     // Never retract a notification just because a provider omitted a log.
     for (const [id, prev] of Object.entries(state.recent)) {
       if (prev.block < from || prev.block > to || ids.has(id)) continue;
-      const canonical = await header(prev.block, history);
-      requireValid(canonical.hash !== prev.hash, '节点日志暂不完整');
+      try {
+        const canonical = await header(prev.block, history);
+        requireValid(canonical.hash !== prev.hash, '节点日志暂不完整');
+      } catch (error) { failure ??= error; continue; }
       await transaction(async () => {
         if (!state.recent[id]) return;
         delete state.recent[id];
@@ -121,7 +127,6 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
           content: '原记录已失效：' + prev.title + '\n[原交易](https://bscscan.com/tx/' + prev.tx + ')｜区块 ' + prev.block });
       });
     }
-    let failure;
     for (const e of events) {
       try { await collect(e, history); }
       catch (error) { failure ??= error; }
@@ -165,17 +170,29 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       state.through = tip;
       if (typeof subscribed === 'boolean') state.subscribed = subscribed;
       state.checkedAt = now();
+      state.performance = runtimeHealth();
+      state.scanFailures = 0;
       prune();
     });
   }
+  const gapDelays = new Map();
   async function backfill() {
-    const gap = state.gaps?.[0];
+    const gap = state.gaps?.find(g => !(gapDelays.get(g.from) > now()));
     if (!gap) return;
     const end = Math.min(gap.to, gap.from + PAGE - 1);
-    await scan(gap.from, end, true);
+    const { from, to } = gap;
+    const locate = () => state.gaps.findIndex(g => g.from === from && g.to === to);
+    try { await scan(from, end, true); }
+    catch (error) {
+      gapDelays.set(from, now() + 60_000);
+      throw error;
+    }
     await transaction(() => {
-      if (end === gap.to) state.gaps.shift();
-      else state.gaps[0].from = end + 1;
+      gapDelays.delete(from);
+      const i = locate();
+      if (i < 0) return;
+      if (end === to) state.gaps.splice(i, 1);
+      else state.gaps[i].from = end + 1;
       prune();
     });
   }
@@ -184,17 +201,22 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
   async function mints() {
     if (!state.next) return;
     const stable = state.next - OVERLAP - 1;
-    const waiting = Object.entries(state.watches).filter(([, w]) => w.next <= stable && !state.recent[w.creation])
+    const waiting = Object.entries(state.watches).filter(([, w]) => !(w.retryAt > now()) && w.next <= stable && !state.recent[w.creation])
       .sort((a, b) => a[1].next - b[1].next);
     if (!waiting.length) return;
     const from = waiting[0][1].next, end = Math.min(stable, from + PAGE - 1);
-    const tokens = waiting.slice(0, 32).filter(([, w]) => w.next <= end).map(([token]) => token);
+    const tokens = waiting.slice(0, 10).filter(([, w]) => w.next <= end).map(([token]) => token);
     const filter = { address: tokens, topics: [TRANSFER, ZERO], fromBlock: hex(from), toBlock: hex(end) };
     const events = await read('eth_getLogs', [filter], logsIn(from, end, tokens), true);
+    const blocked = new Set();
+    const creations = new Map(waiting.map(([token, w]) => [token, w.creation]));
     for (const e of events) {
       const watch = state.watches[e.token];
-      if (!watch || e.block < watch.next) continue;
-      const { card } = await verify(e, true, watch);
+      if (!watch || blocked.has(e.token) || watch.creation !== creations.get(e.token) || e.block < watch.next) continue;
+      let card;
+      try { ({ card } = await verify(e, true, watch)); }
+      catch { blocked.add(e.token); continue; } // Never substitute a later mint.
+
       await transaction(async () => {
         if (state.watches[e.token]?.creation !== watch.creation) return;
         delete state.watches[e.token];
@@ -202,8 +224,24 @@ export function createScanner({ read, initial = {}, persist, deliver, onError, n
       });
     }
     await transaction(() => {
-      for (const token of tokens) if (state.watches[token]) state.watches[token].next = end + 1;
+      for (const token of tokens) {
+        const w = state.watches[token];
+        if (!w || w.creation !== creations.get(token)) continue;
+        if (blocked.has(token)) {
+          w.failures = (w.failures || 0) + 1;
+          w.retryAt = now() + Math.min(300_000, 15_000 * 2 ** Math.min(w.failures, 5));
+        } else {
+          w.next = end + 1;
+          delete w.failures;
+          delete w.retryAt;
+        }
+      }
     });
+    return blocked.size;
   }
-  return { state, live, backfill, mints, hint, drain: box.drain };
+  function noteFailure(failures) {
+    if (!state.next) return;
+    return transaction(() => { state.scanFailures = failures; state.lastFailureAt = now(); });
+  }
+  return { state, live, backfill, mints, hint, noteFailure, drain: box.drain };
 }

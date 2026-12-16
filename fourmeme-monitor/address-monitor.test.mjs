@@ -22,6 +22,7 @@ function fixture(initial = {}, options = {}) {
     return calls.map(c => {
       if (c.method === 'eth_blockNumber') return hex(data.head);
       if (c.method === 'eth_getBlockByNumber') return structuredClone(data.chain.get(Number(c.params[0])));
+      if (c.method === 'eth_getBlockReceipts') return data.chain.get(Number(c.params[0])).transactions.map(t => data.receipts.get(t.hash));
       if (c.method === 'eth_getTransactionReceipt') return structuredClone(data.receipts.get(c.params[0]));
       if (c.method === 'eth_getLogs') { const f = c.params[0]; return data.logs.filter(l => Number(l.blockNumber) >= Number(f.fromBlock) && Number(l.blockNumber) <= Number(f.toBlock) && f.topics.every((v, i) => v === null || (Array.isArray(v) ? v.includes(l.topics[i]) : v === l.topics[i]))); }
       throw Error(c.method);
@@ -594,4 +595,79 @@ test('旧消息持续抵达不阻止独立头块核验，超大跳变不用单�
   feed.latestHeadBlock=50000;
   assert.equal(await latest(),2200);
   assert.equal(calls,2);
+});
+
+test('历史独立核验两端，分批断点重启，不覆盖实时游标也不启动超大回放', async () => {
+  const f = fixture();
+  f.data.head = 130;
+  await f.monitor.poll();
+  const live = f.store.state.fourmemeAddresses;
+  const g = { cursor: 100, from: 101, to: 111, endHash: h(1111), anchors: [{number: 100, hash:h(1100)}],
+    catalog: live.catalog.map(a => ({ ...a, activationBlock: 100 })) };
+  live.realtimeGaps = [{ ...g, to: 4000000 }, g];
+  f.add(102); f.add(110);
+  await f.monitor.backfill();
+  assert.equal(f.disk.fourmemeAddresses.cursor,129);
+  assert.equal(f.disk.fourmemeAddresses.realtimeGaps[1].cursor,108);
+  f.data.head++;
+  await f.monitor.poll();
+  const next = fixture(f.disk);
+  next.add(110);
+  await next.monitor.backfill();
+  assert.equal(next.disk.fourmemeAddresses.cursor,130);
+  assert.equal(next.disk.fourmemeAddresses.realtimeGaps.length,1);
+  assert.equal(next.disk._notificationOutbox.length,2);
+  assert.equal(await next.monitor.backfill(), false);
+});
+test('历史地址锚点不符时保留原缺口，无通知', async () => {
+  const f = fixture();
+  await f.monitor.poll();
+  const live = f.store.state.fourmemeAddresses;
+  live.realtimeGaps = [{ cursor: 80, from: 81, to: 90, endHash:h(1), anchors:[{number:80,hash:h(1080)}], catalog:live.catalog }];
+  await assert.rejects(f.monitor.backfill(), /重组/);
+  assert.equal(f.disk.fourmemeAddresses.realtimeGaps[0].cursor,80);
+  assert.equal(f.disk._notificationOutbox,undefined);
+});
+
+test('节点仅保留250块时立刻建立缺口，整块回执接管并覆盖间接交易，异常不推进', async () => {
+  const f = fixture();
+  const rpcFactory = ({ receiptsMode }) => async calls => {
+    if (!receiptsMode && calls.some(c => c.method === 'eth_getLogs')) throw Error('only the latest 250 blocks are served: fromBlock must be >= 109');
+    return f.opts.rpcBatch(calls);
+  };
+  const monitor = createFourmemeAddressMonitor({ ...f.opts, rpcFactory, receiptRecovery:true });
+  await monitor.poll();
+  f.data.head = 137;
+  f.add(135, {from:X,to:X,value:'0x0',logs:[{address:token, topics:[TRANSFER,topic(A),topic(B)],data:h(12)}]});
+  await assert.rejects(monitor.poll(),/latest/);
+  await monitor.poll();
+  assert.equal(f.disk.fourmemeAddresses.cursor,136);
+  assert.equal(f.disk.fourmemeAddresses.realtimeGaps[0].to,133);
+  assert.equal(f.disk._notificationOutbox.length,1);
+  const t = f.add(101);
+  f.data.receipts.delete(t.tx.hash);
+  await assert.rejects(monitor.backfill(), /整块回执/);
+  assert.equal(f.disk.fourmemeAddresses.realtimeGaps[0].cursor,100);
+});
+
+test('历史补查在实时扫描读块期间提交，不能复活已关闭的缺口', async () => {
+  const f = fixture();
+  await f.monitor.poll();
+  const live=f.store.state.fourmemeAddresses;
+  live.realtimeGaps=[{cursor:90,from:91,to:92,endHash:h(1092),anchors:[{number:90,hash:h(1090)}],catalog:live.catalog}];
+  let release, entered;
+  const paused=new Promise(r=>{entered=r;});
+  const wait=new Promise(r=>{release=r;});
+  const monitor=createFourmemeAddressMonitor({...f.opts, rpcFactory: ({history}) => async calls=>{
+    if(!history && calls.some(c=>c.method==='eth_getLogs')) { entered(); await wait; }
+    return f.opts.rpcBatch(calls);
+  }});
+  f.data.head++;
+  const polling=monitor.poll();
+  await paused;
+  await monitor.backfill();
+  release();
+  await polling;
+  assert.equal(f.disk.fourmemeAddresses.cursor,101);
+  assert.equal(f.disk.fourmemeAddresses.realtimeGaps.length,0);
 });

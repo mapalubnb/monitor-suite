@@ -1,5 +1,9 @@
 # Four.meme 监控交接
 
+## 2026/12/16 发布记录（Four.meme 1.5.61）
+
+共用层涉及 shared/rpc-budget、rpc-control、runtime-health、feishu-client、测试、安装脚本、版本及说明。全量本地 1077 项通过。无需新增依赖或必填配置。逐服务保留快照、队列与历史。 本模块修改 address-monitor、address-rpc、monitor、http-recovery、frontend-render-worker、feishu-bot、对应测试和地址策略。降低日志节点整块压力，补查最高每 10 秒 2 块，需关注回执流量、实时游标与通知去重。重启 Four.meme 和机器人。
+
 ## 2026/12/16 飞书管理 CAS20（Suite 1.13.2 / Four.meme 包 1.5.60，已部署）
 
 修改 bot-commands.mjs、bot-commands.test.mjs、feishu-bot.mjs、install.sh 中的 mon-help、两份 package.json、README、两模块交接及项目状态。飞书现有白名单用户可执行 cas-status、cas-log、cas-restart、cas-stop。复用发送者校验、限流、去重、日志附件及行数限制。成功的进程操作仅回报 CAS20 执行结果。重启和停止会实际改变 CAS20 状态，未新增其他控制入口。

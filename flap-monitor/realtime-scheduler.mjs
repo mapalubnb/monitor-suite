@@ -1,6 +1,8 @@
+import { percentiles } from '../shared/runtime-health.mjs';
 // One in-flight run per job. Wakes during a run are coalesced, never discarded.
 export function createWakeableJob({ run, intervalMs, idle, onError = () => {}, setTimer = setTimeout, clearTimer = clearTimeout }) {
   let timer = null, running = null, dirty = false, stopped = false;
+  const durations = [];
   const health = { intervalMs, runs: 0, lastStartedAtMs: 0, lastFinishedAtMs: 0, lastError: '' };
   function arm(delay) {
     if (stopped) return;
@@ -14,11 +16,14 @@ export function createWakeableJob({ run, intervalMs, idle, onError = () => {}, s
     const started = Date.now();
     health.lastStartedAtMs = started;
     health.runs++;
-    running = Promise.resolve().then(run).then(() => { health.lastError = ''; }).catch(error => {
+    running = Promise.resolve().then(run).then(() => { health.lastError = ''; health.lastSuccessAt = Date.now(); health.failures = 0; }).catch(error => {
+      health.failures = (health.failures || 0) + 1;
       health.lastError = error.message;
       onError(error);
     }).finally(() => {
       health.lastFinishedAtMs = Date.now();
+      durations.push(health.lastFinishedAtMs - started);
+      if (durations.length > 120) durations.shift();
       running = null;
       const period = !dirty && !health.lastError && idle?.() ? Math.max(intervalMs, 10_000) : intervalMs;
       const delay = dirty ? 0 : Math.max(0, period - (Date.now() - started));
@@ -27,7 +32,7 @@ export function createWakeableJob({ run, intervalMs, idle, onError = () => {}, s
     });
     return running;
   }
-  return { wake, snapshot: () => ({ ...health, running: !!running, stopped }), start: () => { void wake(); }, stop: async () => {
+  return { wake, snapshot: () => ({ ...health, durationMs: percentiles(durations), running: !!running, stopped }), start: () => { void wake(); }, stop: async () => {
     stopped = true;
     if (timer !== null) clearTimer(timer);
     if (running) await running;

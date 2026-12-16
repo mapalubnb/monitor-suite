@@ -22,19 +22,25 @@ export function createHttpRecovery({ now = Date.now, onRestriction = () => {}, i
     Number.isFinite(s?.until) && Number.isFinite(s?.lastFailureAt) && (s.until > now() || now() - s.lastFailureAt < 86400_000))
     .map(([k, s]) => [k, { ...s, probing: false, healthySince: 0, successes: 0 }]));
   const flights = new Map();
-  const counters = { requests: 0, reused: 0, skipped: 0, denied: 0, rateLimited: 0, serverErrors: 0 };
+  const counters = { requests: 0, reused: 0, skipped: 0, timeouts: 0, denied: 0, rateLimited: 0, serverErrors: 0 };
 
+  const route = s => s.host + ':path:' + s.path;
+  // Migrate old API-wide 5xx cooldowns without shortening Retry-After.
+  for (const [key, s] of [...states]) if ((s.status >= 500 || s.status === 408) && s.path && key !== route(s)) {
+    states.delete(key); s.scope = route(s); states.set(s.scope, s);
+  }
+  const scopes = s => [s.host, s.key, route(s)];
   function blocked(url) {
     const scope = httpScope(url);
-    return [states.get(scope.host), states.get(scope.key)].find(s => s && (now() < s.until || s.probing));
+    return scopes(scope).map(key => states.get(key)).find(s => s && (now() < s.until || s.probing));
   }
   function assertAvailable(url) {
     const s = blocked(url);
     if (!s) return;
     counters.skipped++;
-    const e = new Error(`[退避中] ${s.scope}，剩余 ${Math.max(1, Math.ceil((s.until - now()) / 1000))}s，上次状态: ${s.status}；来源 ${s.path}`);
+    const e = new Error(`[退避中] ${s.scope}，${s.probing ? '恢复探测中' : '剩余 ' + Math.ceil((s.until - now()) / 1000) + 's'}，上次状态: ${s.status}；来源 ${s.path}`);
     e.code = 'HTTP_COOLDOWN';
-    e.retryAt = s.until;
+    e.retryAt = s.probing ? now() + 1000 : s.until;
     throw e;
   }
   function fail(url, response, body) {
@@ -43,7 +49,11 @@ export function createHttpRecovery({ now = Date.now, onRestriction = () => {}, i
     // within a minute are evidence to promote the restriction to the host.
     const crossFamily = response.status === 403 && [...states.values()].some(s =>
       [403, 429].includes(s.status) && s.host === scope.host && s.scope !== scope.key && at - s.lastFailureAt < 60_000);
-    const key = response.status === 429 || crossFamily ? scope.host : scope.key;
+    const key = response.status === 429 || crossFamily ? scope.host
+      : response.status >= 500 || response.status === 408 ? route(scope) : scope.key;
+    if (states.size >= 256) for (const [id, old] of states) {
+      if (!old.probing && old.until <= at && at - old.lastFailureAt > 3600_000) states.delete(id);
+    }
     const previous = states.get(key);
     const cooling = previous && at < previous.until;
     const delayMs = cooling ? previous.delayMs : Math.min(300_000, response.status >= 500
@@ -57,10 +67,11 @@ export function createHttpRecovery({ now = Date.now, onRestriction = () => {}, i
       lastFailureAt: at, healthySince: 0, successes: 0, probing: false, headers, preview };
     states.set(key, state);
     if (response.status === 429) counters.rateLimited++;
+    else if (response.status === 408) counters.timeouts++;
     else if (response.status >= 500) counters.serverErrors++;
     else counters.denied++;
     onRestriction(state);
-    const reason = response.status >= 500 ? '服务端错误' : response.status === 429 ? '请求限流' : '访问被拒绝';
+    const reason = response.status === 408 ? '请求超时' : response.status >= 500 ? '服务端错误' : response.status === 429 ? '请求限流' : '访问被拒绝';
     const e = new Error(`HTTP ${response.status} (${reason})；${scope.path}；冷却 ${Math.ceil((state.until - at) / 1000)}s`);
     e.code = 'HTTP_RESTRICTED';
     e.diagnostic = state;
@@ -68,7 +79,7 @@ export function createHttpRecovery({ now = Date.now, onRestriction = () => {}, i
   }
   function success(url, startedAt) {
     const scope = httpScope(url);
-    for (const key of [scope.host, scope.key]) {
+    for (const key of scopes(scope)) {
       const s = states.get(key);
       // Requests already in flight when a rejection arrives cannot end cooldown.
       if (!s || startedAt < s.until || startedAt <= s.lastFailureAt) continue;
@@ -80,7 +91,7 @@ export function createHttpRecovery({ now = Date.now, onRestriction = () => {}, i
   async function execute(url, opts, dispatch) {
     assertAvailable(url);
     const scope = httpScope(url);
-    const probing = [states.get(scope.host), states.get(scope.key)].filter(Boolean);
+    const probing = scopes(scope).map(key => states.get(key)).filter(s => s && !s.successes);
     probing.forEach(s => { s.probing = true; });
     const startedAt = now();
     try {

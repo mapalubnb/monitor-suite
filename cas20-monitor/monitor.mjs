@@ -1,3 +1,4 @@
+import { recordHealth, sample, progressHealth } from '../shared/runtime-health.mjs';
 import { existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,9 @@ function summary(s) {
   return 'v' + VERSION + '｜实时已查至 ' + (s.through ?? '未知') + '｜最近成功 ' + formatBeijingTime(s.checkedAt)
     + (typeof s.subscribed === 'boolean' ? '｜上次扫描时 ' + (s.subscribed ? 'WSS 在线' : 'HTTP 兜底') : '')
     + '｜补查区间 ' + (s.gaps?.length ?? 0) + '｜待首次铸造 ' + Object.keys(s.watches || {}).length
+    + '｜核验重试 ' + Object.values(s.watches || {}).filter(w => w.failures).length
+    + '｜进度 ' + progressHealth(s.advancedAt, s.scanFailures, 15000)
+    + '｜扫描耗时 P95 ' + (s.performance?.timingsMs?.live?.p95 ?? '待采样') + 'ms'
     + '｜待发 ' + (s._notificationOutbox?.length ?? 0);
 }
 
@@ -55,13 +59,21 @@ async function run() {
     if (scanning) { again = true; return; }
     scanning = true;
     clearTimeout(timer);
+    const startedAt = Date.now();
     try {
       await scanner.live(online);
+      const s = scanner.state;
+      recordHealth(dir, s.performance, { cursor: s.through, online, gaps: s.gaps.length,
+        retries: Object.values(s.watches).filter(w => w.failures).length, pending: s._notificationOutbox?.length || 0 });
       if (failures) log('实时扫描恢复');
       failures = 0;
     } catch (err) {
-      if (++failures === 1 || failures % 10 === 0) log('实时扫描失败 ' + failures + ' 次，保留进度。' + err.message);
+      if (++failures === 1 || failures % 10 === 0) {
+        log('实时扫描失败 ' + failures + ' 次，保留进度。' + err.message);
+        try { await scanner.noteFailure(failures); } catch { log('异常状态写入失败，保留上次进度'); }
+      }
     } finally {
+      sample('live', Date.now() - startedAt);
       scanning = false;
       void flush();
       void startup.scan(failures === 0, scanner.state).catch(() => log('启动状态核验异常'));
@@ -99,10 +111,14 @@ async function run() {
     try {
       if (Date.now() >= retryGap && scanner.state.gaps?.length) {
         try { await scanner.backfill(); }
-        catch { log('历史补查失败，保留缺口'); retryGap = Date.now() + 60_000; }
+        catch { log('历史补查失败，保留缺口'); retryGap = Date.now() + 3000; }
       }
       if (!stopped && !processing && Date.now() >= retryMint) {
-        try { await scanner.mints(); retryMint = Date.now() + 15_000; }
+        try {
+          const blocked = await scanner.mints();
+          if (blocked) log('首次铸造独立重试 ' + blocked + ' 个代币，其他进度已提交');
+          retryMint = Date.now() + 15_000;
+        }
         catch { log('首次铸造补查失败，保留进度'); retryMint = Date.now() + 60_000; }
       }
     } finally { catchingUp = false; void flush(); }

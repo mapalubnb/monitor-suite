@@ -340,7 +340,7 @@ test('每次启动仅创建一张卡，首轮成功后原位更新，后续扫�
     const [id, title, content, template] = patched[0];
     assert.equal(id, 'om_once');
     assert.equal(template, 'green');
-    for (const part of ['已连接', '尚未设置', '已完成', '首次铸造', '新代币创建', 'cas-status', '1.0.1']) {
+    for (const part of ['已连接', '尚未设置', '已完成', '首次铸造', '新代币创建', 'cas-status', '1.0.2']) {
       assert.ok(content.includes(part));
     }
     assert.equal(content.match(/未开启/g).length, 3);
@@ -444,4 +444,32 @@ test('429 自动退避而非持续占用节点，空闲扫描不查询全量交�
   await f.s.backfill();
   assert.deepEqual(f.calls.map(c => c.method), ['eth_blockNumber', 'eth_getLogs']);
   assert.deepEqual(f.calls[1].params[0].address, [FACTORY, REGISTRY]);
+});
+
+test('已知日志短缺时仍处理其他有效事件，保留原游标', async () => {
+  const f = fixture([created()]);
+  await f.s.live();
+  f.tip++;
+  f.logs = [created(stable, 0, H + 1)];
+  await assert.rejects(f.s.live(), /不完整/);
+  assert.equal(f.disk.next, H + 1);
+  assert.equal(f.disk._notificationOutbox.length, 2);
+});
+test('首次铸造逐币隔离，失败币不能跳过第一笔，重启后续查', async () => {
+  const f = fixture([created(), created(stable, 1)]);
+  await f.s.live();
+  f.tip += 90;
+  f.logs.push(mint(asset, 3, 0, H + 1), mint(asset, 7, 0, H + 2), mint(stable, 99, 0, H + 3));
+  await f.s.live();
+  const hash = f.block;
+  f.block = n => n === H + 1 ? topic(11) : hash(n);
+  assert.equal(await f.s.mints(), 1);
+  assert.ok(f.disk.watches[asset]);
+  assert.equal(f.disk.watches[stable], undefined);
+  assert.equal(f.disk._notificationOutbox.length, 3);
+  f.block = hash;
+  f.disk.watches[asset].retryAt = 0;
+  await f.restart().mints();
+  assert.equal(f.disk._notificationOutbox.length, 4);
+  assert.equal(f.disk.watches[asset], undefined);
 });

@@ -116,3 +116,15 @@ test('只读探测可减少争用重试写锁，不能越过占用的唯一并�
     assert.equal(JSON.parse(readFileSync(file)).leases.length, 0);
   } finally { rmSync(directory, {recursive:true,force:true}); }
 });
+
+test('后台审计保留跨进程实时并发槽', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'rpc-budget-'));
+  try {
+    const opts={directory,maxWaitMs:0,limits:{'node.test':{concurrency:2}}};
+    const a=createRpcBudget(opts), b=createRpcBudget(opts);
+    const release=await a.acquire('https://node.test',{background:true});
+    await assert.rejects(b.acquire('https://node.test',{background:true}),e=>e.rpcBudget);
+    const core=await b.acquire('https://node.test',{critical:true});
+    await core(); await release();
+  } finally { rmSync(directory,{recursive:true,force:true}); }
+});

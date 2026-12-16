@@ -504,7 +504,9 @@ export async function scanCowOrders(state, config, fetchFn, nowMs) {
     const all = [];
     let complete = false;
     for (let offset = 0; offset < 1000; offset += 100) {
-      if (lastRequestAt) await sleep(Math.max(0, 250 - (clock() - lastRequestAt)));
+      // After a 429, pace the recovery sweep without changing the normal schedule.
+      const spacing = Math.min(2000, 250 * 2 ** Math.min(3, transport.failures || 0));
+      if (lastRequestAt) await sleep(Math.max(0, spacing - (clock() - lastRequestAt)));
       lastRequestAt = clock();
       let page;
       try {
@@ -512,6 +514,7 @@ export async function scanCowOrders(state, config, fetchFn, nowMs) {
       } catch (error) {
         if (error.status === 429) {
           limited = true;
+          transport.rateLimited = (transport.rateLimited || 0) + 1;
           transport.failures = (transport.failures || 0) + 1;
           transport.nextAttemptAtMs = currentTime() + Math.max(error.retryAfterMs || 0, Math.min(1800000, 5000 * 2 ** Math.min(9, transport.failures - 1)));
           transport.lastError = error.message;

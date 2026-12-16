@@ -1,3 +1,4 @@
+import { sample } from '../shared/runtime-health.mjs';
 import { withDeadline, withAbortSignal, createDeadlineSignal } from '../shared/request-deadline.mjs';
 import { decodeOperationalCall, describeOperationalAction } from '../flap-monitor/operational-call-codec.mjs';
 import { USER_OPERATION_EVENT, receiptUserOperations, userOperationResult } from '../flap-monitor/erc4337-codec.mjs';
@@ -162,6 +163,27 @@ export function addressLogFilters(addresses, from, to) {
     .map(t => ({ fromBlock: hex(from), toBlock: hex(to), topics: t }));
 }
 
+// Archive providers may retain receipts but prune wallet-only eth_getLogs.
+// Require exactly one valid receipt per transaction before filtering locally.
+export function addressReceiptLogs(block, receipts, filters) {
+  if (!Array.isArray(receipts) || receipts.length !== block.transactions.length) throw Error('整块回执数量不完整');
+  const expected = new Set(block.transactions.map(t => lower(t.hash)));
+  const logs = [];
+  for (const receipt of receipts) {
+    if (!receipt || !expected.delete(lower(receipt.transactionHash)) ||
+        lower(receipt.blockHash) !== lower(block.hash) || num(receipt.blockNumber) !== num(block.number) ||
+        !['0x0', '0x1'].includes(receipt.status) || !Array.isArray(receipt.logs)) throw Error('整块回执与交易不匹配');
+    for (const l of receipt.logs) {
+      if (!l || l.removed || !Array.isArray(l.topics) || lower(l.transactionHash) !== lower(receipt.transactionHash)
+          || lower(l.blockHash) !== lower(block.hash) || num(l.blockNumber) !== num(block.number)) throw Error('整块日志与交易不匹配');
+      if (filters.some(f => f.topics.every((v,i) => v === null ||
+        (Array.isArray(v) ? v.includes(lower(l.topics[i])) : v === lower(l.topics[i]))))) logs.push(l);
+    }
+  }
+  if (expected.size) throw Error('整块回执缺失');
+  return logs;
+}
+
 // Flap policy: pure passive token receipts stay recorded, never promoted to a
 // purchase/official operation. Native transfers and mixed active calls stay urgent.
 export function observeFourmemeAddressTx(tx, receipt, catalog, { actorCovered = [], assets = KNOWN_ASSETS, keeperPriceOf } = {}) {
@@ -286,7 +308,7 @@ export function updateAddressHealth(state, { at, head, error, stallMs = 60000, r
 
 export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now = Date.now, wake = () => {}, stopped = () => false,
   enabled = true, catalog = FOURMEME_ADDRESS_CATALOG, actorCovered = () => [], feed = () => ({}), mergeSafeExecutions = false,
-  keeperTransferPrices, verifyBoundary, maxBlocks = 32, confirmations = 0, timeoutMs = 12000, roundTimeoutMs = 25000 } = {}) {
+  keeperTransferPrices, verifyBoundary, receiptRecovery = false, maxBlocks = 32, confirmations = 0, timeoutMs = 12000, roundTimeoutMs = 25000 } = {}) {
   if (catalog.length === 0 || catalog.some(a => !addressOK(a.address)) || new Set(catalog.map(a => a.address)).size !== catalog.length) throw Error('地址目录无效或重复');
   let task = null, runtime = { head: 0, lastAttemptAt: 0 };
   const read = () => store.state.fourmemeAddresses || { anchors: [], seen: {}, passive: [], health: {}, catalog: [] };
@@ -299,10 +321,144 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
     if (price === undefined && (asset === NATIVE_BNB || displayAsset(asset, KNOWN_ASSETS))) keeperTransferPrices.refresh();
     return price;
   };
+  // Both paths verify identical receipts, including parent links and a final
+  // canonical header. Only the live path may publish a new live cursor.
+  async function scanWindow(draft, end, call, blocks, notices, receiptsMode = false) {
+    const start = draft.cursor + 1, numbers = Array.from({ length: end - start + 1 }, (_, i) => start + i);
+    const filters = addressLogFilters(draft.catalog.map(a => a.address), start, end);
+    const [full, lists] = await Promise.all([blocks(numbers, true), receiptsMode ? [] :
+      call(filters.map(f => ({ method: 'eth_getLogs', params: [f] })))]);
+    const verified = new Map();
+    if (receiptsMode) {
+      for (const block of full) {
+        const [receipts] = await call([{method:'eth_getBlockReceipts', params:[block.number]}]);
+        lists.push(addressReceiptLogs(block, receipts, filters));
+        for (const receipt of receipts) verified.set(lower(receipt.transactionHash), receipt);
+      }
+    }
+    const byNumber = new Map(full.map(b => [num(b.number), b]));
+    let parent = draft.anchors.at(-1).hash;
+    for (const b of full) { if (lower(b.parentHash) !== parent) throw Error('地址监控区块父哈希不连续'); parent = lower(b.hash); }
+    const activations = new Map(draft.catalog.map(a => [a.address, a.activationBlock]));
+    const candidates = new Map();
+    for (const b of full) for (const tx of b.transactions) {
+      const height = num(b.number);
+      if (height > activations.get(lower(tx.from)) || height > activations.get(lower(tx.to))) candidates.set(lower(tx.hash), tx);
+    }
+    for (const list of lists) {
+      if (!Array.isArray(list)) throw Error('地址监控日志响应无效');
+      for (const l of list) {
+        const b = byNumber.get(num(l.blockNumber));
+        if (!b || l.removed || lower(l.blockHash) !== lower(b.hash)) throw Error('地址监控日志与主链区块不一致');
+        const tx = b.transactions.find(t => lower(t.hash) === lower(l.transactionHash));
+        if (!tx) throw Error('地址监控日志缺少所属交易');
+        candidates.set(lower(tx.hash), tx);
+      }
+    }
+    const txs = [...candidates.values()];
+    // Keep receipt batches bounded; a failed chunk prevents cursor advance.
+    for (let i = 0; i < txs.length; i += 20) {
+      const chunk = txs.slice(i, i + 20);
+      const receipts = receiptsMode ? chunk.map(t => verified.get(lower(t.hash))) : await call(chunk.map(t => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })));
+      for (const [j, tx] of chunk.entries()) {
+        const r = receipts[j], n = num(tx.blockNumber), b = byNumber.get(n);
+        if (!r || lower(r.transactionHash) !== lower(tx.hash) || lower(r.blockHash) !== lower(b.hash) || num(r.blockNumber) !== n || !['0x0', '0x1'].includes(r.status) || !Array.isArray(r.logs) || r.logs.some(l => l.removed || lower(l.blockHash) !== lower(b.hash) || lower(l.transactionHash) !== lower(tx.hash) || num(l.blockNumber) !== n)) throw Error('地址监控回执不完整或已重组');
+        const eligible = draft.catalog.filter(a => n > a.activationBlock);
+        const result = observeFourmemeAddressTx(tx, r, eligible, { actorCovered: actorCovered(), keeperPriceOf });
+        const id = `${lower(b.hash)}:${lower(tx.hash)}`;
+        if (result.silent.length || result.silentReason) {
+          const reason = result.silentReason || (result.passiveIncoming ? 'passive_token_income' : 'unknown_asset');
+          draft.passive.push({ id, block: n, tx: tx.hash, observedAt: now(), reason, eventCount: result.silent.length, events: result.silent.slice(0, 100),
+            ...(result.silentReason && { keeperNativeWei: result.keeperNativeWei }),
+            ...(result.keeperValueWei !== undefined && { keeperValueWei: result.keeperValueWei }) });
+          draft.silentTransactions = (draft.silentTransactions || 0) + 1;
+          if (reason === 'keeper_rebate') draft.keeperRebates = (draft.keeperRebates || 0) + 1;
+          if (reason === 'keeper_small_transfer') draft.keeperSmallTransfers = (draft.keeperSmallTransfers || 0) + 1;
+        }
+        if (!result.lines.length || draft.seen[id]) continue;
+        const detectedAt = now();
+        const chainAt = num(b.timestamp) * 1000;
+        if (!draft.endHash && chainAt > 0) sample('address.discovery', detectedAt - chainAt);
+        const safeExecution = mergeSafeExecutions && observedSafeExecution(tx, r, result);
+        if (safeExecution) result.lines[0] = 'Safe 执行成功（链上回执已核验）';
+        notices.push({ ...notice('关联地址观察', renderFourmemeAddressContent({ result, catalog: eligible,
+          txHash: tx.hash, block: n, observedAt: detectedAt, chainAt }), { txHash: tx.hash, block: n, chainAt,
+            ...(safeExecution ? { safeExecution } : {}) }),
+          ...(result.failed ? { template: 'red' } : {}),
+          title: result.failed ? 'Four.meme 关联地址观察｜交易失败' : 'Four.meme 关联地址观察' });
+        draft.seen[id] = { tx: tx.hash, block: n, detectedAt };
+      }
+    }
+    const [final] = await blocks([end]);
+    if (lower(final.hash) !== lower(full.at(-1).hash)) throw Error('地址监控提交前检测到重组');
+    draft.lastChainAt = num(final.timestamp) * 1000 || null;
+    draft.cursor = end;
+    draft.anchors = [...draft.anchors, ...full.map(b => ({ number: num(b.number), hash: lower(b.hash) }))].slice(-64);
+  }
+
+  let replaying = false;
+  const cold = g => !g.automatic && g.to - g.from + 1 > 10_000;
+  const ready = g => !cold(g) && !(g.retryAt > now()) && g.cursor < g.to;
+  async function backfill() {
+    const live = read();
+    if (!enabled || stopped() || replaying || !live.cursor || live.health?.failures ||
+        Math.max(runtime.head, feed().latestHeadBlock || 0) - confirmations - live.cursor > 4) return false;
+    const gap = live.realtimeGaps?.find(ready);
+    if (!gap) return false;
+    replaying = true;
+    const deadline = createDeadlineSignal(roundTimeoutMs);
+    const locate = () => read().realtimeGaps?.find(g => g.from === gap.from && g.to === gap.to && g.cursor === gap.cursor && g.endHash === gap.endHash);
+    try {
+      const rpc = rpcFactory ? rpcFactory({ history: true, receiptsMode: receiptRecovery, startedAt: now(), signal: deadline.signal }) : rpcBatch;
+      const call = calls => withDeadline(async () => {
+        deadline.signal.throwIfAborted();
+        if (stopped() || Math.max(runtime.head, feed().latestHeadBlock || 0) - confirmations - read().cursor > 8) throw Error('让行实时地址扫描');
+        const result = await rpc(calls);
+        if (!Array.isArray(result) || result.length !== calls.length) throw Error('补查批次不完整');
+        return result;
+      }, timeoutMs, deadline.signal);
+      const blocks = async (numbers, full = false) => (await call(numbers.map(n => ({ method: 'eth_getBlockByNumber', params: [hex(n), full] })))).map((b,i) => validBlock(b,numbers[i],full));
+      const draft = { ...structuredClone(gap), seen: {}, passive: [] }, notices = [];
+      if (!draft.catalog?.length || draft.anchors?.at(-1)?.number !== gap.cursor || !hashOK(gap.endHash)) throw Error('补查目录或边界缺失');
+      const [anchor, boundary] = await blocks([gap.cursor, gap.to]);
+      if (lower(anchor.hash) !== draft.anchors.at(-1).hash || lower(boundary.hash) !== gap.endHash) throw Error('补查边界已重组');
+      await scanWindow(draft, Math.min(gap.to, gap.cursor + (receiptRecovery ? 2 : 8)), call, blocks, notices, receiptRecovery);
+      if (draft.cursor === gap.to && draft.anchors.at(-1).hash !== gap.endHash) throw Error('补查结束锚点不符');
+      await store.transaction(async () => {
+        const state = read(), g = locate();
+        if (!g || stopped()) return;
+        const ledger = state.replaySeen ||= {};
+        for (const n of notices) {
+          const id = Object.keys(draft.seen).find(k => draft.seen[k].tx === n.fourmemeAddress.txHash);
+          if (!id || ledger[id] || state.seen[id]) continue;
+          ledger[id] = draft.seen[id];
+          await store.enqueue({ ...n, title: n.title + '｜历史补查' });
+        }
+        state.replaySeen = Object.fromEntries(Object.entries(ledger).slice(-4096));
+        state.replayProgressAt = now();
+        if (draft.cursor === g.to) state.realtimeGaps.splice(state.realtimeGaps.indexOf(g), 1);
+        else Object.assign(g, { cursor: draft.cursor, anchors: draft.anchors, retryAt: 0, failures: 0, lastError: '' });
+      }, { signal: deadline.signal });
+      wake();
+      return true;
+    } catch (error) {
+      if (!stopped()) await store.transaction(async () => {
+        const g = locate();
+        if (!g) return;
+        g.failures = (g.failures || 0) + 1;
+        g.retryAt = now() + Math.min(300_000, 5000 * 2 ** Math.min(6, g.failures));
+        g.lastError = error.message.slice(0,180);
+      });
+      throw error;
+    } finally { deadline.dispose(); replaying = false; }
+  }
+
   async function poll() {
     if (!enabled || stopped() || task) return false;
     const deadline = createDeadlineSignal(roundTimeoutMs, undefined, '地址监控单轮超时，保留游标，下轮恢复');
     const current = { signal: deadline.signal, startedAt: now(), deadlineAt: now() + roundTimeoutMs }; task = current;
+    const receiptsMode = receiptRecovery && runtime.fallbackUntil > now();
+    current.receiptsMode = receiptsMode;
     let roundRpc = rpcBatch;
     const assertActive = () => { current.signal.throwIfAborted(); if (task !== current || stopped()) throw Error('地址监控过期轮次已隔离'); };
     const call = calls => withDeadline(async () => { assertActive(); const values = await roundRpc(calls); assertActive(); if (!Array.isArray(values) || values.length !== calls.length) throw Error('地址监控 RPC 批次不完整'); return values; }, timeoutMs, current.signal);
@@ -311,10 +467,13 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
     try {
       roundRpc = rpcFactory ? rpcFactory(current) : rpcBatch;
       return await withAbortSignal(async () => {
-        const draft = structuredClone(read()), notices = [];
+        const base = read(), notices = [];
+        const draft = { ...base, anchors: [...base.anchors], seen: { ...base.seen }, passive: [...base.passive],
+          health: { ...base.health }, realtimeGaps: [] };
+        // Avoid copying the saved historical catalogs and ledgers on every new head.
         // Old anchors can disappear from live-only nodes. Do not ask such a
         // node for the old anchor before we even know how far behind we are.
-        const stale = draft.cursor !== undefined && (Math.max(feed().latestHeadBlock || 0, runtime.head) - draft.cursor > 2000
+        const stale = draft.cursor !== undefined && (Math.max(feed().latestHeadBlock || 0, runtime.head) - draft.cursor > 2000 || runtime.prunedFrom > draft.cursor + 1
           || now() - (draft.lastProgressAt || draft.health.lastSuccessAt || 0) > 300_000);
         const [headHex, savedAnchor] = await call([{ method: 'eth_blockNumber', params: [] },
           ...(draft.cursor === undefined || stale ? [] : [{ method: 'eth_getBlockByNumber', params: [hex(draft.cursor), false] }])]);
@@ -325,10 +484,11 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
           draft.cursor = target; draft.activatedAt = now(); draft.activationBlock = target;
           draft.lastProgressAt = now();
           draft.anchors = [{ number: target, hash: lower(anchor.hash) }];
-        } else if (target - draft.cursor > 2000) {
+        } else if (target - draft.cursor > 2000 ||
+            (target - draft.cursor > 20 && runtime.prunedFrom > draft.cursor + 1)) {
           // Publish the old checkpoint, uncovered interval, new anchor and
           // verified live window together. A failed window publishes none.
-          const boundary = target - Math.min(20, maxBlocks);
+          const boundary = target - Math.min(receiptsMode ? 3 : 20, maxBlocks);
           const [anchor] = await blocks([boundary]);
           if (verifyBoundary) {
             const other = validBlock(await verifyBoundary(boundary), boundary);
@@ -336,7 +496,7 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
           }
           const previous = draft.anchors.at(-1);
           if (previous?.number !== draft.cursor || !hashOK(previous.hash)) throw Error('地址旧锚点缺失，保留游标');
-          (draft.realtimeGaps ||= []).push({ from: draft.cursor + 1, to: boundary, cursor: draft.cursor,
+          draft.realtimeGaps.push({ automatic: true, from: draft.cursor + 1, to: boundary, cursor: draft.cursor,
             anchors: draft.anchors, endHash: lower(anchor.hash), recordedAt: now(), catalog: draft.catalog });
           draft.cursor = boundary;
           draft.anchors = [{ number: boundary, hash: lower(anchor.hash) }];
@@ -357,65 +517,9 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
         // Existing entries retain their activation height; newly added addresses
         // begin at the current confirmed head without replaying old history.
         draft.catalog = catalog.map(a => ({ ...a, activationBlock: draft.catalog.find(old => old.address === a.address)?.activationBlock ?? target }));
-        const end = Math.min(target, draft.cursor + maxBlocks);
+        const end = Math.min(target, draft.cursor + (receiptsMode ? Math.min(4, maxBlocks) : maxBlocks));
         if (end > draft.cursor) {
-          const start = draft.cursor + 1, numbers = Array.from({ length: end - start + 1 }, (_, i) => start + i);
-          const [full, lists] = await Promise.all([blocks(numbers, true),
-            call(addressLogFilters(catalog.map(a => a.address), start, end).map(f => ({ method: 'eth_getLogs', params: [f] })))]);
-          const byNumber = new Map(full.map(b => [num(b.number), b]));
-          let parent = draft.anchors.at(-1).hash;
-          for (const b of full) { if (lower(b.parentHash) !== parent) throw Error('地址监控区块父哈希不连续'); parent = lower(b.hash); }
-          const candidates = new Map();
-          for (const b of full) for (const tx of b.transactions) {
-            if (catalog.some(a => (a.address === lower(tx.from) || a.address === lower(tx.to)) && num(b.number) > draft.catalog.find(c => c.address === a.address).activationBlock)) candidates.set(lower(tx.hash), tx);
-          }
-          for (const list of lists) {
-            if (!Array.isArray(list)) throw Error('地址监控日志响应无效');
-            for (const l of list) {
-              const b = byNumber.get(num(l.blockNumber));
-              if (!b || l.removed || lower(l.blockHash) !== lower(b.hash)) throw Error('地址监控日志与主链区块不一致');
-              const tx = b.transactions.find(t => lower(t.hash) === lower(l.transactionHash));
-              if (!tx) throw Error('地址监控日志缺少所属交易');
-              candidates.set(lower(tx.hash), tx);
-            }
-          }
-          const txs = [...candidates.values()];
-          // Keep receipt batches bounded; a failed chunk prevents cursor advance.
-          for (let i = 0; i < txs.length; i += 20) {
-            const chunk = txs.slice(i, i + 20);
-            const receipts = await call(chunk.map(t => ({ method: 'eth_getTransactionReceipt', params: [t.hash] })));
-            for (const [j, tx] of chunk.entries()) {
-              const r = receipts[j], n = num(tx.blockNumber), b = byNumber.get(n);
-              if (!r || lower(r.transactionHash) !== lower(tx.hash) || lower(r.blockHash) !== lower(b.hash) || num(r.blockNumber) !== n || !['0x0', '0x1'].includes(r.status) || !Array.isArray(r.logs) || r.logs.some(l => l.removed || lower(l.blockHash) !== lower(b.hash) || lower(l.transactionHash) !== lower(tx.hash) || num(l.blockNumber) !== n)) throw Error('地址监控回执不完整或已重组');
-              const eligible = draft.catalog.filter(a => n > a.activationBlock);
-              const result = observeFourmemeAddressTx(tx, r, eligible, { actorCovered: actorCovered(), keeperPriceOf });
-              const id = `${lower(b.hash)}:${lower(tx.hash)}`;
-              if (result.silent.length || result.silentReason) {
-                const reason = result.silentReason || (result.passiveIncoming ? 'passive_token_income' : 'unknown_asset');
-                draft.passive.push({ id, block: n, tx: tx.hash, observedAt: now(), reason, eventCount: result.silent.length, events: result.silent.slice(0, 100),
-                  ...(result.silentReason && { keeperNativeWei: result.keeperNativeWei }),
-                  ...(result.keeperValueWei !== undefined && { keeperValueWei: result.keeperValueWei }) });
-                draft.silentTransactions = (draft.silentTransactions || 0) + 1;
-                if (reason === 'keeper_rebate') draft.keeperRebates = (draft.keeperRebates || 0) + 1;
-                if (reason === 'keeper_small_transfer') draft.keeperSmallTransfers = (draft.keeperSmallTransfers || 0) + 1;
-              }
-              if (!result.lines.length || draft.seen[id]) continue;
-              const detectedAt = now();
-              const chainAt = num(b.timestamp) * 1000;
-              const safeExecution = mergeSafeExecutions && observedSafeExecution(tx, r, result);
-              if (safeExecution) result.lines[0] = 'Safe 执行成功（链上回执已核验）';
-              notices.push({ ...notice('关联地址观察', renderFourmemeAddressContent({ result, catalog: eligible,
-                txHash: tx.hash, block: n, observedAt: detectedAt, chainAt }), { txHash: tx.hash, block: n, chainAt,
-                  ...(safeExecution ? { safeExecution } : {}) }),
-                ...(result.failed ? { template: 'red' } : {}),
-                title: result.failed ? 'Four.meme 关联地址观察｜交易失败' : 'Four.meme 关联地址观察' });
-              draft.seen[id] = { tx: tx.hash, block: n, detectedAt };
-            }
-          }
-          const [final] = await blocks([end]);
-          if (lower(final.hash) !== lower(full.at(-1).hash)) throw Error('地址监控提交前检测到重组');
-          draft.cursor = end;
-          draft.anchors = [...draft.anchors, ...full.map(b => ({ number: num(b.number), hash: lower(b.hash) }))].slice(-64);
+          await scanWindow(draft, end, call, blocks, notices, receiptsMode);
           draft.lastProgressAt = now();
         }
         draft.passive = draft.passive.slice(-100);
@@ -425,10 +529,23 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
         const healthNotice = updateAddressHealth(draft, { at: now(), head: Math.max(head, feed().latestHeadBlock || 0) - confirmations });
         if (healthNotice) notices.push(notice(healthNotice.title, healthNotice.content));
         draft.head = head;
-        await store.transaction(async () => { assertActive(); store.state.fourmemeAddresses = draft; for (const n of notices) await store.enqueue(n); }, { signal: current.signal });
+        await store.transaction(async () => {
+          assertActive();
+          const latest = read();
+          if (latest.realtimeGaps || draft.realtimeGaps.length) draft.realtimeGaps = [...(latest.realtimeGaps || []), ...draft.realtimeGaps];
+          else delete draft.realtimeGaps;
+          if (latest.replaySeen) Object.assign(draft, { replaySeen: latest.replaySeen, replayProgressAt: latest.replayProgressAt });
+          store.state.fourmemeAddresses = draft;
+          for (const n of notices) await store.enqueue(n);
+        }, { signal: current.signal });
+        runtime.prunedFrom = 0;
         assertActive(); wake(); return true;
       }, current.signal);
     } catch (error) {
+      const floor = error.message.match(/only the latest \d+ blocks.*fromBlock must be >= (\d+)/i);
+      if (floor && Number(floor[1]) <= runtime.head) runtime.prunedFrom = Number(floor[1]);
+      if (receiptsMode) runtime.fallbackUntil = 0;
+      else if (receiptRecovery && (floor || error.code === 'BSC_RPC_ALL_BACKED_OFF' || error.addressFailureKind === 'rate_limit')) runtime.fallbackUntil = now() + 15_000;
       if (!stopped()) await store.transaction(async () => {
         const state = store.state.fourmemeAddresses ||= { anchors: [], seen: {}, passive: [], catalog: [], health: {} };
         const healthNotice = updateAddressHealth(state, { at: now(), head: Math.max(runtime.head, state.head || 0, feed().latestHeadBlock || 0) - confirmations, error });
@@ -437,10 +554,13 @@ export function createFourmemeAddressMonitor({ store, rpcBatch, rpcFactory, now 
       wake(); throw error;
     } finally { deadline.dispose(); if (task === current) task = null; }
   }
-  return { poll, summary() {
+  return { poll, backfill, summary() {
     const s = read(), currentFeed = feed(), observedHead = Math.max(runtime.head || s.head || 0, currentFeed.latestHeadBlock || 0);
     return { enabled, intervalMs: 1000, confirmations, aiEnabled: false, catalog: s.catalog.length ? s.catalog : catalog,
-      gaps: (s.realtimeGaps || []).map(({ from, to, cursor, recordedAt }) => ({ from, to, cursor, recordedAt })),
+      receiptFallback: runtime.fallbackUntil > now(), replayProgressAt: s.replayProgressAt, replaying,
+      gaps: (s.realtimeGaps || []).map(g => ({ from: g.from, to: g.to, cursor: g.cursor, recordedAt: g.recordedAt,
+        cold: cold(g), failures: g.failures || 0, retryAt: g.retryAt, lastError: g.lastError })),
+      chainAgeMs: s.lastChainAt ? Math.max(0, now() - s.lastChainAt) : null,
       cursor: s.cursor, head: observedHead, lagBlocks: s.cursor === undefined ? null : Math.max(0, observedHead - confirmations - s.cursor),
       activatedAt: s.activatedAt, activationBlock: s.activationBlock, lastProgressAt: s.lastProgressAt, health: s.health, passiveRecords: s.passive.length, silentTransactions: s.silentTransactions || 0, keeperSmallRebates: s.keeperSmallRebates || 0, passivePolicy: 'flap-passive-token-silent',
       keeperRebates: s.keeperRebates || 0, keeperSmallTransfers: s.keeperSmallTransfers || 0, keeperQuotes: keeperTransferPrices?.summary?.(),

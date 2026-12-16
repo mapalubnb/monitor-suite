@@ -84,7 +84,8 @@ export function createRpcControl({ directory = '', now = Date.now, concurrency =
   async function withEndpoint(url, operation, signal, request = {}) {
     assertAvailable(url, request);
     const id = key(url);
-    const available = () => (active.get(id) || 0) < concurrency && (!request.history || !(activeHistory.get(id) || 0));
+    const capacity = r => r.background ? Math.max(1, concurrency - 1) : concurrency;
+    const available = () => (active.get(id) || 0) < capacity(request) && (!request.history || !(activeHistory.get(id) || 0));
     const occupy = () => { active.set(id, (active.get(id) || 0) + 1); if (request.history) activeHistory.set(id, (activeHistory.get(id) || 0) + 1); };
     if (request.speculative && (!available() || waiters.get(id)?.length)) {
       metrics.hedgeSkipped++;
@@ -92,7 +93,7 @@ export function createRpcControl({ directory = '', now = Date.now, concurrency =
     }
     if (!available()) await new Promise((resolve, reject) => {
       const queue = waiters.get(id) || [];
-      const item = { history: request.history, critical: request.critical, resolve: () => { occupy(); signal?.removeEventListener('abort', abort); resolve(); } };
+      const item = { background: request.background, history: request.history, critical: request.critical, resolve: () => { occupy(); signal?.removeEventListener('abort', abort); resolve(); } };
       const abort = () => { const index = queue.indexOf(item); if (index >= 0) queue.splice(index, 1); reject(signal.reason || new Error('RPC 已取消')); };
       queue.push(item); waiters.set(id, queue);
       if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
@@ -131,9 +132,9 @@ export function createRpcControl({ directory = '', now = Date.now, concurrency =
         if (request.history) activeHistory.set(id, Math.max(0, (activeHistory.get(id) || 1) - 1));
         const queue = waiters.get(id) || [];
         while ((active.get(id) || 0) < concurrency) {
-          const eligible = item => !item.history || !(activeHistory.get(id) || 0);
+          const eligible = item => (active.get(id) || 0) < capacity(item) && (!item.history || !(activeHistory.get(id) || 0));
           let index = queue.findIndex(item => eligible(item) && item.critical);
-          if (index < 0) index = queue.findIndex(item => eligible(item) && !item.history);
+          if (index < 0) index = queue.findIndex(item => eligible(item) && !item.history && !item.background);
           if (index < 0) index = queue.findIndex(eligible);
           if (index < 0) break;
           queue.splice(index, 1)[0].resolve();
@@ -201,7 +202,7 @@ export function rpcCacheTtl(payload) {
 }
 
 export function rpcReadLane(payload) {
-  const blockMethods = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getTransactionByHash', 'eth_getTransactionReceipt']);
+  const blockMethods = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getBlockReceipts', 'eth_getTransactionByHash', 'eth_getTransactionReceipt']);
   return (Array.isArray(payload) ? payload : [payload]).every(item => blockMethods.has(item.method)) ? 'block' : 'read';
 }
 

@@ -112,7 +112,21 @@ test('long server cooldown survives a later restart; exhausted 5xx retry stays s
   assert.throws(() => restored.assertAvailable(api), /退避中/);
   const fresh = harness();
   assert.throws(() => fresh.guard.recordFailure(api, new Response('unavailable', { status: 503 }), 'unavailable'), /503/);
-  assert.equal(fresh.guard.snapshot().states['https://four.meme:api'].until, 6000);
+  assert.equal(fresh.guard.snapshot().states['https://four.meme:path:/meme-api/v1/public/config'].until, 6000);
   assert.equal((await fresh.request(page)).status, 200);
   assert.equal(fresh.guard.snapshot().counters.serverErrors, 1);
+});
+
+test('502 冷却和恢复探测仅限制同路径，其他 API 仍可调度', async () => {
+  const h = harness();
+  assert.throws(() => h.guard.recordFailure(api, new Response('', { status: 502 }), ''), /502/);
+  await assert.rejects(h.request(api + '?id=1'), /退避中/);
+  assert.equal((await h.request(api + '/other')).status, 200);
+  h.at(9000);
+  let resolve;
+  const pending = h.request(api, () => new Promise(r => { resolve = r; }));
+  await Promise.resolve(); await Promise.resolve();
+  await assert.rejects(h.request(api + '?id=2'), /探测/);
+  assert.equal((await h.request(api + '/other')).status, 200);
+  resolve(ok()); await pending;
 });

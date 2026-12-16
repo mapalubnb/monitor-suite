@@ -134,3 +134,32 @@ test('live RPC overlaps only share strict in-flight full blocks and receipts, re
   await assert.rejects(retry([receipt], strict), /不完整/);
   assert.deepEqual(await retry([receipt], strict), ['ok']);
 });
+
+test('进度健康按业务上次成功和对应周期判断，空采样不伪造百分位数', async () => {
+  const { progressHealth, percentiles } = await import('./runtime-health.mjs');
+  assert.equal(progressHealth(null), '待验证');
+  assert.equal(progressHealth(1000,0,1000,32000),'延迟');
+  assert.equal(progressHealth(1000,0,1000,61000),'异常');
+  assert.equal(progressHealth(1000,0,600000,61000),'正常');
+  assert.equal(progressHealth(1000,1,1000,2000),'降级');
+  assert.equal(percentiles([]).p95,undefined);
+  assert.deepEqual(percentiles(Array.from({length:100},(_,i)=>100-i)),{count:100,p50:50,p95:95,p99:99});
+});
+
+test('三进程共用预算时后台拥塞不影响核心预留，超时会释放租约', async () => {
+  const directory=mkdtempSync(join(tmpdir(),'rpc-stress-'));
+  try {
+    const url='https://node.test';
+    const [fm,fl,cas]=Array.from({length:3},()=>createRpcControl({directory,limits:{'node.test':{concurrency:3,rps:30,burst:40}}}));
+    let resume;
+    const held=new Promise(resolve=>{resume=resolve;});
+    const tasks=[fm,fl].map(c=>c.withEndpoint(url,()=>held,undefined,{background:true,cost:8,operationTimeoutMs:2000}));
+    await new Promise(r=>setTimeout(r,50));
+    await assert.rejects(cas.withEndpoint(url,()=>assert.fail(),undefined,{speculative:true}),e=>e.rpcBudget);
+    assert.equal(await fl.withEndpoint(url,async()=>1,undefined,{critical:true}),1);
+    resume(); await Promise.all(tasks);
+    await assert.rejects(fm.withEndpoint(url,()=>new Promise(()=>{}),undefined,{operationTimeoutMs:20}));
+    assert.equal(fm.summary().active,0);
+    assert.equal(await cas.withEndpoint(url,async()=>2,undefined,{speculative:true}),2);
+  } finally { rmSync(directory,{recursive:true,force:true}); }
+});

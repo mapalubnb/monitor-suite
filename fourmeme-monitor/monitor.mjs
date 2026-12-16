@@ -1,3 +1,4 @@
+import { recordHealth, runtimeHealth, sample as timingSample, progressHealth } from '../shared/runtime-health.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
 import { createRpcControl, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
 import { readSnapshot, createSnapshotStore } from "../shared/snapshot-store.cjs";
@@ -234,6 +235,7 @@ const CONFIG = {
   // ── BSC RPC ──
   rpcPools: Object.fromEntries(['read', 'block', 'logs', 'historyblock', 'historyread'].map(lane => [lane,
     (process.env[`FOURMEME_RPC_${lane.toUpperCase()}_URLS`] || '').split(/[\s,]+/).filter(Boolean)])),
+  addressRpcUrls: (process.env.FOURMEME_ADDRESS_RPC_URLS || '').split(',').map(s => s.trim()).filter(Boolean),
   bscRpcUrls: [...new Set((process.env.FOURMEME_BSC_RPC_URLS || [
     "https://bsc.rpc.blxrbdn.com",
     "https://rpc.48.club",
@@ -659,6 +661,14 @@ function recordModuleMetric(metrics, name, sample = {}) {
     if (bucket.intervals.length > 120) bucket.intervals.shift();
   }
   bucket.finishedAt = finished;
+  timingSample('duration.' + name, durationMs);
+  if (sample.errorCount || sample.backoffCount) {
+    bucket.failures = (bucket.failures || 0) + 1;
+    bucket.lastFailureAt = finished;
+  } else if (sample.progress !== false) {
+    bucket.failures = 0;
+    bucket.lastSuccessAt = finished;
+  }
   bucket.lastDurationMs = durationMs;
   bucket.lastRunAt = Date.now();
   bucket.requestCount += Math.max(0, Math.round(Number(sample.requestCount) || 0));
@@ -685,10 +695,13 @@ function scheduleRuntimeMetricsWrite() {
     const modulesSummary = {};
     for (const name of Object.keys(moduleMetrics || {})) {
       modulesSummary[name] = summarizeModuleMetrics(moduleMetrics, name);
-      modulesSummary[name].intervalMs = modules.find(item => item.name === name)?.intervalMs || 0;
+      const m = modulesSummary[name];
+      m.intervalMs = modules.find(item => item.name === name)?.intervalMs || 0;
+      m.health = progressHealth(m.lastSuccessAt, m.failures, m.intervalMs);
     }
     const payload = {
       updatedAt: new Date().toISOString(),
+      performance: runtimeHealth(),
       uptimeSeconds: Math.round(process.uptime()),
       memory: { rss: memory.rss, heapUsed: memory.heapUsed, heapTotal: memory.heapTotal },
       modules: modulesSummary,
@@ -740,6 +753,11 @@ function scheduleRuntimeMetricsWrite() {
         const tmpFile = CONFIG.runtimeMetricsFile + ".tmp";
         writeFileSync(tmpFile, JSON.stringify(payload), "utf-8");
         renameSync(tmpFile, CONFIG.runtimeMetricsFile);
+        const { addresses: a, rpc, http, performance } = payload;
+        recordHealth(__dirname, performance, { cursor: a.cursor, lag: a.lagBlocks, age: a.chainAgeMs,
+          gaps: a.gaps.map(g => g.to - g.cursor), pending: a.pendingNotifications, fallback: a.receiptFallback,
+          waits: rpc.budgetWaits, rejected: rpc.budgetRejected, throttled: rpc.upstream429,
+          skipped: http.counters.skipped, serverErrors: http.counters.serverErrors });
       } catch (err) {
         log(`[性能] 指标写入失败：${err.message}`);
       }
@@ -766,7 +784,8 @@ function summarizeModuleMetrics(metrics, name) {
     : 0;
   return {
     runs: bucket.runs || 0,
-    finishedAt: bucket.finishedAt,
+    finishedAt: bucket.finishedAt, failures: bucket.failures || 0,
+    lastSuccessAt: bucket.lastSuccessAt, lastFailureAt: bucket.lastFailureAt,
     completionP95Ms: [...(bucket.intervals || [])].sort((a,b) => a-b)[Math.ceil((bucket.intervals?.length || 0)*0.95)-1] || 0,
     lastDurationMs: bucket.lastDurationMs || 0,
     avgDurationMs,
@@ -1290,6 +1309,7 @@ async function fetchSafe(url, opts = {}, timeoutMs = CONFIG.defaultTimeoutMs, re
           await delayFn(1_000 * (attempt + 1));
           continue;
         }
+        if (isFourmemeHttp(url)) fourmemeHttp.recordFailure(url, { status: 408, headers: new Headers() }, '本地请求超时');
         throw new Error(`请求超时 ${timeoutMs}ms (重试${maxRetries}次): ${url}`);
       }
       if (isTransientNetworkError(err)) {
@@ -1428,8 +1448,8 @@ const bscRpcInflight = new Map();
 const routedRpcPools = new Map();
 function rpcRequestPolicy(payload, moduleName = moduleMetricContext.getStore()?.moduleName) {
   const calls = Array.isArray(payload) ? payload : [payload];
-  return { payload, cost: calls.length, history: ['creatorDiscovery', 'actorHistory'].includes(moduleName),
-    critical: calls.length > 0 && calls.every(call => ['eth_getStorageAt', 'eth_getCode'].includes(call.method)) };
+  return { payload, cost: calls.length, history: ['creatorDiscovery', 'actorHistory', 'addressHistory'].includes(moduleName),
+    critical: (moduleName === 'addresses' && !calls.some(c => c.params?.[1] === true)) || calls.length > 0 && calls.every(call => ['eth_getStorageAt', 'eth_getCode'].includes(call.method)) };
 }
 function rpcLaneUrls(payload, moduleName = moduleMetricContext.getStore()?.moduleName) {
   const base = (Array.isArray(payload) ? payload : [payload]).some(item => item.method === 'eth_getLogs') ? 'logs' : rpcReadLane(payload);
@@ -1439,8 +1459,9 @@ function rpcLaneUrls(payload, moduleName = moduleMetricContext.getStore()?.modul
   const urls = configured?.length ? configured : fallback?.length ? fallback : CONFIG.bscRpcUrls;
   // Wallet-only log topics are unsupported by PublicNode. Keep this capability
   // filter local to the new module, without cooling down other users of RPC.
-  if (moduleName === 'addresses' && base === 'logs') {
-    const compatible = urls.filter(url => !/(^|\.)publicnode\.com$/.test(new URL(url).hostname));
+  if (['addresses', 'addressHistory'].includes(moduleName) && base === 'logs') {
+    const lanes = CONFIG.addressRpcUrls;
+    const compatible = [...new Set([...lanes, ...urls])].filter(url => !/(^|\.)publicnode\.com$/.test(new URL(url).hostname));
     if (!compatible.length) throw Error('地址监控需要支持钱包topic查询的日志RPC，当前节点要求指定合约地址');
     return compatible;
   }
@@ -1451,7 +1472,7 @@ function rpcLaneUrls(payload, moduleName = moduleMetricContext.getStore()?.modul
 function rpcPoolFor(payload) {
   const urls = rpcLaneUrls(payload);
   if (!urls.length) return bscRpcEndpointPool;
-  const key = JSON.stringify(urls);
+  const key = JSON.stringify([rpcRequestPolicy(payload).history, urls]);
   if (!routedRpcPools.has(key)) routedRpcPools.set(key, createRpcEndpointPool(urls,
     { isBackedOff: url => Boolean(currentBackoffState(getDomain(url))) || Boolean(rpcControl.cooldown(url)) }));
   return routedRpcPools.get(key);
@@ -1494,11 +1515,11 @@ async function requestBscRpcPayload(payload, timeoutMs, {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         }, timeoutMs);
-        if (!response.ok) control.failure(rpcUrl, new Error(`HTTP ${response.status}`), response, { payload });
+        if (!response.ok) control.failure(rpcUrl, new Error(`HTTP ${response.status}`), response, requestOptions);
         const parsed = await parseResponse(response, rpcUrl);
         for (const item of Array.isArray(parsed) ? parsed : [parsed]) if (item?.error) {
           const error = new Error(item.error.message || "RPC error");
-          control.failure(rpcUrl, error, undefined, { payload });
+          control.failure(rpcUrl, error, undefined, requestOptions);
           if (/rate.?limit|compute units|too many requests|usage limit|resource.*not available|method.*not (found|supported)/i.test(error.message)) throw error;
         }
         return parsed;
@@ -1506,7 +1527,7 @@ async function requestBscRpcPayload(payload, timeoutMs, {
         pool.succeed(lease);
         return parsed;
       } catch (err) {
-        control.failure(rpcUrl, err, undefined, { payload });
+        control.failure(rpcUrl, err, undefined, requestOptions);
         if (err.rpcBudget || err.rpcCooldown) pool.defer(lease);
         else pool.fail(lease);
         lastErr = err;
@@ -9279,6 +9300,7 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
             return result;
           }, { signal }) : fn();
           const result = await moduleMetricContext.run(metricSample, () => guard ? guard.run(invoke) : invoke());
+          if (result === false) metricSample.progress = false;
           if (firstRunStatus === "pending") firstRunStatus = "complete";
           metricSample.durationMs = Date.now() - startedAt;
           recordModuleMetric(moduleMetrics, name, metricSample);
@@ -9289,7 +9311,7 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
             githubCooldownLogAt = 0;
           }
           // warn if recovering from backoff skips (only notify if significant)
-          if (backoffSkips > 0 && name !== 'addresses') {
+          if (backoffSkips > 0 && !['addresses', 'addressHistory'].includes(name)) {
             const skipped = backoffSkips;
             backoffSkips = 0;
             log(`[${name}] 退避恢复：此前因风控跳过 ${skipped} 次检测，本轮已完成全量比对`);
@@ -9321,7 +9343,7 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
               log(`[${name}] ${err.message}`);
               githubCooldownLogAt = Date.now();
             }
-          } else if (name === 'addresses' && ['budget_wait', 'cooldown', 'rate_limit', 'head_not_ready'].includes(err.addressFailureKind)) {
+          } else if (['addresses', 'addressHistory'].includes(name) && ['budget_wait', 'cooldown', 'rate_limit', 'head_not_ready'].includes(err.addressFailureKind)) {
             metricSample.backoffCount = 1;
             if (snapshot.fourmemeAddresses?.health?.status === 'stalled') metricSample.errorCount = 1;
             recordModuleMetric(moduleMetrics, name, metricSample);
@@ -9354,7 +9376,7 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
             }
             // Safe owns a persisted, atomic incident/recovery notification pair.
             // Keep runtime error metrics without a second generic alert stream.
-            if (!['safe', 'addresses', 'frontendRender'].includes(name)) recordModuleError(name, err.message);
+            if (!['safe', 'addresses', 'addressHistory', 'frontendRender'].includes(name)) recordModuleError(name, err.message);
           }
         } finally {
           // A first pass is complete even if WSS has already queued another pass.
@@ -10005,13 +10027,15 @@ const fourmemeSafeMonitor = createFourmemeSafeMonitor({
 
 const fourmemeAddressConfig = readFourmemeAddressConfig();
 const fourmemeAddressMonitor = createFourmemeAddressMonitor({
-  ...fourmemeAddressConfig, store: monitorStore, rpcBatch: bscRpcBatch,
+  ...fourmemeAddressConfig, receiptRecovery: true, store: monitorStore, rpcBatch: bscRpcBatch,
   verifyBoundary: height => bscRpcCall('eth_getBlockByNumber', [blockTag(height), false]),
   keeperTransferPrices: IS_TEST_MODE ? undefined : createKeeperTransferPrices(),
   mergeSafeExecutions: fourmemeSafeConfig.enabled && fourmemeSafeConfig.apiKeys.length > 0,
   rpcFactory: round => createAddressRoundRpc({ signal: round.signal, id: round.startedAt, batchSize: RPC_BATCH_SIZE,
-    control: rpcControl,
-    pool: rpcPoolFor([{ method: 'eth_getLogs', params: [{}] }]), request: requestBscRpcPayload,
+    control: rpcControl, history: Boolean(round.history), receiptsMode: round.receiptsMode,
+    blockPool: rpcPoolFor([{ method: 'eth_getBlockByNumber', params: ['latest', true] }]),
+    pool: round.receiptsMode ? rpcPoolFor([{method:'eth_getBlockByNumber'}])
+      : rpcPoolFor([{ method: 'eth_getLogs', params: [{}] }]), request: requestBscRpcPayload,
     makePool: urls => createRpcEndpointPool(urls, { isBackedOff: url => Boolean(currentBackoffState(getDomain(url))) || Boolean(rpcControl.cooldown(url)) }),
   }),
   stopped: () => monitorStopping,
@@ -10058,7 +10082,14 @@ if (fourmemeSafeConfig.enabled) modules.push(createModuleRunner("safe", async ()
   return completed;
 }, fourmemeSafeConfig.intervalMs, false, { interval: fourmemeSafeMonitor.interval }));
 const addressRunner = fourmemeAddressConfig.enabled ? createModuleRunner('addresses', fourmemeAddressMonitor.poll, 1000, false) : null;
-if (addressRunner) modules.push(addressRunner);
+if (addressRunner) modules.push(addressRunner,
+  createModuleRunner('addressHistory', async () => {
+    try { return await fourmemeAddressMonitor.backfill(); }
+    catch (error) {
+      log('[地址历史补查] 保留断点 ' + error.message);
+      throw error;
+    }
+  }, 10_000, false));
 
 function calculateNextModuleDueAt(nextDueAt, intervalMs, now = Date.now()) {
   let next = nextDueAt + intervalMs;

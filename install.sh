@@ -127,6 +127,7 @@ if [ "$CURRENT_DIR" != "$SUITE_DIR" ]; then
   cp shared/change-history.mjs "$SHARED_DIR/"
   cp shared/transactional-outbox.mjs "$SHARED_DIR/"
   cp shared/snapshot-store.cjs "$SHARED_DIR/"
+  cp shared/runtime-health.mjs "$SHARED_DIR/"
   cp shared/rpc-control.mjs "$SHARED_DIR/"
   cp shared/request-deadline.mjs "$SHARED_DIR/"
   cp shared/rpc-budget.mjs "$SHARED_DIR/"
@@ -445,7 +446,12 @@ if [ -f "$SNAP" ]; then
       console.log('轻量检测：'+(rendered.lastCheckAt?Math.round((Date.now()-rendered.lastCheckAt)/1000)+'秒前':'等待首次检测')+' · 耗时 '+(rendered.lastCheckDurationMs||0)+'ms'+(rendered.probeError?' · '+rendered.probeError:''));
     }
     if(rendered.lastError) console.log('渲染异常：'+rendered.lastError);
-    if(runtime.rpc) console.log('RPC：请求 '+runtime.rpc.requested+' · 复用 '+runtime.rpc.reused+' · 冷却 '+runtime.rpc.cooled+' · 排队 '+runtime.rpc.queued+' · 本地预算等待 '+(runtime.rpc.budgetRejected||0)+' · 上游429 '+(runtime.rpc.upstream429||0)+' · 拒绝 '+(runtime.rpc.denied||0)+' · 超时 '+(runtime.rpc.timeouts||0));
+    if(runtime.performance){
+      const p=runtime.performance;
+      console.log('进程 CPU '+(p.cpuPercent??'-')+'% · 事件循环额外延迟 P99 '+(p.loopExcessP99Ms??'-')+'ms · 飞书卡片分片确认 '+(p.delivery?.acknowledgedParts||0)+' · 最近确认 '+fmtTime(p.delivery?.lastAckAt));
+      for(const [k,v] of Object.entries(p.timingsMs||{})) if(v.count)console.log(k+' 耗时 P50/P95/P99 '+[v.p50,v.p95,v.p99].join('/')+'ms · 样本 '+v.count);
+    }
+    if(runtime.rpc)console.log('RPC：请求 '+runtime.rpc.requested+' · 复用 '+runtime.rpc.reused+' · 冷却 '+runtime.rpc.cooled+' · 排队 '+runtime.rpc.queued+' · 本地预算等待 '+(runtime.rpc.budgetWaits||0)+' · 预算暂拒 '+(runtime.rpc.budgetRejected||0)+' · 上游429 '+(runtime.rpc.upstream429||0)+' · 拒绝 '+(runtime.rpc.denied||0)+' · 超时 '+(runtime.rpc.timeouts||0));
     if(s._notificationOutbox?.length) console.log('⚠️ 待发送：'+warn(s._notificationOutbox.length+' 条，自动重试'));
 
     section('03｜🪙 底池配置');
@@ -529,6 +535,8 @@ if [ -f "$SNAP" ]; then
     if(runtime.updatedAt)console.log('运行指标采样：'+fmtTime(runtime.updatedAt));
     if(feed.httpHead)console.log('创建者 HTTP 参照 '+feed.httpHead+'｜订阅落后 '+(feed.feedLag||0)+' 块｜核验 '+fmtTime(feed.httpCheckedAt));
     section('10｜👛 Four.meme 独立地址');
+    if(runtime.addresses?.gaps?.length)console.log('补查剩余 '+runtime.addresses.gaps.filter(g=>!g.cold).reduce((a,g)=>a+g.to-g.cursor,0)+' 块 · 大区间保留 '+runtime.addresses.gaps.filter(g=>g.cold).length+' 段 · 退避 '+runtime.addresses.gaps.filter(g=>g.retryAt>Date.now()).length+' 段');
+    if(runtime.addresses?.receiptFallback)console.log('实时日志受限，正在逐块核验回执');
     const addr=runtime.addresses||{},addrState=s.fourmemeAddresses||{},addrCatalog=addr.catalog||addrState.catalog||[];
     console.log('监控：'+(addr.enabled===false?'已关闭':addr.enabled?'已启用':'等待首次运行')+'｜地址 '+addrCatalog.length+' 个｜AI：关闭');
     console.log('触发：WSS 新区块＋1s HTTP 补扫｜'+((addr.confirmations??0)===0?'头块即扫，不延后':('延后 '+addr.confirmations+' 块核验'))+'｜WSS：'+(addr.feed?.connected?'已连接':'HTTP 兜底'));
@@ -768,7 +776,12 @@ if [ -f "$SNAP" ]; then
     console.log('状态：'+(health.length?warn('需要关注')+'｜'+health.join('｜'):ok('运行正常')));
     console.log('覆盖：页面 '+keys.length+' · 资源 '+totalAssets+' · 金库工厂 '+factoryItems.length+' · 链上金库 '+knownVaults.length);
     console.log('页面：'+(pageStats.map(p=>mdLink(p.label,p.url)).join(' · ')||'暂无快照'));
-    if(runtime.rpc)console.log('RPC：请求 '+runtime.rpc.requested+' · 复用 '+runtime.rpc.reused+' · 冷却 '+runtime.rpc.cooled+' · 排队 '+runtime.rpc.queued+' · 本地预算等待 '+(runtime.rpc.budgetRejected||0)+' · 上游429 '+(runtime.rpc.upstream429||0)+' · 拒绝 '+(runtime.rpc.denied||0)+' · 超时 '+(runtime.rpc.timeouts||0));
+    if(runtime.performance){
+      const p=runtime.performance;
+      console.log('进程 CPU '+(p.cpuPercent??'-')+'% · 事件循环额外延迟 P99 '+(p.loopExcessP99Ms??'-')+'ms · 飞书卡片分片确认 '+(p.delivery?.acknowledgedParts||0)+' · 最近确认 '+fmtTime(p.delivery?.lastAckAt));
+      for(const [k,v] of Object.entries(p.timingsMs||{})) if(v.count)console.log(k+' 耗时 P50/P95/P99 '+[v.p50,v.p95,v.p99].join('/')+'ms · 样本 '+v.count);
+    }
+    if(runtime.rpc)console.log('RPC：请求 '+runtime.rpc.requested+' · 复用 '+runtime.rpc.reused+' · 冷却 '+runtime.rpc.cooled+' · 排队 '+runtime.rpc.queued+' · 本地预算等待 '+(runtime.rpc.budgetWaits||0)+' · 预算暂拒 '+(runtime.rpc.budgetRejected||0)+' · 上游429 '+(runtime.rpc.upstream429||0)+' · 拒绝 '+(runtime.rpc.denied||0)+' · 超时 '+(runtime.rpc.timeouts||0));
 
     section('03｜🪙 Factory 底池');
     const factoryStatus=(fp.realtimeError??fp.lastError)||wssNeedsAttention?'需要关注':wssStarting?'连接中':wss.status==='degraded'?'部分可用':typeof headLag==='number'&&headLag>20?'存在延迟':'运行正常';
@@ -817,6 +830,7 @@ if [ -f "$SNAP" ]; then
     if(ci.historyAbandonments?.length) console.log('已放弃旧补扫：'+gaps(ci.historyAbandonments)+' · 未扫描；后续缺口仍自动补扫');
     console.log('核心校验：'+fmtTime(ci.lastCoreScanAt)+' · 扩展 '+fmtTime(ci.lastExtendedScanAt)+' · 代码 '+fmtTime(ci.lastCodeAuditAt));
     if(ci.lastCoreScanAt&&coreAge>coreLimit)console.log(warn('⚠️ 核心校验已 '+Math.floor(coreAge/1000)+' 秒未成功'));
+    if(runtime.scans?.health)console.log('核验进度 '+Object.entries(runtime.scans.health).map(([k,v])=>k+' '+v).join(' · ')+' · 落后 '+runtime.scans.integrityLag+' 块');
     for(const [label,h] of Object.entries(ci.scanHealth||{}))if(h.lastError)console.log(warn('核验 '+label+' 连续失败 '+h.failures+' 次 · 最近成功 '+fmtTime(h.lastSuccessAt)));
     error('历史查询',ci.eventHistoryError);error('最近异常',ci.lastError);
 

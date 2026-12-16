@@ -9,6 +9,9 @@ try { setPriority(0, 5); } catch {}
 async function launch() {
   if (browser?.isConnected()) return;
   const executablePath = process.env.FOURMEME_CHROMIUM_PATH || ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'].find(existsSync);
+  // A disconnected browser can leave a live server and stale page objects.
+  if (server) await server.close().catch(() => {});
+  page = context = browser = undefined;
   server = await chromium.launchServer({ executablePath, headless: true, host: '127.0.0.1', timeout: 20000,
     args: ['--disable-dev-shm-usage', '--blink-settings=imagesEnabled=false'], });
   process.send?.({ type: 'browser', pid: server.process().pid });

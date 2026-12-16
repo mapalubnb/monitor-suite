@@ -478,7 +478,33 @@ export async function runContractIntegrityStateScan({
   // A long audit can outlive a live node's historical state. Pin all fields
   // of one target together, including across batch boundaries. Core checks
   // keep a single height. Never relabel a result with a later chain head.
-  let pinned = scanBlock, sampledAt = now(), retriesLeft = 2;
+  // Only checkpoint already applied target groups. Never retain raw RPC data
+  // across cycles or reuse a partially read asset. Expiry forces a fresh sweep.
+  const lane = codeOnly ? 'code' : 'extended';
+  const resumable = beforeBatch && excludeCore && (extended || codeOnly);
+  const progress = resumable ? (state.scanResume ||= {}) : {};
+  const ttl = codeOnly ? state.codeAuditIntervalMs || 600_000 : state.extendedIntervalMs || 120_000;
+  if (!progress[lane] || now() - progress[lane].at >= ttl) progress[lane] = { at: now(), fields: {}, code: {}, assets: {} };
+  const done = progress[lane];
+  let partialError;
+  let pinned = scanBlock, sampledAt = now(), retriesLeft = 2, splits = 4;
+  const failed = Symbol('unverified');
+  async function isolatedRead(batch) {
+    try {
+      const rows = await runBatch(rpcBatch, batch);
+      if (rows.length !== batch.length) throw Error('合约核验批次返回不完整');
+      return rows;
+    } catch (error) {
+      if (!resumable || error.rpcBudget || /429|403|限流|预算|超时|timeout|无可用|header not found/i.test(error.message)) throw error;
+      if (batch.length > 1 && splits > 0) {
+        splits--;
+        const mid = Math.ceil(batch.length / 2);
+        return [...await isolatedRead(batch.slice(0, mid)), ...await isolatedRead(batch.slice(mid))];
+      }
+      partialError ||= error;
+      return batch.map(() => failed);
+    }
+  }
   async function scanBatch(calls, keys) {
     if (!beforeBatch) return { values: await runBatch(rpcBatch, calls), heights: calls.map(() => scanBlock) };
     const values = [], heights = [], pins = new Map();
@@ -498,14 +524,14 @@ export async function runContractIntegrityStateScan({
         return { ...call, params: [...call.params.slice(0, -1), numberToHex(height)] };
       });
       let results;
-      try { results = await runBatch(rpcBatch, batch); }
+      try { results = await isolatedRead(batch); }
       catch (error) {
         // Allow the provider to catch up to this exact pin. Do not replay preceding batches.
         if (!retriesLeft || !/header not found|预算暂满/i.test(error.message)) throw error;
         retriesLeft--;
         await new Promise(resolve => setTimeout(resolve, 450));
         await beforeBatch();
-        results = await runBatch(rpcBatch, batch);
+        results = await isolatedRead(batch);
       }
       if (results.length !== batch.length) throw Error('合约核验批次返回不完整');
       values.push(...results);
@@ -533,6 +559,7 @@ export async function runContractIntegrityStateScan({
   }
   const stateCalls = [];
   for (const entry of entries) {
+    if (done.fields[entry.address]) continue;
     if (entry.kind === 'ownerSafe') {
       for (const [field, slot] of [['guard', '0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8'],
         ['fallbackHandler', '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5']]) {
@@ -555,13 +582,19 @@ export async function runContractIntegrityStateScan({
   }
   const { values: stateResults, heights: stateBlocks } = await scanBatch(stateCalls.map(item => item.call), stateCalls.map(item => item.address));
   const newDerived = [];
+  const invalid = new Set();
+  for (const [i, item] of stateCalls.entries()) {
+    const raw = stateResults[i];
+    if (raw === failed || (beforeBatch && item.type === 'slot' && (typeof raw !== 'string' || !/^0x[0-9a-f]{64}$/i.test(raw)))) {
+      invalid.add(item.address);
+      partialError ||= Error('代理存储槽核验结果不完整');
+    }
+  }
   for (let index = 0; index < stateCalls.length; index++) {
     const scanBlock = stateBlocks[index];
     const item = stateCalls[index];
     const raw = stateResults[index];
-    if (beforeBatch && item.type === 'slot' && (typeof raw !== 'string' || !/^0x[0-9a-f]{64}$/i.test(raw))) {
-      throw Error('代理存储槽核验结果不完整');
-    }
+    if (invalid.has(item.address)) continue;
     if (state.catalog[item.address]?.kind === 'vaultFactory' && item.type === 'getter') {
       recordViewResult(state, item, scanBlock, raw, now());
     }
@@ -594,6 +627,7 @@ export async function runContractIntegrityStateScan({
   }
   for (const derived of newDerived) addCatalogEntry(state, derived.address, { ...derived, source: "onchain-getter", verified: true });
 
+  for (const item of stateCalls) if (!invalid.has(item.address)) done.fields[item.address] = true;
   const codeTargets = refreshCode;
   for (const entry of Object.values(state.catalog)) {
     if (entry.kind === 'roleEvents') continue;
@@ -603,16 +637,19 @@ export async function runContractIntegrityStateScan({
     const address = normalizeAddress(derived.address);
     if (address && !state.contracts[address]?.codeHash) codeTargets.add(address);
   }
-  const codeAddresses = [...codeTargets].filter(Boolean);
+  const codeAddresses = [...codeTargets].filter(a => a && !done.code[a]);
   const { values: codes, heights: codeBlocks } = await scanBatch(codeAddresses.map(address => ({ method: "eth_getCode", params: [address, blockTag] })), codeAddresses);
-  const codeComplete = codes.length === codeAddresses.length && codes.every(code => /^0x(?:[0-9a-f]{2})*$/i.test(code));
+  const codeComplete = codes.length === codeAddresses.length && codes.every(code => typeof code === 'string' && /^0x(?:[0-9a-f]{2})*$/i.test(code));
   if (codeOnly && !codeComplete) {
-    throw Error('代码核验结果不完整');
+    partialError ||= Error('代码核验结果不完整');
   }
   for (let index = 0; index < codeAddresses.length; index++) {
     const scanBlock = codeBlocks[index];
     const address = codeAddresses[index];
-    if (!/^0x(?:[0-9a-f]{2})*$/i.test(codes[index])) continue;
+    if (typeof codes[index] !== 'string' || !/^0x(?:[0-9a-f]{2})*$/i.test(codes[index])) {
+      if (resumable) partialError ||= Error('代码核验结果不完整');
+      continue;
+    }
     const code = String(codes[index]);
     const contract = state.contracts[address] || (state.contracts[address] = { address, getters: {}, slots: {} });
     if ((contract.lastCodeBlock || 0) > scanBlock) continue;
@@ -643,6 +680,7 @@ export async function runContractIntegrityStateScan({
     contract.codeBytes = Math.max(0, (code.length - 2) / 2);
     contract.selectors = selectors;
     contract.lastCodeBlock = scanBlock;
+    done.code[address] = true;
   }
 
   if (extended) {
@@ -651,6 +689,7 @@ export async function runContractIntegrityStateScan({
     const selected = [...addresses.slice(start), ...addresses.slice(0, start)].slice(0, trackedAssetLimit);
     const checks = [];
     for (const address of selected) {
+      if (done.assets[address]) continue;
       checks.push(
         { address, field: "spammerBlocked", call: { method: "eth_call", params: [{ to: FLAP_CORE_CONTRACTS.factory, data: encodeAddressCall("0xb87224d0", address) }, blockTag] }, type: "bool" },
         { address, field: "swapBlacklisted", call: { method: "eth_call", params: [{ to: FLAP_CORE_CONTRACTS.swapRegistry, data: encodeAddressCall("0xfe575a87", address) }, blockTag] }, type: "bool" },
@@ -659,10 +698,15 @@ export async function runContractIntegrityStateScan({
       );
     }
     const { values: checkResults, heights: checkBlocks } = await scanBatch(checks.map(item => item.call), checks.map(item => item.address));
-    if (beforeBatch && (checkResults.length !== checks.length || checkResults.some(value => typeof value !== "string" || !/^0x[0-9a-f]{64}$/i.test(value)))) {
-      throw Error('跟踪资产核验结果不完整，保留轮转位置');
+    const incomplete = new Set();
+    for (const [i, item] of checks.entries()) {
+      if (beforeBatch && (typeof checkResults[i] !== 'string' || !/^0x[0-9a-f]{64}$/i.test(checkResults[i]))) {
+        incomplete.add(item.address);
+        partialError ||= Error('跟踪资产核验结果不完整，保留轮转位置');
+      }
     }
     for (let index = 0; index < checks.length; index++) {
+      if (incomplete.has(checks[index].address)) continue;
       if (checkResults[index] == null) continue;
       const scanBlock = checkBlocks[index];
       const item = checks[index];
@@ -674,9 +718,13 @@ export async function runContractIntegrityStateScan({
       asset.lastCheckedAt = nowIso();
       asset.lastCheckedBlock = scanBlock;
     }
+    for (const address of selected) if (!incomplete.has(address)) done.assets[address] = true;
+    if (partialError) throw partialError;
     state.trackedAssetCursor = addresses.length > 0 ? (start + selected.length) % addresses.length : 0;
     state.lastExtendedScanAt = nowIso();
   }
+  if (partialError) throw partialError;
+  delete progress[lane];
   if (!excludeCore) state.lastCoreScanAt = nowIso();
   if (forceCodeAudit && codeComplete) state.lastCodeAuditAt = nowIso();
   if (!state.scanHealth) state.lastError = "";

@@ -4525,3 +4525,41 @@ test('证据分类型限量，保留其他文本和手工 HTML', async () => {
     for (const name of keep) assert.ok(names.includes(name));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('批间事件故障不污染扩展与代码核验，保留事件失败时间', async () => {
+  const state = createContractIntegrityState();
+  let events = 0;
+  const original = Date.now;
+  const ok = { changes: [], changed: false };
+  try {
+    await __testables.runFlapContractIntegrityPass(state, { extended: true, forceCodeAudit: true,
+      saveStateFn() {}, stateScanFn: async ({ extended, beforeBatch }) => {
+        if (extended) { Date.now = () => original() + 120000; await beforeBatch(); }
+        return ok;
+      }, eventScanFn: async () => { if (!events++) throw Error('429'); return ok; } });
+  } finally { Date.now = original; }
+  assert.equal(state.scanHealth.extended.completed, 1);
+  assert.equal(state.scanHealth.code.completed, 1);
+  assert.ok(state.scanHealth.events.lastFailureAt);
+});
+
+test('实时多地址备用节点分片，完整覆盖并拒绝尾片异常', async () => {
+  const original = globalThis.fetch, calls = [];
+  const address = Array.from({ length: 23 }, (_, i) => '0x' + (i + 1).toString(16).padStart(40,'0'));
+  let fail = false;
+  globalThis.fetch = async (_, options) => {
+    const p = JSON.parse(options.body);
+    if (p.method === 'eth_blockNumber') return { ok:true, json:async () => ({ result: '0x10' }) };
+    calls.push(p.params[0]);
+    return { ok:true, json:async () => fail && p.params[0].address.length===3 ? { error:{message:'tail failed'} } : {result:[]} };
+  };
+  const read = () => __testables.executeBscGetLogsRequest([{address,fromBlock:'0x2',toBlock:'0x8'}],
+    {history:false,rpcUrls:['https://bsc.publicnode.com']});
+  try {
+    __testables.resetBscRpcHealth(); await read();
+    assert.deepEqual(calls.flatMap(x=>x.address),address);
+    assert(calls.every(x=>x.fromBlock==='0x2' && x.toBlock==='0x8'));
+    fail=true; __testables.resetBscRpcHealth();
+    await assert.rejects(read(), /tail failed/);
+  } finally { globalThis.fetch=original; __testables.resetBscRpcHealth(); }
+});

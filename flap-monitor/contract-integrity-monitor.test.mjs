@@ -583,6 +583,9 @@ test('长轮次使用最近高度，单资产四项核验固定高度，失败�
   await assert.rejects(runContractIntegrityStateScan(options), /asset failure/);
   assert.equal(state.trackedAssetCursor, 2);
   assert.ok(!state.lastExtendedScanAt);
+  assert.ok(state.trackedAssets[addresses[21]].lastCheckedBlock);
+  assert.equal(state.trackedAssets[addresses[8]].lastCheckedBlock, undefined);
+  assert.ok(state.scanResume.extended.assets[addresses[2]]);
   fail = false;
   await runContractIntegrityStateScan(options);
   assert.equal(state.trackedAssetCursor, 22);

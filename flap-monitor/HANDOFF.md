@@ -1,5 +1,9 @@
 # Flap 监控交接
 
+## 2026/12/16 发布记录（Flap 1.10.74）
+
+共用层涉及 shared/rpc-budget、rpc-control、runtime-health、feishu-client、测试、安装脚本、版本及说明。全量本地 1077 项通过。无需新增依赖或必填配置。逐服务保留快照、队列与历史。 本模块修改 monitor、contract-integrity-monitor、early-signal-monitor、realtime-scheduler、对应测试及 MONITORING。四阶段分开调度，分片失败不提交窗口，保存有效进度。重启 Flap，关注公共节点限流与轮转时间。
+
 ## 2026/12/15 小程序目录采集修复记录（Suite 1.12.131 / Flap 1.10.73，已部署）
 
 - 生产日志截至 21:13 的前 24 小时包含 47 次目录退避、10 组初次 HTTP 503 后因退避被计入连续失败的记录。已用模拟 HTTP 响应复现。目录页当时不含完整应用列表，不能用来判定增删。runefun 详情 404 独立于目录问题。

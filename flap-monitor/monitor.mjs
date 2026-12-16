@@ -1,3 +1,4 @@
+import { recordHealth, runtimeHealth, sample, progressHealth } from '../shared/runtime-health.mjs';
 import { fetchSite, migrateSitePages } from './site-domain.mjs';
 import { annotateOwners } from './owner-catalog.mjs';
 import { createSafeAiService } from './safe-ai-analysis.mjs';
@@ -2574,18 +2575,19 @@ async function queryBscLogs(params, options) {
   let headLag = false;
   const timeoutMs = Math.max(4000, bscRpcTimeoutMs("eth_getLogs", params));
   const healthKey = history + ':' + JSON.stringify(urls) + (history.endsWith(':history') ? ':' + Math.floor(Number(params[0]?.fromBlock || 0) / 8192) : '');
-  for (const index of orderedBscRpcIndexes(healthKey, urls)) {
+  const historical = history.endsWith(':history');
+  const indexes = orderedBscRpcIndexes(healthKey, urls, { history: historical, critical: !historical });
+  // Prefer a single complete request. Use bounded slices only as fallback.
+  if (!historical && params[0]?.address?.length > 10 && Array.isArray(params[0].address)) {
+    const sliced = i => Number(new URL(urls[i]).hostname.endsWith('.publicnode.com'));
+    indexes.sort((a, b) => sliced(a) - sliced(b));
+  }
+  for (const index of indexes) {
     const url = urls[index];
     const from = Number(params[0]?.fromBlock || 0), to = Number(params[0]?.toBlock || 0);
     const host = new URL(url).hostname;
     const hasAddress = Array.isArray(params[0]?.address) ? params[0].address.length > 0 : Boolean(params[0]?.address);
     const publicAddressRequired = (host === 'publicnode.com' || host.endsWith('.publicnode.com')) && new URL(url).pathname === '/';
-    // Realtime keeps its existing routing. History may use complete sequential
-    // address batches; one failed batch rejects the entire window.
-    if (!history.endsWith(':history') && publicAddressRequired && Array.isArray(params[0]?.address) && params[0].address.length > 10) {
-      errors.push(host + ': 公共节点最多支持 10 个合约地址，完整查询交备用节点');
-      continue;
-    }
     if (!hasAddress && (publicAddressRequired || logRpcAddressRequired.get(url) > Date.now())) {
       errors.push(host + ': 不支持无合约地址的日志查询');
       continue;
@@ -2619,7 +2621,7 @@ async function queryBscLogs(params, options) {
       const results = [];
       for (const addresses of addressChunks) {
         const query = addresses ? [{ ...params[0], address: addresses }] : params;
-        const json = await fetchRpcJson(url, { jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: query }, timeoutMs, undefined, history.endsWith(':history'));
+        const json = await fetchRpcJson(url, { jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: query }, timeoutMs, undefined, historical, { critical: !historical });
         if (json?.error) throw new Error(json.error.message || "RPC error");
         if (!Array.isArray(json?.result)) throw new Error("eth_getLogs 返回非数组");
         results.push(...json.result);
@@ -2689,7 +2691,7 @@ async function executeBscRpcRequest(payload, preferenceKey, timeoutMs, validateR
   return json;
 }
 async function raceBscRpcRequest(payload, preferenceKey, timeoutMs, validateResponse, urls, options) {
-  const indexes = orderedBscRpcIndexes(preferenceKey, urls, { cost: Array.isArray(payload) ? payload.length : 1, history: options.history, critical: options.critical });
+  const indexes = orderedBscRpcIndexes(preferenceKey, urls, { cost: Array.isArray(payload) ? payload.length : 1, history: options.history, background: options.background, critical: options.critical });
   if (!indexes.length) throw new Error("所有 RPC 节点处于共享冷却，等待恢复");
   const controllers = [], errors = [];
   let settled = false, position = 0;
@@ -2705,7 +2707,7 @@ async function raceBscRpcRequest(payload, preferenceKey, timeoutMs, validateResp
       const controller = new AbortController(); controllers.push(controller);
       const startedAt = Date.now();
       try {
-        const json = await fetchRpcJson(url, payload, timeoutMs, controller.signal, Boolean(options.history), { critical: options.critical, speculative: secondary });
+        const json = await fetchRpcJson(url, payload, timeoutMs, controller.signal, Boolean(options.history), { critical: options.critical, background: options.background, speculative: secondary });
         if (!Array.isArray(json) && json?.error) throw new Error(json.error.message || "RPC error");
         if (Array.isArray(payload) ? !Array.isArray(json) : !json || !("result" in json)) throw new Error("RPC 返回无效结果");
         if (Array.isArray(json) && json.every(item => item?.error || item?.result == null)
@@ -6415,10 +6417,11 @@ async function runFlapContractIntegrityPass(state, {
   saveStateFn = saveContractIntegrityState,
   stateScanFn = runContractIntegrityStateScan,
   eventScanFn = scanContractIntegrityEvents,
+  lane = null,
 } = {}) {
   if (!CONFIG.contractIntegrityMonitor.enabled) return { changed: false, changes: [], state };
   state.coreIntervalMs = CONFIG.contractIntegrityMonitor.coreIntervalMs;
-  syncFlapContractIntegrityCatalog(state, snapshot, factoryPoolState);
+  if (!lane || lane === 'core') syncFlapContractIntegrityCatalog(state, snapshot, factoryPoolState);
   let stateResult = { changed: false, changes: [] }, stateError;
   const stateOptions = {
     state,
@@ -6436,6 +6439,7 @@ async function runFlapContractIntegrityPass(state, {
   };
   async function phase(name, operation) {
     const h = health[name] ||= { failures: 0, completed: 0 };
+    const startedAt = Date.now();
     h.lastAttemptAt = new Date().toISOString();
     try {
       const result = await operation();
@@ -6449,7 +6453,11 @@ async function runFlapContractIntegrityPass(state, {
       h.lastError = String(error.message).slice(0, 500);
       h.lastFailureAt = new Date().toISOString();
       throw error;
-    } finally { syncHealth(); }
+    } finally {
+      h.durationMs = Date.now() - startedAt;
+      sample('integrity.' + name, h.durationMs);
+      syncHealth();
+    }
   }
   const collect = result => {
     stateResult.changed ||= result.changed;
@@ -6461,18 +6469,23 @@ async function runFlapContractIntegrityPass(state, {
     state, rpcCall: (method, params) => bscRpcCall(method, params, { history: false }),
     latestBlock, maxBlocks, realtime: true, suppressFactoryUpgrade: CONFIG.factoryPoolMonitor.enabled,
   }));
-  try { await scanCore(); } catch (error) { stateError = error; }
+  if (!lane || lane === 'core') {
+    try { await scanCore(); } catch (error) { stateError = error; }
+  }
   let nextCoreAt = Date.now() + state.coreIntervalMs;
   const beforeBatch = async () => {
-    if (Date.now() < nextCoreAt) return;
-    await scanCore();
-    collect(await scanEvents(state.latestBlock, 50));
+    // Production lanes have independent clocks. During first baseline only,
+    // service live reads cooperatively without attributing faults to the caller.
+    if (lane || Date.now() < nextCoreAt) return;
+    try { await scanCore(); } catch (error) { stateError ||= error; }
+    try { collect(await scanEvents(stateError ? 0 : state.latestBlock, 50)); }
+    catch { /* recorded by phase; the final event check below retries */ }
     saveStateFn(CONFIG.contractIntegrityMonitor.stateFile, state);
     nextCoreAt = Date.now() + state.coreIntervalMs;
   };
   // Finish the asset rotation independently of the larger bytecode audit.
   // Background work leaves the critical reserve and does not race a hedge.
-  if (!stateError) {
+  {
     for (const name of [ ...(extended ? ['extended'] : []), ...(forceCodeAudit ? ['code'] : []) ]) {
       const codeOnly = name === 'code';
       try {
@@ -6483,12 +6496,13 @@ async function runFlapContractIntegrityPass(state, {
         })));
       } catch (error) {
         stateError ||= error;
-        if (health.core.lastError || health.events?.lastError) break;
+        // Keep running other due phases.
       }
     }
   }
   // State failures must not prevent independent live log scanning.
-  const eventResult = await scanEvents(stateError ? 0 : state.latestBlock,
+  const eventResult = lane && lane !== 'events' ? { changes: [], changed: false }
+    : await scanEvents(stateError || lane ? 0 : state.latestBlock,
     Math.min(CONFIG.contractIntegrityMonitor.eventMaxBlocksPerRun,
       state.latestBlock - (state.httpRealtimeLastBlock || state.latestBlock) > 100 ? 200 : 50));
   if (suppressNotifications && state.pendingChanges.length > 0) {
@@ -7003,15 +7017,25 @@ async function startMonitor() {
       ['registryDelivery', registryDeliveryJob], ['registryAudit', registryAuditJob], ['registryPending', registryPendingJob],
       ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiAudit', vaultUiAuditJob],
     ].map(([name, job]) => [name, job.snapshot()]));
-    writeFileSync(file + ".tmp", JSON.stringify({ updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), memory: process.memoryUsage(), jobs,
+    const metrics = { updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), performance: runtimeHealth(), memory: process.memoryUsage(), jobs,
       pagePending: pageDelivery.size(),
-      scans: { page: pageTimings, factory: factoryPoolState.lastRealtimeRunAt,
+      scans: { integrityLag: Math.max(0,(contractIntegrityState.latestBlock || 0) - (contractIntegrityState.httpRealtimeLastBlock || 0)),
+        health: Object.fromEntries(Object.entries(contractIntegrityState.scanHealth || {}).map(([k,h]) => [k,
+          progressHealth(h.lastSuccessAt, h.failures, k === 'code' ? contractIntegrityState.codeAuditIntervalMs :
+            k === 'extended' ? contractIntegrityState.extendedIntervalMs : contractIntegrityState.coreIntervalMs)])),
+        page: pageTimings, factory: factoryPoolState.lastRealtimeRunAt,
         integrity: contractIntegrityState.lastCoreScanAt, extended: contractIntegrityState.lastExtendedScanAt,
         code: contractIntegrityState.lastCodeAuditAt, integrityHealth: contractIntegrityState.scanHealth, safe: safeProposalState.lastSuccessAt }, registryPending: registryPendingHealth, miniApps: miniAppMonitor?.status(), pageHealth: snapshot.pageHealth || {}, vaultUi: vaultUiStatus(snapshot.vaultUiMonitor),
       publicPoolArchive: { count: Object.keys(earlySignalState.publicPoolArchive?.events || {}).length,
         summarySentAt: earlySignalState.publicPoolSummary?.sentAt, summaryError: earlySignalState.publicPoolSummary?.lastError },
       earlyScanTimings: earlySignalState.scanTimings || {}, cowTransport: earlySignalState.cowTransport || {},
-      ai: { enabled: false }, safeAi: safeAi?.status() || { enabled: false, health: 'unavailable' } }));
+      ai: { enabled: false }, safeAi: safeAi?.status() || { enabled: false, health: 'unavailable' } };
+    writeFileSync(file + ".tmp", JSON.stringify(metrics));
+    const { performance, scans, rpc } = metrics;
+    recordHealth(__dirname, performance, { cursor: contractIntegrityState.httpRealtimeLastBlock,
+      lag: scans.integrityLag, health: scans.health, pending: contractIntegrityState.pendingChanges.length,
+      completed: Object.fromEntries(Object.entries(scans.integrityHealth || {}).map(([k,h]) => [k,h.completed])),
+      waits: rpc.budgetWaits, rejected: rpc.budgetRejected, throttled: rpc.upstream429 });
     renameSync(file + ".tmp", file); lastMetricsAt = Date.now();
   }
   const rpcMetricsTimer = setInterval(() => {
@@ -7303,7 +7327,7 @@ async function startMonitor() {
   };
   let contractIntegrityMutationQueue = Promise.resolve();
   let contractIntegrityDeliveryPromise = null;
-  let contractIntegrityPollPromise = null;
+  const integrityFlights = new Map();
   let contractGrantDeliveryTimer = null;
   let contractIntegrityWsFeed = null;
   let contractIntegrityWsFingerprint = "";
@@ -7387,27 +7411,43 @@ async function startMonitor() {
     return result;
   }
 
-  async function contractIntegrityPoll({ suppressNotifications = false, forceExtended = false, forceCodeAudit = false } = {}) {
-    if (isShuttingDown || !CONFIG.contractIntegrityMonitor.enabled) return;
-    if (contractIntegrityPollPromise) return contractIntegrityPollPromise;
-    contractIntegrityPollPromise = runContractIntegrityPoll({ suppressNotifications, forceExtended, forceCodeAudit }).finally(() => { contractIntegrityPollPromise = null; });
-    return contractIntegrityPollPromise;
+  function contractIntegrityPoll({ suppressNotifications = false, forceExtended = false, forceCodeAudit = false } = {}) {
+    if (isShuttingDown || !CONFIG.contractIntegrityMonitor.enabled) return Promise.resolve();
+    const config = CONFIG.contractIntegrityMonitor;
+    const run = lane => {
+      if (integrityFlights.has(lane)) return integrityFlights.get(lane);
+      const job = runContractIntegrityPoll({
+        lane, suppressNotifications,
+        extendedDue: !lane || lane === 'extended', codeAuditDue: !lane || lane === 'code',
+      }).finally(() => integrityFlights.delete(lane));
+      integrityFlights.set(lane, job);
+      return job;
+    };
+    if (suppressNotifications || integrityFlights.has(null)) return run(null);
+    const jobs = [run('core'), run('events')];
+    for (const [name, last, period, force] of [
+      ['extended', contractIntegrityState.lastExtendedScanAt, config.extendedIntervalMs, forceExtended],
+      ['code', contractIntegrityState.lastCodeAuditAt, config.codeAuditIntervalMs, forceCodeAudit],
+    ]) {
+      const h = contractIntegrityState.scanHealth?.[name];
+      const retry = h?.failures ? Math.min(30_000, 1000 * 2 ** Math.min(5, h.failures)) : 0;
+      if (force || (Date.now() - (Date.parse(last) || 0) >= period &&
+        Date.now() - (Date.parse(h?.lastFailureAt) || 0) >= retry)) jobs.push(run(name));
+    }
+    return Promise.all(jobs);
   }
 
-  async function runContractIntegrityPoll({ suppressNotifications, forceExtended, forceCodeAudit }) {
-    const now = Date.now();
-    const extendedDue = forceExtended || now - (Date.parse(contractIntegrityState.lastExtendedScanAt || "") || 0) >= CONFIG.contractIntegrityMonitor.extendedIntervalMs;
-    const codeAuditDue = forceCodeAudit || now - (Date.parse(contractIntegrityState.lastCodeAuditAt || "") || 0) >= CONFIG.contractIntegrityMonitor.codeAuditIntervalMs;
+  async function runContractIntegrityPoll({ lane, suppressNotifications, extendedDue, codeAuditDue }) {
     try {
       // RPC scans mutate live state only in synchronous commit sections. Never hold the event queue across RPC awaits.
       await runFlapContractIntegrityPass(contractIntegrityState, {
         snapshot,
         factoryPoolState,
-        extended: extendedDue,
+        lane, extended: extendedDue,
         forceCodeAudit: codeAuditDue,
         suppressNotifications,
       });
-      await refreshContractIntegrityWsFeed();
+      if (!lane || lane === 'core' || lane === 'extended') await refreshContractIntegrityWsFeed();
     } catch (error) {
       await enqueueContractIntegrityMutation(() => {
         if (!Object.values(contractIntegrityState.scanHealth || {}).some(item => item.lastError)) {
@@ -7443,7 +7483,7 @@ async function startMonitor() {
       saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
       void scheduleContractIntegrityDelivery();
     } });
-  global.__contractIntegrityMutationDrain = async () => { await integrityHistoryJob.stop(); if (contractIntegrityPollPromise) await contractIntegrityPollPromise; await contractIntegrityMutationQueue; };
+  global.__contractIntegrityMutationDrain = async () => { await integrityHistoryJob.stop(); await Promise.allSettled([...integrityFlights.values()]); await contractIntegrityMutationQueue; };
   global.__contractIntegrityDeliveryDrain = async () => {
     if (contractIntegrityDeliveryPromise) await contractIntegrityDeliveryPromise;
   };
@@ -7775,7 +7815,7 @@ async function startMonitor() {
     if (isShuttingDown || !CONFIG.contractIntegrityMonitor.enabled) return;
     scheduleTask(async () => {
       const startedAt = Date.now();
-      try { await contractIntegrityPoll(); }
+      try { void contractIntegrityPoll().catch(error => log('[合约调度] ' + error.message)); }
       finally { scheduleContractIntegrityNext(Math.max(250, CONFIG.contractIntegrityMonitor.coreIntervalMs - (Date.now() - startedAt))); }
     }, delayMs);
   }

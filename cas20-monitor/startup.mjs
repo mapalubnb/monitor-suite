@@ -1,7 +1,7 @@
 import { createStartupNotifier } from '../shared/startup-notifier.mjs';
 import { FEATURES, REGISTRY, hex, isHash, requireValid, selector } from './events.mjs';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.0.2';
 const WINDOW_MS = 5 * 60_000;
 
 // All four values refer to one scanned height. A failed call must never be

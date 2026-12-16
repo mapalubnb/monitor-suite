@@ -315,7 +315,8 @@ function buildMonitorContext() {
       const stat = statSync(fmSnapPath);
       const snap = mergeActorCheckpoint(readStatusSnapshot(fmSnapPath, 'fourmeme'), dirname(fmSnapPath));
       const addresses = snap.fourmemeAddresses;
-      if (addresses) parts.push('独立地址实时游标 ' + addresses.cursor + '，状态 ' + addresses.health?.status + '，保留历史缺口 ' + (addresses.realtimeGaps?.length || 0) + ' 段');
+      if (addresses) parts.push('独立地址实时游标 ' + addresses.cursor + '，状态 ' + addresses.health?.status + '，保留历史缺口 ' + (addresses.realtimeGaps?.length || 0) + ' 段，未核验 ' +
+        (addresses.realtimeGaps || []).reduce((sum,g) => sum + g.to - g.cursor, 0) + ' 块');
       parts.push("=== Four.meme 监控快照 ===");
       parts.push(`更新时间: ${formatBeijingTime(stat.mtime)}`);
 

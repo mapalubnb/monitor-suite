@@ -2,7 +2,7 @@ import WebSocket from 'ws';
 import { createRpcControl } from '../shared/rpc-control.mjs';
 import { FILTER, requireValid, quantity } from './events.mjs';
 
-export const HTTP = 'https://bsc-rpc.publicnode.com,https://bsc.rpc.blxrbdn.com';
+export const HTTP = 'https://bsc.api.pocket.network,https://public-bsc-mainnet.fastnode.io,https://bsc-rpc.publicnode.com';
 export const WS = 'wss://bsc-rpc.publicnode.com,wss://bsc.publicnode.com';
 export function endpoints(value, protocol) {
   const urls = [...new Set(value.split(',').map(url => url.trim()).filter(Boolean))];

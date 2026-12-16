@@ -1,11 +1,11 @@
 // Select against every scope needed by a scan, not just the first head call.
 // Budget pressure is advisory; the shared admission control remains authoritative.
-export function addressRoundPool(pool, control) {
+export function addressRoundPool(pool, control, history = false, receiptsMode = false) {
   if (!control) return pool;
   const stages = [ ['eth_blockNumber'], ['eth_blockNumber', 'eth_getBlockByNumber'],
-    ['eth_getBlockByNumber'], ['eth_getLogs'], ['eth_getTransactionReceipt'] ]
-    .map(methods => ({ payload: methods.map(method => ({ method })), history: false,
-      critical: false, cost: methods.includes('eth_getLogs') ? 3 : 8 }));
+    ['eth_getBlockByNumber'], ...(receiptsMode ? [['eth_getBlockReceipts']] : [['eth_getLogs'], ['eth_getTransactionReceipt']]) ]
+    .map(methods => ({ payload: methods.map(method => ({ method })), history,
+      critical: !history, cost: methods.includes('eth_getLogs') ? 3 : 8 }));
   return { ...pool, acquire(excluded, options = {}) {
     return pool.acquire(excluded, {
       available: url => (!options.available || options.available(url)) && stages.every(r => !control.cooldown(url, r)),
@@ -25,12 +25,15 @@ export function addressRpcFailure(error) {
 
 // Pin one scan to one provider. Otherwise a fast provider's head can be newer
 // than the provider serving the following logs/receipts at zero confirmations.
-export function createAddressRoundRpc({ pool, makePool, request, control, batchSize = 8,
+export function createAddressRoundRpc({ pool, makePool, request, control, blockPool, history = false, receiptsMode = false, batchSize = 8,
   signal, delay = ms => new Promise(resolve => setTimeout(resolve, ms)), id = Date.now() }) {
   let pinnedPool = null;
   let provider = '';
-  const eligiblePool = addressRoundPool(pool, control);
+  const eligiblePool = addressRoundPool(pool, control, history, receiptsMode);
   return async function rpcBatch(calls) {
+    // Only offload full transaction bodies. Head, logs, receipts and final
+    // header stay pinned. The caller verifies every parent and the final hash.
+    const separate = blockPool && calls.every(c => c.method === 'eth_getBlockByNumber' && c.params[1] === true);
     const output = [];
     for (let offset = 0; offset < calls.length; offset += batchSize) {
       const chunk = calls.slice(offset, offset + batchSize);
@@ -39,7 +42,7 @@ export function createAddressRoundRpc({ pool, makePool, request, control, batchS
       for (let attempt = 0; attempt < 3; attempt++) {
         signal?.throwIfAborted();
         try {
-          values = await request(payload, 8000, { pool: pinnedPool || eligiblePool,
+          values = await request(payload, 8000, { pool: separate ? blockPool : pinnedPool || eligiblePool,
             dedupeKeySuffix: `addresses-round:${id}`,
             parseResponse: async (response, url) => {
               provider = new URL(url, 'https://rpc.invalid').hostname;
@@ -63,7 +66,7 @@ export function createAddressRoundRpc({ pool, makePool, request, control, batchS
                 }
                 return row.result;
               });
-              pinnedPool ||= makePool([url]);
+              if (!separate) pinnedPool ||= makePool([url]);
               return result;
             },
           });

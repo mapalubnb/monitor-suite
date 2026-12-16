@@ -1,3 +1,4 @@
+import { acknowledged } from './runtime-health.mjs';
 import { formatBeijingTime, formatDisplayText } from "./display-format.cjs";
 import { splitCardMarkdown, splitUnicodeText } from './card-markdown.mjs';
 /**
@@ -699,6 +700,7 @@ export async function sendCard(title, content, template = "red", opts = {}, tran
     if (res.code !== 0) throw new Error(`code=${res.code}: ${res.msg}`);
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error("飞书发送成功响应缺少 message_id");
+    acknowledged();
     sentParts[i] = messageId;
     if (opts.onPartSent) await opts.onPartSent(sentParts);
     if (!firstMessageId) firstMessageId = messageId;
