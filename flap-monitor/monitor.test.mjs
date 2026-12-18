@@ -2800,6 +2800,60 @@ test("integrity delivery drains a bounded batch without dropping remaining chang
   assert.equal(state.pendingChanges[0].id, "change-8");
 });
 
+test('83 份审计独立限并发，原卡补充失败重启重试，首发失败复用投递标识', async () => {
+  const { createAuditDispatcher, editAudit } = await import('./audit-delivery.mjs');
+  const changes = Array.from({length:83}, (_,i) => ({ id:'id'+i,eventKey:'key'+i,type:'event',
+    address:'0x90497450f2a706f1951b5bdda52b4e5d16f34c06', field:'Vault 审计报告提交',
+    logIndex:i, audit:{token:'0x'+(i+1).toString(16).padStart(40,'0')} }));
+  let state = {pendingChanges:[...changes]};
+  const sent = [], edited = [], attempts = [];
+  let sending = 0, editing = 0, maxSend = 0, maxEdit = 0;
+  const wait = () => new Promise(resolve => setImmediate(resolve));
+  const worker = retry => createAuditDispatcher(state, { canSend:()=>true, log:()=>{}, spacing:0,
+    send: auditItem => __testables.deliverFlapContractIntegrityChanges(state, {
+      auditItem, separateAudits:true, saveStateFn:()=>{}, resolveAuditFn:async()=>[],
+      sendCardFn:async (_t,_c,_color,_file,opts) => {
+        attempts.push(opts.deliveryId);
+        maxSend = Math.max(maxSend,++sending);
+        await wait(); sending--;
+        if (!retry && auditItem.id === 'id1') throw Error('offline');
+        sent.push(auditItem.id); return 'card-'+auditItem.id;
+      },
+    }),
+    edit: key => editAudit(state,key,{ save:()=>{},log:()=>{},
+      resolve:async ([c]) => {
+        maxEdit = Math.max(maxEdit,++editing);
+        await wait(); editing--;
+        return [{...c,audit:{...c.audit,vault:'0x'+'aa'.repeat(20)}}];
+      },
+      patch:async id=>{
+        assert.equal(id,'card-'+state.auditEdits[key].change.id);
+        if (!retry && key==='key0') throw Error('temporary');
+        edited.push(id);
+      },
+    }),
+  });
+  for (const retry of [false,true]) {
+    const queue = worker(retry);
+    queue.pump(); queue.pump();
+    for (let i=0; i<300 && edited.length<(retry?83:81); i++) await wait();
+    await queue.stop();
+    if (!retry) {
+      assert.equal(sent.length,82);
+      assert.equal(edited.length,81);
+      assert.equal(state.auditEdits.key0.attempts,1);
+      state = JSON.parse(JSON.stringify(state));
+      state.auditEdits.key0.nextAt = 0;
+    }
+  }
+  assert.deepEqual([maxSend,maxEdit],[3,2]);
+  assert.equal(new Set(sent).size,83);
+  assert.equal(new Set(edited).size,83);
+  assert.equal(attempts.filter(x=>x==='flap-audit:id1').length,2);
+  assert.equal(state.pendingChanges.length,0);
+  assert.deepEqual(state.auditEdits,{});
+});
+
 test('审计关联查询不阻塞首次推送，完成后仅编辑原卡并保留其他待发送变更', async () => {
   const token = '0x4dfe693e1b9c7c2f99b870adafccfaa6590f7777';
   const change = { id: 'audit', type: 'event', field: 'Vault 审计报告提交',

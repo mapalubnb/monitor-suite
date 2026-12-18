@@ -18,6 +18,7 @@ import {
   extractBytecodeSelectors,
   ingestContractIntegrityEvent,
   loadContractIntegrityState,
+  saveContractIntegrityState,
   migrateContractIntegrityState,
   runContractIntegrityStateScan,
   scanContractIntegrityEvents,
@@ -27,6 +28,55 @@ import {
 const { __testables } = await import("./contract-integrity-monitor.mjs");
 
 const auditFixture = JSON.parse(readFileSync(new URL('./fixtures/vault-audit-stocks.json', import.meta.url), 'utf8'));
+
+test('满缓存补扫 83 份旧报告，断线重放、重启与重组分别处理', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'audit-backfill-'));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const path = join(dir, 'ci.json');
+  const state = createContractIntegrityState();
+  const block = 139998046;
+  Object.assign(state, { httpEventLastBlock: 139998022, eventHistoryEndBlock: 140000018,
+    httpRealtimeLastBlock: 140003600 });
+  for (let i = 0; i < 5000; i++) state.recentEvents['busy' + i] = { blockNumber: 140003010 + i % 500 };
+  const events = Array.from({ length:83 }, (_, i) => ({ ...auditFixture.event,
+    topics: [auditFixture.event.topics[0], '0x' + (i+1).toString(16).padStart(64, '0')],
+    blockNumber: '0x' + block.toString(16), logIndex:'0x' + (645+i).toString(16), blockHash:'0x'+'ab'.repeat(32) }));
+  const poll = (s, broken = false) => scanContractIntegrityEvents({ state:s, latestBlock:140003600,
+    rpcCall: async (_method, [filter]) => {
+      if (broken) throw Error('disconnect');
+      return filter.address.includes(FLAP_CORE_CONTRACTS.vaultPortal) ? events : [];
+    } });
+  await assert.rejects(poll(state, true), /disconnect/);
+  assert.equal(state.httpEventLastBlock,139998022);
+  assert.equal((await poll(state)).changes.length,83);
+  assert.equal(state.httpEventLastBlock,140000018);
+  assert.equal(new Set(state.pendingChanges.map(x=>x.audit.token)).size,83);
+  acknowledgeContractIntegrityChanges(state,state.pendingChanges.map(x=>x.id));
+  saveContractIntegrityState(path,state);
+  const next = loadContractIntegrityState(path);
+  assert.equal(Object.keys(next.recentEvents).length,5000);
+  next.httpEventLastBlock = 139998022;
+  assert.equal((await poll(next)).changes.length,0);
+  assert.ok(ingestContractIntegrityEvent(next,events[0]).duplicate);
+  assert.equal(ingestContractIntegrityEvent(next,{...events[0],removed:true}).change.type,'reorg');
+  assert.ok(ingestContractIntegrityEvent(next,{...events[0],blockHash:'0x'+'cd'.repeat(32)}).change.audit);
+});
+
+test('工厂高频业务日志不挤占去重缓存，权限、升级与回滚仍然处理', () => {
+  const state = createContractIntegrityState();
+  const address = '0x88be5f4992ad1d825b640f62e0325689a2eb44df';
+  state.catalog[address] = { address, kind:'vaultFactory', verified:true };
+  const event = { ...auditFixture.event, address, topics:['0x6434d4c5761c75c8903ccdb50bb92b717249873aa776b96f0cef107926cd4f6b'] };
+  for (let i = 0; i < 5001; i++) {
+    assert.equal(ingestContractIntegrityEvent(state,{...event,logIndex:'0x'+i.toString(16)}).processed,false);
+  }
+  assert.equal(Object.keys(state.recentEvents).length,0);
+  for (const i of [0,1,3]) {
+    const log = {...event,logIndex:'0x'+i,topics:[CONTRACT_INTEGRITY_FACTORY_EVENT_TOPICS[i]]};
+    assert.ok(ingestContractIntegrityEvent(state,log).change);
+    assert.equal(ingestContractIntegrityEvent(state,{...log,removed:true}).change.type,'reorg');
+  }
+});
 test('真实审计事件直接识别代币并使用事件区块，不混淆代币与金库', async () => {
   const state = createContractIntegrityState();
   state.latestBlock = 124543332;

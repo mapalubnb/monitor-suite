@@ -10,6 +10,7 @@ import { SAFE_QUEUE_API_BASE_URL } from './safe-queue-api.mjs';
 import { followFeed } from '../shared/cas20-feed.mjs';
 const casQueue = followFeed();
 import { createDeadlineSignal, withDeadline } from '../shared/request-deadline.mjs';
+import { createAuditDispatcher, auditTiming, editAudit, queueAuditEdit } from './audit-delivery.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
 import { shareLiveBatches, createRpcControl, rpcCacheTtl, createRpcErrorLogger, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
 import { createPageDelivery } from './page-delivery.mjs';
@@ -78,7 +79,7 @@ import {
   readyContractIntegrityChanges,
   resolveVaultAuditDetails,
   contractIntegritySubscriptionAddresses,
-  ingestContractIntegrityEvent,
+  ingestContractIntegrityEvent, skipFactoryActivity,
   loadContractIntegrityState,
   runContractIntegrityStateScan,
   saveContractIntegrityState,
@@ -3625,6 +3626,7 @@ function createFactoryPoolWsFeed({
   topics,
   topicFilter,
   subscription = "logs",
+  eventStatusIntervalMs = 0,
   onRemoved,
   label = "Flap Factory WSS",
   onEvent,
@@ -3787,7 +3789,10 @@ function createFactoryPoolWsFeed({
         return;
       }
       endpoint.lastEventAt = nowIso();
-      emitStatus();
+      if (!eventStatusIntervalMs || Date.now() - (endpoint.statusSentAt || 0) >= eventStatusIntervalMs) {
+        endpoint.statusSentAt = Date.now();
+        emitStatus();
+      }
       void Promise.resolve(onEvent?.(event, endpoint.url)).catch(error => {
         logFn(`[${label}] 事件处理失败：${error.message}`);
       });
@@ -6520,66 +6525,59 @@ async function runFlapContractIntegrityPass(state, {
   };
 }
 
-const contractAuditFlights = new Set();
+function resolveAuditDetails(changes) {
+  return resolveVaultAuditDetails(changes, {
+    rpcCall: (method, params) => bscRpcCall(method, params, { history: true }),
+    resolveMetadata: tokens => resolveFactoryPoolTokenMetadata(tokens, {
+      rpcBatchFn: calls => bscRpcBatch(calls, { history: true }),
+    }),
+  });
+}
+
+function auditPatch(patchCardFn) {
+  return (id, title, content) => {
+    const opts = alertMentionCardOptions();
+    if (isTooLongForSingleCard(content, title, 'red', opts)) throw Error('补充内容超过单卡容量');
+    return patchCardFn(id, title, content, 'red', opts);
+  };
+}
+
 async function deliverFlapContractIntegrityChanges(state, {
   titlePrefix = "",
   sendCardFn = sendCardViaApi,
   saveStateFn = saveContractIntegrityState,
   acknowledgeFn = acknowledgeContractIntegrityChanges,
-  resolveAuditFn = sendCardFn === sendCardViaApi ? changes => resolveVaultAuditDetails(changes, {
-    rpcCall: (method, params) => bscRpcCall(method, params, { history: true }),
-    resolveMetadata: tokens => resolveFactoryPoolTokenMetadata(tokens, {
-      rpcBatchFn: calls => bscRpcBatch(calls, { history: true }),
-    }),
-  }) : null,
+  resolveAuditFn = sendCardFn === sendCardViaApi ? resolveAuditDetails : null,
   patchCardFn = patchCard,
   enrichmentTimeoutMs = 20_000,
+  auditItem, separateAudits = false,
 } = {}) {
-  const pending = readyContractIntegrityChanges(state);
-  // Keep an audit in a single compact card so a later edit never replaces one
-  // fragment of a mixed/multipart notification and hides other changes.
+  const pending = auditItem ? [auditItem] : readyContractIntegrityChanges(state).filter(c => !separateAudits || !c.audit);
   const auditIndex = pending.slice(0, 8).findIndex(change => change.audit);
   const changes = pending.slice(0, auditIndex === 0 ? 1 : auditIndex > 0 ? auditIndex : 8);
-  if (changes.length === 0) return { sent: false, changes: [], grantDeferred: (state.pendingChanges || []).length > 0 };
+  if (changes.length === 0) return { sent: false, changes: [], grantDeferred: state.pendingChanges.some(c => c.permission?.kind === 'grantUsed') };
   const kinds = changes.map(change => change.permission?.kind);
   const title = `${titlePrefix}${changes.every(change => change.audit) ? "审计报告提交"
     : kinds.every(kind => kind === 'roleAdmin') ? 'Flap 角色管理权限变更'
     : kinds.every(kind => kind === 'grantUsed') ? 'Flap 审计授权使用待核验'
     : 'Flap 合约与配置完整性变更'}`;
   const content = buildContractIntegrityContent(changes, state);
-  const messageId = await sendAlertCard(
-    sendCardFn,
-    title,
-    content,
-    "red",
-  );
+  const first = changes[0], started = Date.now();
+  const messageId = first.audit
+    ? await sendCardFn(title, content, 'red', undefined, { ...alertMentionCardOptions(), deliveryId: 'flap-audit:' + first.id })
+    : await sendAlertCard(sendCardFn, title, content, 'red');
   if (!messageId) return { sent: false, changes };
-  await acknowledgeFn(state, changes.map(change => change.id));
-  saveStateFn(CONFIG.contractIntegrityMonitor.stateFile, state);
-  let enrichmentPromise;
-  if (resolveAuditFn && changes.some(change => change.audit?.token)) {
-    if (contractAuditFlights.size >= 2) {
-      log('[Flap 审计关联] 补充任务繁忙，已保留代币和交易原提醒');
-    } else {
-      const snapshot = { catalog: structuredClone(state.catalog || {}) };
-      const originals = structuredClone(changes);
-      enrichmentPromise = withDeadline(() => resolveAuditFn(structuredClone(originals)), enrichmentTimeoutMs,
-        undefined, '审计关联补充超时').catch(error => {
-          log(`[Flap 审计关联] 查询失败：${error.message}`);
-          return originals.map(change => ({ ...change, audit: { ...change.audit, lookupFailed: true } }));
-        }).then(async enrichedChanges => {
-          if (originals.some(change => state.recentEvents?.[change.eventKey]?.removed)) return;
-          const enriched = buildContractIntegrityContent(enrichedChanges, snapshot);
-          const opts = alertMentionCardOptions();
-          if (enriched !== content && !isTooLongForSingleCard(content, title, 'red', opts)
-            && !isTooLongForSingleCard(enriched, title, 'red', opts)) {
-            await patchCardFn(messageId, title, enriched, 'red', opts);
-          }
-        }).catch(error => log(`[Flap 审计关联] 卡片补充失败，原提醒保留：${error.message}`))
-        .finally(() => contractAuditFlights.delete(enrichmentPromise));
-      contractAuditFlights.add(enrichmentPromise);
-    }
+  let editKey;
+  if (first.audit) {
+    log(auditTiming(first, '飞书发送确认', started));
+    if (resolveAuditFn) editKey = queueAuditEdit(state, first, messageId, title);
   }
+  await acknowledgeFn(state, changes.map(change => change.id));
+  const save = () => saveStateFn(CONFIG.contractIntegrityMonitor.stateFile, state);
+  save();
+  const enrichmentPromise = editKey && !separateAudits ? editAudit(state, editKey, {
+    resolve: resolveAuditFn, patch: auditPatch(patchCardFn), save, log, timeout: enrichmentTimeoutMs,
+  }) : undefined;
   return { sent: true, changes, messageId, enrichmentPromise };
 }
 
@@ -7340,16 +7338,27 @@ async function startMonitor() {
     return job;
   }
 
+  const saveIntegrity = () => saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
+  const audits = createAuditDispatcher(contractIntegrityState, {
+    log, canSend: () => !isShuttingDown && canAttemptFeishuDelivery(),
+    send: auditItem => deliverFlapContractIntegrityChanges(contractIntegrityState, {
+      auditItem, separateAudits: true, saveStateFn: saveIntegrity,
+    }),
+    edit: key => editAudit(contractIntegrityState, key, {
+      resolve: resolveAuditDetails, patch: auditPatch(patchCard), save: saveIntegrity, log,
+    }),
+  });
   function scheduleContractIntegrityDelivery(titlePrefix = "") {
+    if (CONFIG.contractIntegrityMonitor.enabled) audits.pump();
     if (!CONFIG.contractIntegrityMonitor.enabled || contractIntegrityDeliveryPromise) return contractIntegrityDeliveryPromise;
     contractIntegrityDeliveryPromise = (async () => {
-      const pendingCount = await enqueueContractIntegrityMutation(() => contractIntegrityState.pendingChanges.length);
-      if (pendingCount === 0) return { sent: false };
+      const hasPending = await enqueueContractIntegrityMutation(() => contractIntegrityState.pendingChanges.some(c => !c.audit));
+      if (!hasPending) return { sent: false };
       if (!canAttemptFeishuDelivery()) return { sent: false, deliveryDeferred: true };
       try {
         let delivered;
         do { delivered = await deliverFlapContractIntegrityChanges(contractIntegrityState, {
-          titlePrefix,
+          titlePrefix, separateAudits: true,
           acknowledgeFn: (_state, ids) => enqueueContractIntegrityMutation(() => {
             acknowledgeContractIntegrityChanges(contractIntegrityState, ids);
             saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
@@ -7386,31 +7395,50 @@ async function startMonitor() {
       urls: CONFIG.contractIntegrityMonitor.wsUrls,
       proxy: addresses,
       topics: [],
-      label: "Flap 合约完整性 WSS",
+      label: "Flap 合约完整性 WSS", eventStatusIntervalMs: 5000,
       onEvent: event => processContractIntegrityEvent(event, "integrity-wss"),
       onRemoved: event => processContractIntegrityEvent(event, "integrity-wss"),
       onStatus: health => enqueueContractIntegrityMutation(() => {
         contractIntegrityState.wssHealth = { ...(contractIntegrityState.wssHealth || {}), contracts: health };
-        saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
+        // Status is included in the next regular snapshot. No per-frame disk writes.
       }),
     }).start();
     global.__contractIntegrityWsFeed = contractIntegrityWsFeed;
   }
 
-  async function processContractIntegrityEvent(event, source) {
-    const subscriptionFingerprintBefore = contractIntegritySubscriptionAddresses(contractIntegrityState).join(",");
-    const result = await enqueueContractIntegrityMutation(() => {
-      const outcome = ingestContractIntegrityEvent(contractIntegrityState, event, source, {
-        suppressFactoryUpgrade: CONFIG.factoryPoolMonitor.enabled,
-      });
-      if (outcome.processed) saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
-      return outcome;
-    });
-    if (result.change) void scheduleContractIntegrityDelivery();
-    if (contractIntegritySubscriptionAddresses(contractIntegrityState).join(",") !== subscriptionFingerprintBefore) {
-      await refreshContractIntegrityWsFeed();
-    }
-    return result;
+  let integrityBatch = [];
+  let flushHandle;
+  function processContractIntegrityEvent(event, source) {
+    if (skipFactoryActivity(contractIntegrityState, event)) return;
+    integrityBatch.push({ event: { ...event, observedAt: new Date().toISOString() }, source });
+    flushHandle ||= setImmediate(flushIntegrityBatch);
+  }
+
+  function flushIntegrityBatch() {
+    clearImmediate(flushHandle);
+    flushHandle = null;
+    const batch = integrityBatch;
+    integrityBatch = [];
+    if (!batch.length) return;
+    // One synchronous snapshot per socket burst. HTTP retains its own cursor
+    // and will replay a frame if the process exits before this commit.
+    return enqueueContractIntegrityMutation(() => {
+      let changed = false;
+      for (const { event, source } of batch) {
+        try {
+          const outcome = ingestContractIntegrityEvent(contractIntegrityState, event, source, {
+            suppressFactoryUpgrade: CONFIG.factoryPoolMonitor.enabled,
+          });
+          changed ||= outcome.processed;
+        } catch (error) {
+          log('[Flap 合约完整性 WSS] 等待 HTTP 补查：' + error.message);
+        }
+      }
+      if (!changed) return;
+      saveIntegrity();
+      if (contractIntegrityState.pendingChanges.length) void scheduleContractIntegrityDelivery();
+      if (!isShuttingDown) void refreshContractIntegrityWsFeed();
+    }).catch(error => log('[Flap 合约完整性 WSS] 批次保存失败：' + error.message));
   }
 
   function contractIntegrityPoll({ suppressNotifications = false, forceExtended = false, forceCodeAudit = false } = {}) {
@@ -7485,8 +7513,9 @@ async function startMonitor() {
       saveContractIntegrityState(CONFIG.contractIntegrityMonitor.stateFile, contractIntegrityState);
       void scheduleContractIntegrityDelivery();
     } });
-  global.__contractIntegrityMutationDrain = async () => { await integrityHistoryJob.stop(); await Promise.allSettled([...integrityFlights.values()]); await contractIntegrityMutationQueue; };
+  global.__contractIntegrityMutationDrain = async () => { await flushIntegrityBatch(); await integrityHistoryJob.stop(); await Promise.allSettled([...integrityFlights.values()]); await contractIntegrityMutationQueue; };
   global.__contractIntegrityDeliveryDrain = async () => {
+    await audits.stop();
     if (contractIntegrityDeliveryPromise) await contractIntegrityDeliveryPromise;
   };
   let safeProposalPollPromise = null;
@@ -8170,7 +8199,6 @@ async function gracefulShutdown(signal) {
   if (global.__contractIntegrityDeliveryDrain) {
     try { await global.__contractIntegrityDeliveryDrain(); } catch {}
   }
-  await Promise.allSettled([...contractAuditFlights]);
   if (global.__contractIntegrityMutationDrain) {
     try { await global.__contractIntegrityMutationDrain(); } catch {}
   }

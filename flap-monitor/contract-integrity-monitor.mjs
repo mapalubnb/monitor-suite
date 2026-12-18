@@ -336,6 +336,7 @@ export function loadContractIntegrityState(path) {
 
 export function saveContractIntegrityState(path, state) {
   state.schemaVersion = CONTRACT_INTEGRITY_SCHEMA_VERSION;
+  pruneRecentEvents(state);
   writeIntegritySnapshot(path, state);
 }
 
@@ -736,12 +737,42 @@ function eventKey(logEntry) {
   return `${String(logEntry?.transactionHash || "").toLowerCase()}:${hexToNumber(logEntry?.logIndex)}${hash ? `:${hash}` : ""}`;
 }
 
+// Prune once at the snapshot boundary, never between insertion and notification.
+// Keep keys still needed by an outstanding scan even if they are old on-chain.
+const dirtyEvents = new WeakSet();
 function pruneRecentEvents(state) {
-  const entries = Object.entries(state.recentEvents || {}).sort(([, left], [, right]) => (right.blockNumber || 0) - (left.blockNumber || 0)).slice(0, 5_000);
-  state.recentEvents = Object.fromEntries(entries);
+  if (!dirtyEvents.has(state)) return;
+  dirtyEvents.delete(state);
+  const keys = Object.keys(state.recentEvents);
+  if (keys.length <= 5000) return;
+  const protectedKeys = new Set(state.pendingChanges.map(c => c.eventKey));
+  for (const job of Object.values(state.auditEdits || {})) protectedKeys.add(job.change.eventKey);
+  const gaps = state.realtimeGaps || [];
+  const live = state.httpRealtimeLastBlock;
+  const candidates = keys.filter(key => {
+    const row = state.recentEvents[key], n = row.blockNumber;
+    if (protectedKeys.has(key)) return false;
+    if (!row.notified && !row.coveredBy && !row.removed) return true;
+    return !(live && n >= live - 5) && !(n > state.httpEventLastBlock && n <= state.eventHistoryEndBlock)
+      && !gaps.some(g => n >= g.from && n <= g.to);
+  });
+  // Old snapshots used descending block order. Evict by first observation so
+  // the newly recovered end of a historical range also has a dedup window.
+  candidates.sort((a,b) => (state.recentEvents[a].seenAt || '').localeCompare(state.recentEvents[b].seenAt || ''));
+  for (const key of candidates.slice(0, keys.length - 5000)) delete state.recentEvents[key];
+}
+
+const FACTORY_ACTIVITY = '0x6434d4c5761c75c8903ccdb50bb92b717249873aa776b96f0cef107926cd4f6b';
+export function skipFactoryActivity(state, entry) {
+  if (entry.removed || entry.topics?.[0]?.toLowerCase() !== FACTORY_ACTIVITY) return false;
+  const address = normalizeAddress(entry.address);
+  if (state.catalog[address]?.kind !== 'vaultFactory') return false;
+  viewHints(state).delete(address);
+  return true;
 }
 
 export function ingestContractIntegrityEvent(state, logEntry, source = "wss", { suppressFactoryUpgrade = false } = {}) {
+  if (skipFactoryActivity(state, logEntry)) return { processed: false, unknown: true, change: null };
   if (state.pendingChanges.length >= 2000) throw new Error("合约通知积压达到上限，保留游标等待重试");
   const address = normalizeAddress(logEntry?.address);
   if (!address || !state.catalog[address]) return { processed: false, change: null };
@@ -759,7 +790,8 @@ export function ingestContractIntegrityEvent(state, logEntry, source = "wss", { 
     state.recentEvents[key] = { ...record, removed: true, blockNumber: hexToNumber(logEntry.blockNumber) };
     state.pendingChanges = state.pendingChanges.filter(change => change.eventKey !== key);
     for (const change of state.pendingChanges) if (change.grants) change.grants = change.grants.filter(grant => grant.eventKey !== key);
-    pruneRecentEvents(state);
+    if (state.auditEdits) delete state.auditEdits[key];
+    dirtyEvents.add(state);
     return { processed: true, change: record?.notified ? appendChange(state, { type: "reorg", address,
       field: "链重组：原事件已撤销", eventKey: key, blockHash: logEntry.blockHash,
       txHash: logEntry.transactionHash, logIndex: hexToNumber(logEntry.logIndex), blockNumber: hexToNumber(logEntry.blockNumber) }) : null };
@@ -771,7 +803,7 @@ export function ingestContractIntegrityEvent(state, logEntry, source = "wss", { 
   const blockNumber = hexToNumber(logEntry?.blockNumber);
   state.recentEvents[key] = { address, topic0, blockNumber, blockHash: logEntry.blockHash,
     txHash: String(logEntry.transactionHash || '').toLowerCase(), logIndex: hexToNumber(logEntry.logIndex), source, seenAt: nowIso() };
-  pruneRecentEvents(state);
+  dirtyEvents.add(state);
 
   // Factory implementation changes are already delivered by the dedicated 1s pool monitor.
   if (suppressFactoryUpgrade && address === FLAP_CORE_CONTRACTS.factory && topic0 === UPGRADED_TOPIC) {
@@ -803,6 +835,7 @@ export function ingestContractIntegrityEvent(state, logEntry, source = "wss", { 
     blockNumber,
     blockHash: logEntry.blockHash,
     eventKey: key,
+    observedAt: logEntry.observedAt || state.recentEvents[key].seenAt,
     txHash: String(logEntry?.transactionHash || "").toLowerCase(),
     logIndex: hexToNumber(logEntry?.logIndex),
     audit: decodeAuditSubject(logEntry),
@@ -883,14 +916,17 @@ export async function scanContractIntegrityEvents({ state, rpcCall, latestBlock 
   ];
   if (otherAddresses.length > 0) filters.push({ address: otherAddresses, fromBlock: numberToHex(fromBlock), toBlock: numberToHex(toBlock) });
   const results = await Promise.all(filters.map(filter => rpcCall("eth_getLogs", [filter])));
-  const logs = results.flat().sort((left, right) => hexToNumber(left.blockNumber) - hexToNumber(right.blockNumber) || hexToNumber(left.logIndex) - hexToNumber(right.logIndex));
+  const observedAt = nowIso();
+  const logs = results.flat().filter(entry => !skipFactoryActivity(state, entry))
+    .sort((left, right) => hexToNumber(left.blockNumber) - hexToNumber(right.blockNumber) || hexToNumber(left.logIndex) - hexToNumber(right.logIndex));
   return commit(() => {
     const changes = [];
     for (const entry of logs) {
-      const result = ingestContractIntegrityEvent(state, entry, "http-backfill", { suppressFactoryUpgrade });
+      const result = ingestContractIntegrityEvent(state, { ...entry, observedAt }, "http-backfill", { suppressFactoryUpgrade });
       if (result.change) changes.push(result.change);
     }
     state[cursorKey] = toBlock;
+    dirtyEvents.add(state);
     return { changed: changes.length > 0, changes, latest, fromBlock, toBlock };
   });
 }
