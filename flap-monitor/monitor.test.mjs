@@ -3764,7 +3764,7 @@ test("registry preserves old gap and continues live scans while history RPC is b
 
 test("registry recalculates lag even on RPC failure without losing the recovered gap", async()=>{
  const snapshot={registryMonitor:{lastBlock:100,knownVaults:{},lagBlocks:1}};
- await assert.rejects(__testables.checkFlapRegistryLogs(snapshot,{rpcCallFn:async method=>{
+ await assert.rejects(__testables.checkFlapRegistryLogs(snapshot,{persistStateFn: () => {},rpcCallFn:async method=>{
   if(method==='eth_blockNumber')return '0x2710';throw new Error('RPC down');
  }}),/RPC down/);
  assert.equal(snapshot.registryMonitor.lagBlocks,20);

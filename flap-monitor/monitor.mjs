@@ -37,10 +37,11 @@ import { buildVaultFactoryLaunchUrl } from "./vault-links.mjs";
 import { createHash } from "node:crypto";
 import { createHistoryLog } from "../shared/change-history.mjs";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { parseHTML } from "linkedom";
+import { pageView, partialPage, compareViews, compareVaultConfigs, pageCards } from './page-elements.mjs';
 import { createStartupNotifier, buildStartupCard } from "../shared/startup-notifier.mjs";
 import { createWakeableJob, createSubscriptionSet } from "./realtime-scheduler.mjs";
 import { processEarlyReceiptHints, shouldPrioritizeEarlyLog, rewindEarlySignals, validateFastBlocks } from "./early-signal-monitor.mjs";
@@ -102,7 +103,10 @@ import { createEarlySignalState, loadEarlySignalState, saveEarlySignalState, run
   earlyLogFilters, acknowledgeEarlySignals, formatEarlySignalAsset, buildEarlySignalContent } from "./early-signal-monitor.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const IS_TEST_MODE = process.env.FLAP_MONITOR_TEST === "1";
+// PM2 loads the entry through its own wrapper. Plain imports (including stdin
+// replays) must never start a second monitor or write live snapshots.
+const IS_TEST_MODE = process.env.FLAP_MONITOR_TEST === "1"
+  || ![process.argv[1], process.env.pm_exec_path].some(entry => entry && resolve(entry) === fileURLToPath(import.meta.url));
 
 // 加载 .env 文件（共享配置 + 本地配置）
 for (const envPath of [join(__dirname, "..", ".env"), join(__dirname, ".env")]) {
@@ -638,6 +642,8 @@ function isMinifierValue(val) {
 const BUSINESS_FIELD_HINTS = /fee|permit|enabled|show|hide|support|stake|vault|dividend|amount|constraint|sugar|subscription/i;
 
 function isBusinessConfigDiff(cd) {
+  if (/^(?:value|status|title|chainId)$/i.test(cd.field)
+    && [cd.oldVal, cd.newVal].some(x => isMinifierValue(x) || /^["']E\d+["']$/.test(x))) return false;
   if (isStylePseudoConfigDiff(cd)) return false;
   // 前置过滤：如果新旧值都是 minifier 变量，直接拒绝（无论 key 是什么）
   if (isMinifierValue(cd.oldVal) && isMinifierValue(cd.newVal)) return false;
@@ -1879,7 +1885,7 @@ function saveDiffLocally(title, diffText) {
       String(now.getMinutes()).padStart(2, "0"),
       String(now.getSeconds()).padStart(2, "0"),
     ].join("");
-    const fileName = `${classifyFlapDiffFilePrefix(title)}_${dateStr}.txt`;
+    const fileName = `${classifyFlapDiffFilePrefix(title)}_${dateStr}_${md5(diffText).slice(0, 10)}.txt`;
     const filePath = join(diffDir, fileName);
     writeFileSync(filePath, diffText, "utf-8");
     log(`[Diff 文件] 已保存: ${filePath} (${diffText.length} 字)`);
@@ -4079,7 +4085,7 @@ function extractVaultConfigs(content) {
     const block = m[0];
     const fields = {};
     // 提取 key:value 对
-    const kvRe = /(\w+)\s*:\s*(\{[^}]*\}|!?[01]|"[^"]*"|'[^']*'|[\w.]+)/g;
+    const kvRe = /(\w+)\s*:\s*(\{[^}]*\}|![01]|"[^"]*"|'[^']*'|[\w.]+)/g;
     let kv;
     while ((kv = kvRe.exec(block)) !== null) {
       fields[kv[1]] = kv[2];
@@ -4087,7 +4093,7 @@ function extractVaultConfigs(content) {
     if (Object.keys(fields).length < 3) continue;
     // 尝试提取名称标识
     const name = fields.descriptionI18nKey || fields.id || fields.name || null;
-    configs.push({ name, fields });
+    configs.push({ name, fields, numericVersion: 2 });
   }
   // 去重：相同字段集合只保留一个
   const seen = new Set();
@@ -4097,60 +4103,6 @@ function extractVaultConfigs(content) {
     seen.add(sig);
     return true;
   });
-}
-
-/**
- * 对比两组 Vault 配置，返回结构化变更
- */
-function diffVaultConfigs(oldConfigs, newConfigs) {
-  if (!oldConfigs?.length || !newConfigs?.length) return [];
-  const changes = [];
-
-  // 按 fields 的 key 集合做匹配（忽略值，只看结构相似度）
-  const matchedNew = new Set();
-  for (const oldC of oldConfigs) {
-    const oldKeys = Object.keys(oldC.fields);
-    let bestMatch = null, bestScore = 0;
-    for (let ni = 0; ni < newConfigs.length; ni++) {
-      if (matchedNew.has(ni)) continue;
-      const newC = newConfigs[ni];
-      const newKeys = Object.keys(newC.fields);
-      const common = oldKeys.filter(k => newKeys.includes(k)).length;
-      const score = common / Math.max(oldKeys.length, newKeys.length);
-      if (score > bestScore && score > 0.5) { bestScore = score; bestMatch = ni; }
-    }
-    if (bestMatch !== null) {
-      matchedNew.add(bestMatch);
-      const newC = newConfigs[bestMatch];
-      const fieldChanges = [];
-      const allKeys = new Set([...Object.keys(oldC.fields), ...Object.keys(newC.fields)]);
-      for (const key of allKeys) {
-        const oldVal = oldC.fields[key];
-        const newVal = newC.fields[key];
-        if (oldVal !== newVal) {
-          fieldChanges.push({
-            key,
-            oldVal: oldVal === undefined ? "(无)" : oldVal,
-            newVal: newVal === undefined ? "(已删除)" : newVal,
-          });
-        }
-      }
-      if (fieldChanges.length > 0) {
-        changes.push({
-          type: "modified",
-          name: newC.name || oldC.name || "(未知配置)",
-          fieldChanges,
-        });
-      }
-    }
-  }
-  // 全新的配置
-  for (let ni = 0; ni < newConfigs.length; ni++) {
-    if (!matchedNew.has(ni)) {
-      changes.push({ type: "added", name: newConfigs[ni].name || "(未知配置)", fields: newConfigs[ni].fields });
-    }
-  }
-  return changes;
 }
 
 /* ══════════════════════════════════════════
@@ -5208,12 +5160,11 @@ function extractVaultFactoryAddress(text) {
   return null;
 }
 
-function extractCaStoreVaultSections(html, options = {}) {
+function extractCaStoreVaultSections(html, options = {}, document = parseHTML(html).document) {
   const sourceUrl = String(options.url || "");
   const chain = /\/bnb\//i.test(sourceUrl) ? "bnb" : "";
   // Current CAStore exposes card boundaries. Names are not a reliable type filter
   // (e.g. FOMOX and 动态空投), and the FAQ also contains the word 金库.
-  const { document } = parseHTML(html);
   const cards = [...document.querySelectorAll('[data-ca-vault-card="true"]')];
   if (cards.length) {
     const occurrences = new Map();
@@ -5301,7 +5252,9 @@ function extractPageFeatures(html, options = {}) {
   const textContent = htmlFragmentToText(html);
   features.contentHash = md5(textContent);
   features.textContent = textContent;
-  features.caStoreVaults = extractCaStoreVaultSections(html, options);
+  const { document } = parseHTML(html);
+  features.pageView = pageView(document, options.url);
+  features.caStoreVaults = extractCaStoreVaultSections(html, options, document);
   if (features.caStoreVaults.length > 0) {
     features.caStoreVaultHash = md5(JSON.stringify(features.caStoreVaults.map(v => [v.key, v.signature])));
   }
@@ -5391,7 +5344,7 @@ function shouldRefreshDerivedFeatureBaseline(oldFeatures, newFeatures) {
   );
   const assetAnalysisBaselineMissing = newFeatures.assetAnalysisSchemaVersion === ASSET_ANALYSIS_SCHEMA_VERSION
     && oldFeatures.assetAnalysisSchemaVersion !== ASSET_ANALYSIS_SCHEMA_VERSION;
-  return caStoreBaselineMissing || assetAnalysisBaselineMissing;
+  return caStoreBaselineMissing || assetAnalysisBaselineMissing || oldFeatures.pageView?.version !== newFeatures.pageView?.version;
 }
 
 function formatCaStoreVaultDiffsForChanges(diffs) {
@@ -5512,6 +5465,34 @@ function buildCaStoreVaultChangeNotification(change, vaultFactoryMap = {}, optio
   };
 }
 
+function stagePageNotifications(notifications, records, updates, factories, time, write = () => {}) {
+  // Commit even silent updates, so the next poll cannot replay filtered noise.
+  const structured = notifications.filter(n => Array.isArray(n.meta?.elements));
+  for (const n of structured) {
+    updates.push(n.snapshotUpdate);
+    for (const diff of getStandaloneCaStoreVaultDiffs(n)) {
+      records.push({ kind: 'vault', card: buildCaStoreVaultChangeNotification(diff, factories) });
+    }
+  }
+  const briefs = pageCards(structured, time);
+  for (const card of briefs) records.push({ kind: 'page', card });
+  if (structured.length) write(`[页面核对] 涉及 ${structured.length} 页，生成 ${briefs.length} 张摘要`);
+  for (const n of coalesceFlapNotifications(notifications.filter(n => !Array.isArray(n.meta?.elements)))) {
+    const { snapshotUpdate, snapshotUpdates, ...card } = n;
+    if (snapshotUpdate) updates.push(snapshotUpdate);
+    if (snapshotUpdates) updates.push(...snapshotUpdates);
+    if (n.isRecoveryNotice) {
+      records.push({ kind: 'health', card: { title: n.title, content: n.content || n.changes.join("\n"), template: n.template } });
+      continue;
+    }
+    for (const diff of getStandaloneCaStoreVaultDiffs(n)) {
+      records.push({ kind: 'vault', card: buildCaStoreVaultChangeNotification(diff, factories) });
+    }
+    const page = omitStandaloneCaStoreVaultDiffs(card);
+    if (!shouldSuppressCaStoreOnlyPageNotification(n) && hasNotificationPayload(page)) records.push({ kind: 'page', card: page });
+  }
+}
+
 function getStandaloneCaStoreVaultDiffs(notification) {
   return (notification?.meta?.caStoreVaultDiffs || [])
     .filter(d => ["added", "modified", "removed"].includes(d.type));
@@ -5619,8 +5600,13 @@ function reportPageWarnings(url, warnings, at = Date.now(), write = log) {
   write('[质量] ' + url + (text ? ' 警告：' + text : ' 警告已恢复') + summary);
 }
 
-function assertValidFlapPage(url, html, features) {
+function assertValidFlapPage(url, html, features, previous) {
   const quality = getFlapPageQuality(url, html, features);
+  const incomplete = partialPage(features.pageView, previous?.pageView);
+  if (incomplete) {
+    quality.valid = false;
+    quality.reasons.push(incomplete);
+  }
   if (!quality.valid) {
     const err = new Error(`页面样本无效：${quality.reasons.join("; ")}`);
     err.pageQuality = quality;
@@ -6061,6 +6047,15 @@ function diffFeatures(oldF, newF) {
   const changes = [];
   const meta = { assetStats: null, textChangeCount: 0, textChanges: [], i18nChangeCount: 0, i18nDiffs: [], metadataSchemaDiffs: [], caStoreVaultDiffs: [], nextDataChanged: false, fullDiffLines: [] };
 
+  if (newF.pageView) {
+    meta.pageName = newF.pageView.name;
+    meta.elements = compareViews(oldF.pageView, newF.pageView);
+    for (const d of meta.elements) {
+      const line = [d.location, d.from, '→', d.to, d.href].filter(Boolean).join(' ');
+      changes.push(line);
+      meta.fullDiffLines.push(line);
+    }
+  }
   const metadataSchemaDiffs = diffMetadataSchemas(oldF, newF);
   if (metadataSchemaDiffs.length > 0) {
     const metadataLines = formatMetadataSchemaDiffs(metadataSchemaDiffs);
@@ -6165,7 +6160,7 @@ function diffFeatures(oldF, newF) {
       for (const data of Object.values(newF.assetContents)) {
         if (data.vaultConfigs?.length) newVaults.push(...data.vaultConfigs);
       }
-      const vaultDiffs = (oldVaults.length > 0 || newVaults.length > 0) ? diffVaultConfigs(oldVaults, newVaults) : [];
+      const vaultDiffs = (oldVaults.length > 0 || newVaults.length > 0) ? compareVaultConfigs(oldVaults, newVaults) : [];
 
       // 构建 meta
       meta.assetStats = {
@@ -7665,7 +7660,7 @@ async function startMonitor() {
       const html = await fetchPage(url);
       const features = extractPageFeatures(html, { url });
       features.originalUrl = url;
-      assertValidFlapPage(url, html, features);
+      assertValidFlapPage(url, html, features, snapshot.pages[key]);
       const i18n = await fetchI18nStrings(features.assetFiles);
       if (i18n) { features.i18nStrings = i18n.i18nStrings; features.i18nHash = i18n.i18nHash; features.i18nChunk = i18n.i18nChunk; }
       // 下载资源内容用于内容级 diff
@@ -7942,9 +7937,8 @@ async function startMonitor() {
         try {
           const features = extractPageFeatures(html, { url });
           features.originalUrl = url;
-          assertValidFlapPage(url, html, features);
-
           const oldFeatures = snapshot.pages[key];
+          assertValidFlapPage(url, html, features, oldFeatures);
           const oldQuality = oldFeatures ? getStoredFeatureQuality(url, oldFeatures) : null;
 
           // 仅当 assetHash 未变且旧数据完整时才复用缓存（节省带宽）
@@ -8038,7 +8032,7 @@ async function startMonitor() {
             // 保存旧版文案到文件，供事后查阅
             saveOldTextContent(url, oldFeatures);
             // 保存详细 diff 到文件
-            saveDetailedDiff(url, changes);
+            saveDetailedDiff(url, meta.elements && meta.fullDiffLines.length ? meta.fullDiffLines : changes);
             notifications.push({
               url,
               changes,
@@ -8050,7 +8044,7 @@ async function startMonitor() {
             });
           } else if (shouldRefreshDerivedFeatureBaseline(oldFeatures, features)) {
             updates.push({ key, features });
-            log(`[基线补全] ${url} 已保存 CAstore 机制模板结构，未发现业务变更`);
+            log(`[基线补全] ${url} 已保存页面及模板结构，未发现业务变更`);
           }
         } catch (err) {
           (snapshot.pageHealth ||= {})[url] = { lastError: err.message, checkedAt: ts() };
@@ -8086,20 +8080,7 @@ async function startMonitor() {
           return 'staged';
         },
       });
-      for (const n of coalesceFlapNotifications(notifications)) {
-        const { snapshotUpdate, snapshotUpdates, ...card } = n;
-        if (snapshotUpdate) updates.push(snapshotUpdate);
-        if (snapshotUpdates) updates.push(...snapshotUpdates);
-        if (n.isRecoveryNotice) {
-          records.push({ kind: 'health', card: { title: n.title, content: n.content || n.changes.join("\n"), template: n.template } });
-          continue;
-        }
-        for (const diff of getStandaloneCaStoreVaultDiffs(n)) {
-          records.push({ kind: 'vault', card: buildCaStoreVaultChangeNotification(diff, factoryDraft.vaultFactories || {}) });
-        }
-        const page = omitStandaloneCaStoreVaultDiffs(card);
-        if (!shouldSuppressCaStoreOnlyPageNotification(n) && hasNotificationPayload(page)) records.push({ kind: 'page', card: page });
-      }
+      stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log);
       pageDelivery.publish(records, updates, factoryResult.changed ? factoryDraft : {});
       pageTimings.completed++;
       pageTimings.finishedAt = Date.now();
@@ -8220,6 +8201,10 @@ if (!IS_TEST_MODE) {
 }
 
 export const __testables = {
+  stagePageNotifications,
+  shouldRefreshDerivedFeatureBaseline,
+  assertValidFlapPage,
+  extractVaultConfigs,
   startIntegrityChecks,
   cleanOldSnapshots,
   reportPageWarnings,
