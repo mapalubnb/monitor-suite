@@ -15,6 +15,7 @@ export function createPageRound({ snapshot, delivery, write, now = Date.now }) {
     if (
       !changed.length &&
       previous?.version === view.version &&
+      previous?.supplement === view.supplement &&
       previous?.count === view.count &&
       previous?.controls === view.controls &&
       previous?.items.length === view.items.length &&

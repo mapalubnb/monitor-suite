@@ -5365,7 +5365,9 @@ function shouldRefreshDerivedFeatureBaseline(oldFeatures, newFeatures) {
   const assetAnalysisBaselineMissing = newFeatures.assetAnalysisSchemaVersion === ASSET_ANALYSIS_SCHEMA_VERSION
     && oldFeatures.assetAnalysisSchemaVersion !== ASSET_ANALYSIS_SCHEMA_VERSION;
   return Boolean(oldFeatures.i18nPending && !newFeatures.i18nPending && newFeatures.i18nHash)
-    || caStoreBaselineMissing || assetAnalysisBaselineMissing || oldFeatures.pageView?.version !== newFeatures.pageView?.version;
+    || caStoreBaselineMissing || assetAnalysisBaselineMissing
+    || oldFeatures.pageView?.version !== newFeatures.pageView?.version
+    || Boolean(newFeatures.pageView?.supplement && !oldFeatures.pageView?.supplement);
 }
 
 function formatCaStoreVaultDiffsForChanges(diffs) {

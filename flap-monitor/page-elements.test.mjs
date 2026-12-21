@@ -38,6 +38,31 @@ test('首次迁移只补齐页面基线，Next.js 正文可读，普通隐藏面
   assert.ok(!JSON.stringify(next.pageView).includes('secret'));
 });
 
+test('旧快照缺少图片和标题时两个通道均静默迁移，之后首次新增也推送', () => {
+  const next = sample(form);
+  const { supplement, ...legacy } = next.pageView;
+  assert.equal(supplement, true);
+  assert.equal(legacy.items.some((x) => x.supplement), false);
+  const old = { ...next, pageView: legacy };
+  assert.equal(m.shouldRefreshDerivedFeatureBaseline(old, next), true);
+  assert.equal(m.shouldRefreshDerivedFeatureBaseline(next, next), false);
+  const snapshot = { pages: { launch: old } };
+  const calls = [];
+  const delivery = {
+    publishViews(records, views) {
+      calls.push(records.length);
+      snapshot.pageViews = views;
+    },
+    wake() {},
+  };
+  for (const features of [next, next, sample(form + '<img alt="模式" src="/mode.png">')]) {
+    createPageRound({ snapshot, delivery, write: () => {} })({
+      url: launch, key: 'launch', features, requestedAt: 1, observedAt: 2,
+    });
+  }
+  assert.deepEqual(calls, [0, 1]);
+});
+
 test('创建页与模板页缺正文不能覆盖基线，恢复不重复提醒', () => {
   for (const [url, full] of [
     [launch, form],
