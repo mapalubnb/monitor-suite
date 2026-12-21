@@ -41,6 +41,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { parseHTML } from "linkedom";
+import { createPageRound, createResourceWorker } from './page-pipeline.mjs';
 import { pageView, partialPage, compareViews, compareVaultConfigs, pageCards } from './page-elements.mjs';
 import { createStartupNotifier, buildStartupCard } from "../shared/startup-notifier.mjs";
 import { createWakeableJob, createSubscriptionSet } from "./realtime-scheduler.mjs";
@@ -5254,7 +5255,8 @@ function extractPageFeatures(html, options = {}) {
   features.textContent = textContent;
   const { document } = parseHTML(html);
   features.pageView = pageView(document, options.url);
-  features.caStoreVaults = extractCaStoreVaultSections(html, options, document);
+  if (!features.pageView || features.pageView.route === '/bnb/castore')
+    features.caStoreVaults = extractCaStoreVaultSections(html, options, document);
   if (features.caStoreVaults.length > 0) {
     features.caStoreVaultHash = md5(JSON.stringify(features.caStoreVaults.map(v => [v.key, v.signature])));
   }
@@ -6080,7 +6082,7 @@ function diffFeatures(oldF, newF) {
     }
   }
 
-  if (oldF.caStoreVaultSchemaVersion === CA_STORE_VAULT_SCHEMA_VERSION
+  if ((!newF.pageView || newF.pageView.route === '/bnb/castore') && oldF.caStoreVaultSchemaVersion === CA_STORE_VAULT_SCHEMA_VERSION
     && newF.caStoreVaultSchemaVersion === CA_STORE_VAULT_SCHEMA_VERSION) {
     const caStoreVaultDiffs = diffCaStoreVaultSections(oldF.caStoreVaults || [], newF.caStoreVaults || []);
     if (caStoreVaultDiffs.length > 0) {
@@ -6922,7 +6924,8 @@ async function startMonitor() {
   let snapshot = loadSnapshot() || { pages: {}, vaultFactories: {} };
   const scheduledRuns = new Set();
   const pageDelivery = createPageDelivery({
-    snapshot, save: saveSnapshot,
+    snapshot, save: saveSnapshot, write: log,
+    saveViews: patch => getSnapshotStore().update(patch),
     saveQueue: pageOutbox => getSnapshotStore().update({ pageOutbox }),
     onError: error => log('[页面待发] 保留记录重试：' + error.message),
     deliver: async ({ kind, card, mention }, delivery) => {
@@ -6934,6 +6937,7 @@ async function startMonitor() {
       throw Error('无法识别页面待发类型');
     },
   });
+  const resourceWorker = createResourceWorker(processPageResources, log);
   const scheduledTimers = new Set();
   function scheduleTask(run, delay) {
     if (isShuttingDown) return;
@@ -6950,6 +6954,7 @@ async function startMonitor() {
     for (const timer of scheduledTimers) clearTimeout(timer);
     scheduledTimers.clear();
     await Promise.allSettled([...scheduledRuns]);
+    await resourceWorker.stop();
     await pageDelivery.stop();
     saveSnapshot(snapshot);
   };
@@ -7869,6 +7874,213 @@ async function startMonitor() {
 
   // 轮询函数：并行检测所有页面
   let pendingPoll = false;
+  const parsedPages = new Map();
+  async function processPageResources(pageResults, roundNumber) {
+    const resourceStarted = Date.now();
+    const notifications = [];
+    const roundAssetCache = new Map();
+    const roundVaultFactoryEntries = [];
+
+    // Stage page baselines locally. No network wait between the durable
+    // publication of a new baseline and its corresponding notifications.
+    const updates = [];
+    pageDelivery.wake();
+
+    for (const { url, key, html, error, features, observedAt, validationError } of pageResults) {
+      if (error) {
+        (snapshot.pageHealth ||= {})[url] = { lastError: error.message, checkedAt: ts() };
+        if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
+        const fc = failCounts[key];
+        fc.count++;
+        fc.lastMsg = error.message;
+        fc.lastFailTime = Date.now();
+        // 追踪退避跳过次数
+        if (error.message?.includes("退避") || error.message?.includes("429") || error.message?.includes("403")) {
+          backoffSkips[key] = (backoffSkips[key] || 0) + 1;
+        }
+        if (fc.count === CONFIG.failThreshold) {
+          log(`[错误] ${url} 连续 ${fc.count} 次失败：${error.message}`);
+          notifications.push({
+            title: "页面请求失败",
+            content: buildOperationalNoticeContent({
+              status: "页面请求失败",
+              url,
+              severity: "orange",
+              reason: error.message,
+              consecutiveFailures: fc.count,
+            }),
+            template: "orange",
+            isRecoveryNotice: true,
+          });
+        }
+        continue;
+      }
+      try {
+        if (validationError) throw validationError;
+        const oldFeatures = snapshot.pages[key];
+        const oldQuality = oldFeatures ? getStoredFeatureQuality(url, oldFeatures) : null;
+
+        // 仅当 assetHash 未变且旧数据完整时才复用缓存（节省带宽）
+        if (oldQuality?.valid && oldFeatures.assetContents && oldFeatures.assetHash === features.assetHash
+          && hasCompleteAssetContents(oldFeatures)) {
+          features.assetContents = oldFeatures.assetContents;
+          features.assetAnalysisSchemaVersion = oldFeatures.assetAnalysisSchemaVersion;
+          features.metadataSchemas = oldFeatures.metadataSchemas || [];
+          features.metadataSchemaFingerprint = oldFeatures.metadataSchemaFingerprint || "";
+          features.contractHints = oldFeatures.contractHints || [];
+          features.contractHintsFingerprint = oldFeatures.contractHintsFingerprint || "";
+          // i18n: 仅当之前成功提取过才复用，否则按衰减频率重试
+          if (oldFeatures.i18nHash) {
+            features.i18nStrings = oldFeatures.i18nStrings;
+            features.i18nHash = oldFeatures.i18nHash;
+            features.i18nChunk = oldFeatures.i18nChunk;
+          } else if (roundNumber % 100 === 0) {
+            // 每 100 次轮询重试一次 i18n 提取，避免频繁无效请求
+            const i18n = await fetchI18nStrings(features.assetFiles);
+            if (i18n) { features.i18nStrings = i18n.i18nStrings; features.i18nHash = i18n.i18nHash; features.i18nChunk = i18n.i18nChunk; }
+          }
+        } else {
+          const i18n = await fetchI18nStrings(features.assetFiles);
+          if (i18n) { features.i18nStrings = i18n.i18nStrings; features.i18nHash = i18n.i18nHash; features.i18nChunk = i18n.i18nChunk; }
+          // 下载资源内容用于内容级 diff
+          await hydrateAssetContents(features, oldQuality?.valid ? oldFeatures : null, { roundAssetCache });
+        }
+
+        completeMechanismTemplates(features);
+        (snapshot.pageHealth ||= {})[url] = { lastError: '', lastSuccess: ts() };
+        if (failCounts[key]) failCounts[key].count = 0;
+        // 退避恢复警告
+        if (backoffSkips[key] > 0) {
+          const skipped = backoffSkips[key];
+          backoffSkips[key] = 0;
+          log(`[恢复] ${url} 退避恢复，此前跳过 ${skipped} 次检测，本轮已完成全量比对`);
+          notifications.push({
+            url,
+            changes: [`退避恢复：此前因风控跳过 ${skipped} 次检测，退避期间的中间状态变更可能未被捕获`],
+            meta: { assetStats: null, textChangeCount: 0, textChanges: [], i18nChangeCount: 0, i18nDiffs: [] },
+            title: `⚠ 退避恢复：${url}`,
+            content: buildOperationalNoticeContent({
+              status: "退避恢复",
+              url,
+              severity: "yellow",
+              skipped,
+              reason: "此前触发 403/429/退避，本轮已完成全量比对。",
+            }),
+            template: "yellow",
+            isRecoveryNotice: true,
+          });
+        }
+
+        collectRoundVaultFactory(roundVaultFactoryEntries, url, features);
+
+        if (!oldFeatures) {
+          updates.push({ key, features });
+          continue;
+        }
+
+        if (!oldQuality.valid) {
+          log(`[基线修复] ${url} 旧快照无效，当前样本有效，已重建基线：${oldQuality.reasons.join("; ")}`);
+          notifications.push({
+            url,
+            changes: [
+              formatQualityIssue(url, oldQuality),
+              "",
+              "当前抓取样本有效，已重建基线；本次不按页面文案变更推送，避免旧坏快照造成误报。",
+            ],
+            meta: { assetStats: null, textChangeCount: 0, textChanges: [], i18nChangeCount: 0, i18nDiffs: [] },
+            title: "Flap 基线已修复",
+            content: buildOperationalNoticeContent({
+              status: "Flap 基线已修复",
+              url,
+              severity: "yellow",
+              reason: oldQuality.reasons.join("; "),
+              detail: formatQualityIssue(url, oldQuality),
+            }),
+            template: "yellow",
+            isRecoveryNotice: true,
+            snapshotUpdate: { key, features },
+          });
+          continue;
+        }
+
+        const { changes, meta } = diffFeatures(oldFeatures, features);
+        // The independent view transaction has already committed this DOM.
+        // Keep its lines in the archive, never send them a second time.
+        if (meta.elements) {
+          meta.observedAt = observedAt;
+          meta.elements = [];
+        }
+        if (changes.length > 0) {
+          log(`[变更] ${url}`);
+          for (const c of changes) log(`  ${c}`);
+          saveHtmlSnapshot(url, html);
+          // 保存旧版文案到文件，供事后查阅
+          saveOldTextContent(url, oldFeatures);
+          // 保存详细 diff 到文件
+          saveDetailedDiff(url, meta.elements && meta.fullDiffLines.length ? meta.fullDiffLines : changes);
+          notifications.push({
+            url,
+            changes,
+            meta,
+            title: meta.metadataSchemaDiffs?.length ? "Flap metadata schema 变更" : "Flap 页面变更",
+            content: meta.metadataSchemaDiffs?.length ? buildMetadataSchemaWarningContent(url, meta.metadataSchemaDiffs) : undefined,
+            template: "red",
+            snapshotUpdate: { key, features },
+          });
+        } else if (shouldRefreshDerivedFeatureBaseline(oldFeatures, features)) {
+          updates.push({ key, features });
+          log(`[基线补全] ${url} 已保存页面及模板结构，未发现业务变更`);
+        }
+      } catch (err) {
+        (snapshot.pageHealth ||= {})[url] = { lastError: err.message, checkedAt: ts() };
+        if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
+        const fc = failCounts[key];
+        fc.count++;
+        fc.lastMsg = err.message;
+        fc.lastFailTime = Date.now();
+        if (fc.count === CONFIG.failThreshold) {
+          log(`[错误] ${url} 处理失败 ${fc.count} 次：${err.message}`);
+          notifications.push({
+            title: err.pageQuality ? "页面样本无效" : "页面处理失败",
+            content: buildOperationalNoticeContent({
+              status: err.pageQuality ? "页面样本无效" : "页面处理失败",
+              url,
+              severity: "orange",
+              reason: err.message,
+              consecutiveFailures: fc.count,
+            }),
+            template: "orange",
+            isRecoveryNotice: true,
+          });
+        }
+      }
+    }
+
+    const records = [];
+    const factoryDraft = { vaultFactories: snapshot.vaultFactories, mechanismFactoryParserVersion: snapshot.mechanismFactoryParserVersion };
+    const factoryResult = await sendRoundVaultFactoryChange({
+      snapshot: factoryDraft, roundVaultFactoryEntries, saveSnapshotFn: () => {},
+      sendCardFn: async (title, content, template, _path, options) => {
+        records.push({ kind: 'factory', card: { title, content, template }, mention: Boolean(options) });
+        return 'staged';
+      },
+    });
+    stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log);
+    const parsedAt = Date.now();
+    const times = pageResults.map(p => p.observedAt).filter(Boolean);
+    if (parsedAt - resourceStarted > 5000 || records.length)
+      log('[页面资源] 第 ' + roundNumber + ' 轮，处理 ' + (parsedAt - resourceStarted) + 'ms，入队 ' + records.length + ' 张');
+    for (const r of records) {
+      if (r.kind !== 'health' && times.length) r.timing = { observedAt:r.card.observedAt || Math.min(...times), resourceStarted, parsedAt };
+    }
+    pageDelivery.publish(records, updates, factoryResult.changed ? factoryDraft : {});
+    pageDelivery.wake();
+    if (startupChecks.pages === "pending") {
+      startupChecks.pages = Object.values(failCounts).some(item => item.count > 0) ? "failed" : "complete";
+      void startupNotifier.refresh();
+    }
+  }
+
   async function poll() {
     if (isShuttingDown) return;
     // Reuse the page cadence without blocking other channels or overlapping scans.
@@ -7883,21 +8095,26 @@ async function startMonitor() {
     pageTimings.startedAt = Date.now();
 
     try {
-      const notifications = [];
-      const roundAssetCache = new Map();
-      const roundVaultFactoryEntries = [];
-
-      // Stage page baselines locally. No network wait between the durable
-      // publication of a new baseline and its corresponding notifications.
-      const updates = [];
-      pageDelivery.wake();
-
+      const observe = createPageRound({snapshot, delivery:pageDelivery, write:log});
       // 并行抓取所有页面（加错开延迟），每个 task 携带自身 url/key，确保失败时也能归因
       const tasks = CONFIG.urls.map((url, i) => sleep(i * 200).then(async () => {
         const key = urlToKey(url);
         try {
+          const requestedAt = Date.now();
           const html = await fetchPage(url);
-          return { url, key, html, error: null };
+          const observedAt = Date.now();
+          try {
+            const cached = parsedPages.get(key);
+            const features = cached?.html === html ? { ...cached.features } : extractPageFeatures(html, { url });
+            const prior = snapshot.pageViews?.[key] || snapshot.pages[key]?.pageView;
+            assertValidFlapPage(url, html, features, { pageView: prior });
+            // Resource hydration only replaces top-level fields on its own copy.
+            if (cached?.html !== html) parsedPages.set(key, { html, features: { ...features } });
+            observe({ url, key, features, requestedAt, observedAt });
+            return { url, key, html, features, observedAt };
+          } catch (validationError) {
+            return { url, key, validationError };
+          }
         } catch (err) {
           return { url, key, html: null, error: err };
         }
@@ -7905,183 +8122,7 @@ async function startMonitor() {
 
       const pageResults = await Promise.all(tasks);
 
-      for (const { url, key, html, error } of pageResults) {
-        if (error) {
-          (snapshot.pageHealth ||= {})[url] = { lastError: error.message, checkedAt: ts() };
-          if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
-          const fc = failCounts[key];
-          fc.count++;
-          fc.lastMsg = error.message;
-          fc.lastFailTime = Date.now();
-          // 追踪退避跳过次数
-          if (error.message?.includes("退避") || error.message?.includes("429") || error.message?.includes("403")) {
-            backoffSkips[key] = (backoffSkips[key] || 0) + 1;
-          }
-          if (fc.count === CONFIG.failThreshold) {
-            log(`[错误] ${url} 连续 ${fc.count} 次失败：${error.message}`);
-            notifications.push({
-              title: "页面请求失败",
-              content: buildOperationalNoticeContent({
-                status: "页面请求失败",
-                url,
-                severity: "orange",
-                reason: error.message,
-                consecutiveFailures: fc.count,
-              }),
-              template: "orange",
-              isRecoveryNotice: true,
-            });
-          }
-          continue;
-        }
-        try {
-          const features = extractPageFeatures(html, { url });
-          features.originalUrl = url;
-          const oldFeatures = snapshot.pages[key];
-          assertValidFlapPage(url, html, features, oldFeatures);
-          const oldQuality = oldFeatures ? getStoredFeatureQuality(url, oldFeatures) : null;
-
-          // 仅当 assetHash 未变且旧数据完整时才复用缓存（节省带宽）
-          if (oldQuality?.valid && oldFeatures.assetContents && oldFeatures.assetHash === features.assetHash
-            && hasCompleteAssetContents(oldFeatures)) {
-            features.assetContents = oldFeatures.assetContents;
-            features.assetAnalysisSchemaVersion = oldFeatures.assetAnalysisSchemaVersion;
-            features.metadataSchemas = oldFeatures.metadataSchemas || [];
-            features.metadataSchemaFingerprint = oldFeatures.metadataSchemaFingerprint || "";
-            features.contractHints = oldFeatures.contractHints || [];
-            features.contractHintsFingerprint = oldFeatures.contractHintsFingerprint || "";
-            // i18n: 仅当之前成功提取过才复用，否则按衰减频率重试
-            if (oldFeatures.i18nHash) {
-              features.i18nStrings = oldFeatures.i18nStrings;
-              features.i18nHash = oldFeatures.i18nHash;
-              features.i18nChunk = oldFeatures.i18nChunk;
-            } else if (pollCount % 100 === 0) {
-              // 每 100 次轮询重试一次 i18n 提取，避免频繁无效请求
-              const i18n = await fetchI18nStrings(features.assetFiles);
-              if (i18n) { features.i18nStrings = i18n.i18nStrings; features.i18nHash = i18n.i18nHash; features.i18nChunk = i18n.i18nChunk; }
-            }
-          } else {
-            const i18n = await fetchI18nStrings(features.assetFiles);
-            if (i18n) { features.i18nStrings = i18n.i18nStrings; features.i18nHash = i18n.i18nHash; features.i18nChunk = i18n.i18nChunk; }
-            // 下载资源内容用于内容级 diff
-            await hydrateAssetContents(features, oldQuality?.valid ? oldFeatures : null, { roundAssetCache });
-          }
-
-          completeMechanismTemplates(features);
-          (snapshot.pageHealth ||= {})[url] = { lastError: '', lastSuccess: ts() };
-          if (failCounts[key]) failCounts[key].count = 0;
-          // 退避恢复警告
-          if (backoffSkips[key] > 0) {
-            const skipped = backoffSkips[key];
-            backoffSkips[key] = 0;
-            log(`[恢复] ${url} 退避恢复，此前跳过 ${skipped} 次检测，本轮已完成全量比对`);
-            notifications.push({
-              url,
-              changes: [`退避恢复：此前因风控跳过 ${skipped} 次检测，退避期间的中间状态变更可能未被捕获`],
-              meta: { assetStats: null, textChangeCount: 0, textChanges: [], i18nChangeCount: 0, i18nDiffs: [] },
-              title: `⚠ 退避恢复：${url}`,
-              content: buildOperationalNoticeContent({
-                status: "退避恢复",
-                url,
-                severity: "yellow",
-                skipped,
-                reason: "此前触发 403/429/退避，本轮已完成全量比对。",
-              }),
-              template: "yellow",
-              isRecoveryNotice: true,
-            });
-          }
-
-          collectRoundVaultFactory(roundVaultFactoryEntries, url, features);
-
-          if (!oldFeatures) {
-            updates.push({ key, features });
-            continue;
-          }
-
-          if (!oldQuality.valid) {
-            log(`[基线修复] ${url} 旧快照无效，当前样本有效，已重建基线：${oldQuality.reasons.join("; ")}`);
-            notifications.push({
-              url,
-              changes: [
-                formatQualityIssue(url, oldQuality),
-                "",
-                "当前抓取样本有效，已重建基线；本次不按页面文案变更推送，避免旧坏快照造成误报。",
-              ],
-              meta: { assetStats: null, textChangeCount: 0, textChanges: [], i18nChangeCount: 0, i18nDiffs: [] },
-              title: "Flap 基线已修复",
-              content: buildOperationalNoticeContent({
-                status: "Flap 基线已修复",
-                url,
-                severity: "yellow",
-                reason: oldQuality.reasons.join("; "),
-                detail: formatQualityIssue(url, oldQuality),
-              }),
-              template: "yellow",
-              isRecoveryNotice: true,
-              snapshotUpdate: { key, features },
-            });
-            continue;
-          }
-
-          const { changes, meta } = diffFeatures(oldFeatures, features);
-          if (changes.length > 0) {
-            log(`[变更] ${url}`);
-            for (const c of changes) log(`  ${c}`);
-            saveHtmlSnapshot(url, html);
-            // 保存旧版文案到文件，供事后查阅
-            saveOldTextContent(url, oldFeatures);
-            // 保存详细 diff 到文件
-            saveDetailedDiff(url, meta.elements && meta.fullDiffLines.length ? meta.fullDiffLines : changes);
-            notifications.push({
-              url,
-              changes,
-              meta,
-              title: meta.metadataSchemaDiffs?.length ? "Flap metadata schema 变更" : "Flap 页面变更",
-              content: meta.metadataSchemaDiffs?.length ? buildMetadataSchemaWarningContent(url, meta.metadataSchemaDiffs) : undefined,
-              template: "red",
-              snapshotUpdate: { key, features },
-            });
-          } else if (shouldRefreshDerivedFeatureBaseline(oldFeatures, features)) {
-            updates.push({ key, features });
-            log(`[基线补全] ${url} 已保存页面及模板结构，未发现业务变更`);
-          }
-        } catch (err) {
-          (snapshot.pageHealth ||= {})[url] = { lastError: err.message, checkedAt: ts() };
-          if (!failCounts[key]) failCounts[key] = { count: 0, lastMsg: "", lastFailTime: 0 };
-          const fc = failCounts[key];
-          fc.count++;
-          fc.lastMsg = err.message;
-          fc.lastFailTime = Date.now();
-          if (fc.count === CONFIG.failThreshold) {
-            log(`[错误] ${url} 处理失败 ${fc.count} 次：${err.message}`);
-            notifications.push({
-              title: err.pageQuality ? "页面样本无效" : "页面处理失败",
-              content: buildOperationalNoticeContent({
-                status: err.pageQuality ? "页面样本无效" : "页面处理失败",
-                url,
-                severity: "orange",
-                reason: err.message,
-                consecutiveFailures: fc.count,
-              }),
-              template: "orange",
-              isRecoveryNotice: true,
-            });
-          }
-        }
-      }
-
-      const records = [];
-      const factoryDraft = { vaultFactories: snapshot.vaultFactories, mechanismFactoryParserVersion: snapshot.mechanismFactoryParserVersion };
-      const factoryResult = await sendRoundVaultFactoryChange({
-        snapshot: factoryDraft, roundVaultFactoryEntries, saveSnapshotFn: () => {},
-        sendCardFn: async (title, content, template, _path, options) => {
-          records.push({ kind: 'factory', card: { title, content, template }, mention: Boolean(options) });
-          return 'staged';
-        },
-      });
-      stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log);
-      pageDelivery.publish(records, updates, factoryResult.changed ? factoryDraft : {});
+      resourceWorker.submit(pageResults, pollCount);
       pageTimings.completed++;
       pageTimings.finishedAt = Date.now();
       pageTimings.durationMs = pageTimings.finishedAt - pageTimings.startedAt;
@@ -8098,10 +8139,6 @@ async function startMonitor() {
       log(`轮询异常：${err.message}`);
     } finally {
       isPolling = false;
-      if (startupChecks.pages === "pending") {
-        startupChecks.pages = Object.values(failCounts).some(item => item.count > 0) ? "failed" : "complete";
-        void startupNotifier.refresh();
-      }
       // 如果在轮询期间有新的检测请求，立即执行一次
       if (pendingPoll) {
         pendingPoll = false;

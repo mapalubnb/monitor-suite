@@ -282,3 +282,210 @@ test('简繁体创建页均可通过关键文案检查，缺标题仍告警，�
     }
   }
 });
+
+import { createPageRound, createResourceWorker } from './page-pipeline.mjs';
+
+test('上传按钮的 aria-label 不遮挡格式和大小，普通链接更名仍为 P2', () => {
+  const a =
+    '<h2>基本信息</h2><button aria-label="點擊或拖拽圖片到此處"><span>選擇圖片</span><span>PNG、JPEG 文件大小限制 3MB</span></button>';
+  for (const [from, to] of [
+    ['3MB', '5MB'],
+    ['PNG', 'AVIF'],
+  ]) {
+    const n = note(a, a.replace(from, to), create);
+    const { records } = stage(n);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].card.template, 'blue');
+    assert.ok(records[0].card.content.includes(to));
+    assert.match(records[0].card.content, /封面图片/);
+  }
+  const link = '<nav><a href="/brand">Flap 品牌指南</a></nav>';
+  assert.equal(stage(note(link, link.replace('指南', '手册'))).records[0].card.template, 'blue');
+});
+
+test('创建页税收分配规则、奖励说明、帮助文案各自定位，不走模板目录', () => {
+  const body =
+    '<h2>稅收分配</h2><span>總分配必須為 100%</span><span>持有者獎勵</span><span>（持有者獎勵）</span><span>增加流動性</span>' +
+    form;
+  for (const [before, after, color] of [
+    ['總分配必須為 100%', '總分配必須為 90%', 'red'],
+    ['持有者獎勵', '長期持有者獎勵', 'orange'],
+    ['增加流動性', '補充流動性', 'orange'],
+  ]) {
+    const n = note(body, body.replaceAll(before, after));
+    assert.equal(n.snapshotUpdate.features.caStoreVaults.length, 0);
+    assert.equal(n.meta.elements.length, 1);
+    const { records } = stage(n);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, 'page');
+    assert.equal(records[0].card.template, color);
+    assert.ok(records[0].card.content.includes(before + ' → ' + after));
+  }
+});
+
+test('无 ID 标题、按钮、字段改名均只产生一项修改，新增兄弟节点不影响原按钮', () => {
+  const body = form + '<button>提交项目</button><button>取消</button>';
+  for (const [before, after] of [
+    ['代幣設置', '交易設置'],
+    ['買入稅率', '買入稅費'],
+    ['提交项目', '提交方案'],
+  ]) {
+    const n = note(body, body.replace(before, after));
+    assert.deepEqual(
+      n.meta.elements.map((x) => [x.action, x.from, x.to]),
+      [['修改', before, after]],
+    );
+  }
+  assert.equal(note(body, '<h2>代幣設置</h2><button>下载</button>' + body).meta.elements.length, 1);
+});
+
+test('普通正文、自定义标签、行内数值均可兜底，隐藏说明仅发提前信号', () => {
+  for (const [a, b] of [
+    ['<custom-help>请先准备配图</custom-help>', '<custom-help>请先准备介绍</custom-help>'],
+    ['<div>總分配必須為 <b>100%</b></div>', '<div>總分配必須為 <b>90%</b></div>'],
+  ]) {
+    const { records } = stage(note(form + a, form + b));
+    assert.equal(records.length, 1);
+    assert.match(records[0].card.content, /→/);
+  }
+  const hidden = '<div hidden><p>即将开放领取代币</p></div>';
+  const r = stage(note(form, form + hidden)).records;
+  assert.equal(r.length, 1);
+  assert.equal(r[0].card.template, 'purple');
+  assert.match(r[0].card.content, /尚未确认/);
+  assert.deepEqual(
+    stage(
+      note(
+        form,
+        form + '<script>活动开始</script><span role="timer">买入 50</span><div data-dynamic>领取 10</div>',
+      ),
+    ).records,
+    [],
+  );
+});
+
+test('内容首次更新立即持久化，资源阻塞、重启与回退不会吞掉或重发首报', async () => {
+  let release;
+  const blocked = new Promise((r) => {
+    release = r;
+  });
+  const log = [],
+    sent = [],
+    runs = [];
+  const worker = createResourceWorker(
+    async (pages, n) => {
+      runs.push(n);
+      if (n === 1) await blocked;
+    },
+    (x) => log.push(x),
+  );
+  const batch = (build) => [{ features: { assetHash: build } }];
+  worker.submit(batch('A'), 1);
+  worker.submit(batch('B'), 2);
+  worker.submit(batch('B'), 3);
+  worker.submit(batch('A'), 4);
+  let disk = { pages: { x: sample(form) } };
+  let fail = true;
+  const open = () => {
+    const snapshot = structuredClone(disk);
+    const delivery = createPageDelivery({
+      snapshot,
+      saveQueue: (q) => {
+        disk.pageOutbox = structuredClone(q);
+      },
+      saveViews: (p) => Object.assign(disk, structuredClone(p)),
+      onError: () => {},
+      deliver: async (n, o) => {
+        if (fail) throw Error('network');
+        sent.push(o.deliveryId);
+        return 'id';
+      },
+      write: (s) => log.push(s),
+    });
+    const see = (body) =>
+      createPageRound({ snapshot, delivery, write: (s) => log.push(s) })({
+        url: launch,
+        key: 'x',
+        features: sample(body),
+        observedAt: Date.now(),
+      });
+    return { see, delivery };
+  };
+  const first = open(),
+    next = form.replace('1%', '3%');
+  first.see(next);
+  const id = disk.pageOutbox[0].id;
+  assert.deepEqual(runs, [1]);
+  await first.delivery.stop();
+  assert.equal(disk.pageOutbox[0].attempts, 1);
+  disk.pageOutbox[0].nextAttemptAt = 0;
+  fail = false;
+  const again = open();
+  again.see(next);
+  again.delivery.wake();
+  await again.delivery.stop();
+  assert.deepEqual(sent, [id]);
+  again.see(form);
+  await again.delivery.stop();
+  assert.equal(sent.length, 2);
+  assert.equal(disk.pageOutbox.length, 0);
+  assert.ok(log.some((x) => x.includes('页面送达')));
+  assert.ok(log.some((x) => x.includes('detectedAt')));
+  release();
+  await worker.stop();
+  assert.deepEqual(runs, [1, 3, 4]);
+});
+
+test('写盘失败不推进首报基线，第二次仍能发布，跨页完全相同变化只发一张', async () => {
+  const html = form + '<nav><a href="/x">指南</a></nav>';
+  const snapshot = { pages: { a: sample(html), b: sample(html, create) } };
+  const sent = [];
+  let fail = true;
+  const delivery = createPageDelivery({
+    snapshot,
+    saveViews: () => {
+      if (fail) throw Error('disk');
+    },
+    saveQueue: () => {},
+    deliver: async (n) => {
+      sent.push(n);
+      return 'ok';
+    },
+  });
+  const observe = createPageRound({ snapshot, delivery, write: () => {} });
+  const send = (key, url) =>
+    observe({ url, key, features: sample(html.replace('指南', '文档'), url), observedAt: Date.now() });
+  assert.throws(() => send('a', launch), /disk/);
+  assert.equal(snapshot.pageViews, undefined);
+  fail = false;
+  send('a', launch);
+  send('b', create);
+  await delivery.stop();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(Object.keys(snapshot.pageViews), ['a', 'b']);
+});
+
+test('发送过程中到达的核心变化优先于尚未开始的普通文案，未发送的同级保持顺序', async () => {
+  const sent = [];
+  let release;
+  const blocked = new Promise((r) => {
+    release = r;
+  });
+  const d = createPageDelivery({
+    snapshot: { pages: {} },
+    save: () => {},
+    saveQueue: () => {},
+    deliver: async (x) => {
+      sent.push(x.name);
+      if (x.name === 'first') await blocked;
+      return 'ok';
+    },
+  });
+  const put = (name, priority) => ({ name, kind: 'page', card: { priority } });
+  d.publish([put('first', 2), put('second', 2), put('third', 2)], []);
+  d.wake();
+  d.publish([put('urgent', 0)], []);
+  release();
+  await d.stop();
+  assert.deepEqual(sent, ['first', 'urgent', 'second', 'third']);
+});

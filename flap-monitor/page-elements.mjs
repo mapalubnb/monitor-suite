@@ -37,6 +37,146 @@ function target(raw, page) {
   }
 }
 
+// Identity is semantic first. The structural position is only used to pair
+// unmatched siblings, never to treat a reorder as a rename.
+function position(el) {
+  const parts = [];
+  for (let e = el; e && e.localName !== 'body'; e = e.parentElement) {
+    const id = identity(e.id);
+    if (id && !/^S:\d+$/.test(id)) {
+      parts.push('#' + id);
+      break;
+    }
+    let i = 0;
+    for (let n = e.previousElementSibling; n; n = n.previousElementSibling) if (n.localName === e.localName) i++;
+    parts.push(e.localName + i);
+  }
+  return parts.reverse().join('/');
+}
+const dynamicSource =
+  'script,style,template,noscript,svg,time,[data-dynamic],[data-live-price],[role=status],[role=timer],[aria-busy=true],[data-cfemail],a[href*="email-protection"]';
+const hiddenRoot =
+  '[hidden]:not([id^="S:"]),[aria-hidden=true],[style*="display:none"],[style*="display: none"],[role=tooltip]';
+const concealed =
+  '[hidden]:not([id^="S:"]),[aria-hidden=true],[style*="display:none"],[style*="display: none"],[role=tooltip],details:not([open])';
+function meaningful(t) {
+  return (
+    t &&
+    !volatile.test(t) &&
+    !/^(?:https?:\/\/\S+|\d[\d,.]*\s*(?:秒前|分钟前|分鐘前|seconds? ago)|(?:BNB|USD[T]?|\$)\s*[\d,.]+)$/i.test(
+      t,
+    ) &&
+    /[\p{L}\p{N}]/u.test(t)
+  );
+}
+function copyOf(e) {
+  const children = [...e.childNodes];
+  return clean(
+    children
+      .map((n) =>
+        n.nodeType === 3
+          ? n.textContent
+          : n.nodeType === 1 && !n.matches(dynamicSource + ',' + concealed)
+            ? copyOf(n)
+            : '',
+      )
+      .join(''),
+  );
+}
+
+// Preserve actual copy that has no dedicated extractor (including nested
+// button help, inline text and custom elements). Never forward raw HTML.
+function extraCopy(root, entries, cards) {
+  const seen = new Set();
+  const visible = entries.flatMap((x) => [x.title, x.text, ...Object.values(x.attrs || {})]).filter(Boolean);
+  const raw = [];
+  let section = '页面';
+  for (const el of root.querySelectorAll('*')) {
+    const tag = el.localName;
+    if (!el.childNodes.length || el.closest(dynamicSource)) continue;
+    if (
+      /^h[1-4]$/.test(tag) &&
+      !el.closest(concealed) &&
+      !el.closest('[data-ca-vault-card],[data-ca-agent-id-card]')
+    )
+      section = clean(el.textContent).replace(/\*$/, '') || section;
+    const hidden = !!el.closest(concealed) && !(tag === 'summary' && el.parentElement?.localName === 'details');
+    if (!hidden && cards.has(el)) continue;
+    let own = clean(
+      [...el.childNodes]
+        .filter((n) => n.nodeType === 3)
+        .map((n) => n.textContent)
+        .join(' '),
+    );
+    if (
+      own &&
+      el.childElementCount &&
+      !el.querySelector('input,button,p,section,div') &&
+      (money.test(own) || mechanism.test(own))
+    )
+      own = clean(el.textContent);
+    const hint = get(el, 'title');
+    for (const [name, value] of [
+      ['正文', own],
+      ['提示', hint],
+    ]) {
+      if (
+        !meaningful(value) ||
+        /^[a-f0-9]{16,}$/i.test(value) ||
+        /^(?:\d+(?:\.\d+)?\s*(?:days?|天|秒|分钟|分鐘|小时|小時))$/i.test(value)
+      )
+        continue;
+      const normalized = value
+        .replace(/^（(.+)）$/, '$1')
+        .replace(/^\/\/\s*/, '')
+        .replace(/\s/g, '');
+      if (!normalized || visible.some((t) => t.replace(/\s/g, '').includes(normalized))) continue;
+      const area = el.closest('nav,header') ? '导航' : el.closest('footer') ? '页脚' : section;
+      const key = [hidden ? 'hidden' : 'extra', area, name, value].join('/');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      raw.push({ key, area, title: value, slot: position(el) + '/' + name, kind: '说明', hidden, extra: true });
+    }
+  }
+  return raw;
+}
+
+const tiers = { P0: 'red', P1: 'orange', P2: 'blue', signal: 'purple' };
+const fileInfo = /文件格式|文件大小|圖片格式|图片格式|PNG、|[图圖]片大小|上[传傳].*(MB|KB)|image\//i;
+const coreAction =
+  /新玩法|开放创建|開放創建|暂停创建|暫停創建|[创創]建(?:代[币幣])?|交易|买入|賣出|卖出|買入|代[币幣]发射|mint|launch(?:er)?|agent id|白名[单單]|[仅僅]限|禁止|[权權]限|[准準]入|[门門]控|合[约約]地址|允许|允許|可用[範范][围圍]/i;
+const money =
+  /[税稅]率|[买買卖賣]入[税稅]|[费費]率|[费費]用|手[续續][费費]|佣金|收费|收費|[总總]分配|[收付]款地址|受益人|commission|fee\b/i;
+const mechanism =
+  /[税稅]|金[库庫]|vault|分配|分[红紅]|[奖獎][励勵]|回[购購]|保[护護]期|持[仓倉]|[锁鎖]定|流[动動]性|[领領]取|退款|[销銷][毁毀]|限制|上限|下限|默认|默認|至少|最多|最少|最低|最高|必[须須]|质押|質押|[计計]价|閾值|阈值|[开開][关關]|最低|支持(?:的)?(?:代币|代幣)|reward|limit|dividend|refund|eligible|must\b/i;
+
+function changeTier(x, field, from, to, action) {
+  if (x.hidden) return 'signal';
+  const delta = from + ' ' + to;
+  const subject = [x.title, x.context, delta].join(' ');
+  const numeric = /\d/.test(delta);
+  if (fileInfo.test(subject) && !money.test(subject)) return 'P2';
+  const newEntry =
+    action !== '修改' && (x.href || x.rank || x.kind === '按钮' || x.kind === '控件' || x.kind === '入口');
+  const functional = field === '状态' || field === '开关' || field === '跳转地址' || newEntry;
+  if (
+    (coreAction.test(subject) && (functional || x.kind === '说明' || x.rank || numeric)) ||
+    (money.test(subject) && (numeric || functional || x.kind === '说明')) ||
+    (field === '开关' && /开放|開放|启用|啟用|禁用/.test(subject))
+  )
+    return 'P0';
+  if (
+    x.rank ||
+    (functional && x.kind !== '入口') ||
+    ['最小值', '最大值', '步长', '默认值', '必填'].includes(field) ||
+    mechanism.test(subject) ||
+    money.test(subject) ||
+    coreAction.test(subject)
+  )
+    return 'P1';
+  return 'P2';
+}
+
 export function pageView(document, url) {
   if (!url) return;
   const route = new URL(url, 'https://flap.sh').pathname.toLowerCase();
@@ -51,14 +191,16 @@ export function pageView(document, url) {
     lastLabel = '',
     count = 0,
     controls = 0;
+  let currentElement;
   const remember = (key, item) => {
-    if (!items.has(key)) items.set(key, { key, ...item });
+    if (!items.has(key)) items.set(key, { key, slot: position(currentElement), ...item });
   };
   const cardSelector = '[data-ca-vault-card="true"],[data-ca-agent-id-card="true"]';
   const cards = new Set(store ? root.querySelectorAll(cardSelector) : []);
   const selector =
     'h1,h2,h3,h4,p,label,a,button,span,div,[role=button],[role=tab],[role=switch],[role=slider],input,textarea,select,summary,li,[data-ca-vault-card],[data-ca-agent-id-card]';
   for (const el of root.querySelectorAll(selector)) {
+    currentElement = el;
     // Next.js streams the finished route in a hidden S:n segment.
     if (
       el.closest(
@@ -67,6 +209,12 @@ export function pageView(document, url) {
     )
       continue;
     const tag = el.localName;
+    if (
+      el.parentElement?.closest(hiddenRoot) ||
+      el.matches('[role=tooltip]') ||
+      (tag !== 'summary' && el.closest('details:not([open])') && !el.closest('summary'))
+    )
+      continue;
     if (el.closest('[data-dynamic],[data-live-price],[role=status]')) continue;
     if (get(el, 'role') !== 'slider' && /display\s*:\s*none/i.test(get(el, 'style'))) continue;
     if (cards.has(el)) {
@@ -90,9 +238,16 @@ export function pageView(document, url) {
     const role = get(el, 'role');
     const leaf = (tag === 'span' || tag === 'div') && !role;
     if (leaf && (el.childElementCount || el.parentElement?.closest('h1,h2,h3,h4,p,label,summary,li'))) continue;
-    const title = label(el);
-    if (leaf && (!important.test(title) || /(?:余额|餘額|市值|最新报价|交易量|24h|加载中|載入中)/i.test(title)))
+    let title = leaf ? clean(el.textContent) : copyOf(el) || get(el, 'aria-label');
+    if (leaf && /^（.+）$/.test(title) && clean(el.previousElementSibling?.textContent) === title.slice(1, -1))
       continue;
+    if (tag === 'button' && fileInfo.test(title)) {
+      const hint = Array.from(el.querySelectorAll('span,div')).find(
+        (n) => !n.childElementCount && /(?:png|jpeg|webp|svg|gif|mb|kb)/i.test(n.textContent),
+      );
+      title = clean(hint?.textContent || title).replace(/^\/\/\s*/, '');
+    }
+    if (leaf && !meaningful(title)) continue;
     if (/^h[1-4]$/.test(tag)) {
       lastLabel = '';
       if (!title || volatile.test(title)) continue;
@@ -133,6 +288,7 @@ export function pageView(document, url) {
         状态: el.hasAttribute('disabled') || get(el, 'aria-disabled') === 'true' ? '禁用' : '可用',
       };
       // Launch renders the percentage input and the slider bounds separately.
+      if (type === 'file') attrs.支持格式 = get(el, 'accept');
       const key = 'field:' + (id || area + '/' + field);
       const prior = items.get(key);
       if (prior && role === 'slider') {
@@ -140,7 +296,7 @@ export function pageView(document, url) {
       } else remember(key, { area, title: field, attrs, kind: '控件' });
       continue;
     }
-    if (!title || volatile.test(title) || title.length > 600) continue;
+    if (!meaningful(title)) continue;
     if (tag === 'label' && (get(el, 'for') || el.querySelector('input,textarea,select'))) continue;
     if (tag === 'li' && el.querySelector('a,p,button')) continue;
     if (el.parentElement?.closest('button,[role=button],a')) continue;
@@ -156,7 +312,18 @@ export function pageView(document, url) {
       attrs.状态 = el.hasAttribute('disabled') || get(el, 'aria-disabled') === 'true' ? '禁用' : '可用';
       attrs.开关 = onOff(get(el, 'aria-pressed'));
     }
-    remember(key, { area: section, title, href, kind, attrs });
+    if (kind === '按钮' || kind === '入口') {
+      const aria = get(el, 'aria-label');
+      if (aria && aria !== title) attrs.辅助标签 = aria;
+    }
+    const context = fileInfo.test(title)
+      ? '封面图片'
+      : leaf &&
+          lastLabel &&
+          el.parentElement?.parentElement?.querySelector('label')?.textContent.trim() === lastLabel
+        ? lastLabel
+        : '';
+    remember(key, { area: section, title, href, kind, attrs, context });
   }
   // A standalone label above a percentage field is also the field's name.
   const controlsByLabel = new Set(
@@ -165,7 +332,8 @@ export function pageView(document, url) {
   const entries = [...items.values()].filter(
     (x) => x.kind !== '标签' || !controlsByLabel.has(x.area + '/' + x.title),
   );
-  return { version: 1, route, name, count, controls, items: entries };
+  entries.push(...extraCopy(root, entries, cards));
+  return { version: 2, route, name, count, controls, items: entries };
 }
 
 export function partialPage(view, previous) {
@@ -179,7 +347,7 @@ export function partialPage(view, previous) {
 }
 
 const byKey = (view) => new Map(view.items.map((item) => [item.key, item]));
-const matchGroup = (x) => x.area + '/' + x.kind;
+const matchGroup = (x) => [x.area, x.kind, !!x.hidden, !!x.extra].join('/');
 
 export function compareViews(previous, current) {
   if (!previous || !current || previous.version !== current.version || previous.route !== current.route)
@@ -187,8 +355,15 @@ export function compareViews(previous, current) {
   const after = byKey(current);
   // A renamed heading should not turn its unchanged descendants into additions.
   const renamed = new Map();
+  const oldKeys = byKey(previous);
+  const headingKeys = new Map();
   for (const x of previous.items) {
-    const next = after.get(x.key);
+    const next =
+      after.get(x.key) ||
+      (x.kind === '标题' &&
+        x.slot &&
+        current.items.find((y) => y.kind === '标题' && y.slot === x.slot && !oldKeys.has(y.key)));
+    if (x.kind === '标题' && next) headingKeys.set(x.key, next.key);
     if (x.kind === '标题' && next && next.title !== x.title)
       renamed.set(x.title.replace(/\*$/, ''), next.title.replace(/\*$/, ''));
   }
@@ -196,6 +371,7 @@ export function compareViews(previous, current) {
     previous = {
       ...previous,
       items: previous.items.map((x) => {
+        if (headingKeys.has(x.key)) return { ...x, key: headingKeys.get(x.key) };
         const area = renamed.get(x.area);
         return area ? { ...x, area, key: x.key.replace(x.area + '/', () => area + '/') } : x;
       }),
@@ -207,18 +383,23 @@ export function compareViews(previous, current) {
   const emit = (x, field, from, to, action = '修改') => {
     const rank = x.rank ? '第 ' + x.rank + ' 位' : '';
     const title = field === '名称' || x.kind === '说明' ? x.kind || '入口' : x.title;
-    const location = [x.area, rank, title, field === '名称' ? '' : field].filter(Boolean).join(' › ');
+    const location = [
+      x.area,
+      rank,
+      x.context,
+      x.context === '封面图片' && field === '名称' ? '上传说明' : title,
+      field === '名称' ? '' : field,
+    ]
+      .filter(Boolean)
+      .join(' › ');
     changes.push({
       location,
       from,
       to,
       action,
       href: action === '移除' ? '' : x.href,
-      name: x.title,
-      important:
-        !!x.href ||
-        important.test(location + from + to) ||
-        ['最大值', '最小值', '开关', '状态', '必填'].includes(field),
+      name: x.context === '封面图片' ? '封面图片上传说明' : x.title,
+      tier: changeTier(x, field, from, to, action),
     });
   };
   for (const x of current.items) {
@@ -226,14 +407,10 @@ export function compareViews(previous, current) {
     if (!old) {
       // Pair a changed label only if this section has one unambiguous replacement.
       const candidates = removed.filter((o) => matchGroup(o) === matchGroup(x));
-      if (
-        !x.rank &&
-        ['说明', '按钮', '入口', '标签'].includes(x.kind) &&
-        candidates.length === 1 &&
-        added.filter((o) => matchGroup(o) === matchGroup(x)).length === 1 &&
-        (x.kind === '说明' || (x.href && x.href === candidates[0].href))
-      ) {
-        old = candidates[0];
+      const compatible = (o) => (x.href ? o.href === x.href : x.slot && x.slot === o.slot);
+      const matched = candidates.filter(compatible);
+      if (!x.rank && matched.length === 1 && ['说明', '按钮', '入口', '标签', '控件'].includes(x.kind)) {
+        old = matched[0];
         removed.splice(removed.indexOf(old), 1);
       } else {
         const info =
@@ -299,9 +476,10 @@ export function compareVaultConfigs(oldConfigs, newConfigs) {
       const key = readable(name);
       // Older snapshots parsed numbers like 125 as 1. Never announce a change
       // from an ambiguous legacy 0/1 while cached chunks roll over.
-      const values = numericVersion === 2 ? fields : Object.fromEntries(
-        Object.entries(fields).filter(([, value]) => !/^[01]$/.test(value)),
-      );
+      const values =
+        numericVersion === 2
+          ? fields
+          : Object.fromEntries(Object.entries(fields).filter(([, value]) => !/^[01]$/.test(value)));
       const prior = result.get(key);
       if (prior === undefined) result.set(key, values);
       else if (JSON.stringify(prior) !== JSON.stringify(values)) result.set(key, null);
@@ -344,6 +522,7 @@ const link = (title, url) => '[' + escape(title) + '](' + url.replace(/\(/g, '%2
 function resourceSignals(meta, visible, signals) {
   for (const d of meta.i18nDiffs || []) {
     const value = clean(d.newValue || d.value);
+    if (d.type === 'modified' && value === clean(d.oldValue)) continue;
     if (
       !value ||
       volatile.test(value) ||
@@ -353,7 +532,14 @@ function resourceSignals(meta, visible, signals) {
       /(?:^|\.)(errors?|loading|pending|unknown|confirmed)(\.|$)/i.test(d.key)
     )
       continue;
-    if (!hints.test(d.key + ' ' + value) || (!action.test(d.key) && !important.test(value))) continue;
+    const rule =
+      /(?:^|\.)(?:launch|create|castore|vaults?|faq|fees?|tokenCreation)(?:\.|$)/i.test(d.key) &&
+      (coreAction.test(value) ||
+        mechanism.test(value) ||
+        money.test(value) ||
+        fileInfo.test(value) ||
+        /(?:description|tooltip|placeholder|hint|answer|question)$/i.test(d.key));
+    if (!rule && (!hints.test(d.key + ' ' + value) || (!action.test(d.key) && !important.test(value)))) continue;
     if (/agentId/i.test(d.key) && [...visible].some((v) => /Agent ID/i.test(v))) continue;
     if (/launcherMainnetAction/i.test(d.key) && !action.test(d.key)) continue;
     const group = /launcherMainnetAction/i.test(d.key) ? 'Launcher 主网操作' : '功能文案';
@@ -437,6 +623,11 @@ function makeCard(title, content, template, sources) {
     title,
     content,
     template,
+    priority: { red: 0, orange: 1, blue: 2, purple: 3 }[template],
+    observedAt: sources
+      .map((n) => n.meta.observedAt)
+      .filter(Boolean)
+      .sort((a, b) => a - b)[0],
     skipBusinessPriorityTitle: true,
     url: sources.length === 1 ? sources[0].url : '',
     changes: [content],
@@ -453,7 +644,10 @@ export function pageCards(notifications, time) {
     signals = new Map();
   const sources = [];
   for (const n of notifications) {
-    for (const x of n.snapshotUpdate?.features?.pageView?.items || []) visible.add(clean(x.title));
+    for (const x of n.snapshotUpdate?.features?.pageView?.items || []) {
+      visible.add(clean(x.title));
+      if (x.text) visible.add(clean(x.text));
+    }
     for (const x of n.meta.elements) {
       visible.add(clean(x.name));
       visible.add(clean(x.to));
@@ -464,7 +658,7 @@ export function pageCards(notifications, time) {
   }
   const batches = new Map();
   for (const { item, pages } of shared.values()) {
-    const key = JSON.stringify([...pages.keys()]);
+    const key = JSON.stringify([item.tier === 'signal', ...pages.keys()]);
     if (!batches.has(key)) batches.set(key, { unique: [], pages: [...pages.values()] });
     batches.get(key).unique.push(item);
   }
@@ -473,10 +667,9 @@ export function pageCards(notifications, time) {
     const { url, meta } = pages[0];
     const parts = [];
     const weight = (x) =>
-      (x.important ? 5 : 0) +
-      (x.href ? 3 : 0) +
-      (x.action === '新增' ? 1 : 0) -
-      (x.location.startsWith('导航 ›') ? 5 : 0);
+      (({ P0: 300, P1: 200, P2: 100, signal: 0 })[x.tier] || 0) +
+      (x.action === '新增' ? 2 : 0) +
+      (x.href ? 1 : 0);
     let visibleLength = 0;
     for (const item of unique.sort((a, b) => weight(b) - weight(a))) {
       const before = item.action === '新增' && item.href ? '无此入口' : item.from;
@@ -505,6 +698,7 @@ export function pageCards(notifications, time) {
       const verb = first.action === '移除' && first.to === '移出精选' ? '移出精选 · ' : first.action + ' ';
       const title =
         'Flap｜' +
+        (first.tier === 'signal' ? '提前信号 · ' : first.tier + ' · ') +
         (pages.length > 1 ? pages.length + ' 个页面' : meta.pageName) +
         ' · ' +
         verb +
@@ -512,8 +706,15 @@ export function pageCards(notifications, time) {
       result.push(
         makeCard(
           title,
-          [pageLinks(pages), text, '发现时间 ' + time].join('\n\n'),
-          first.important ? 'red' : 'orange',
+          [
+            pageLinks(pages),
+            first.tier === 'signal' ? '隐藏或折叠区域文案，尚未确认页面开放。' : '',
+            text,
+            '发现时间 ' + time,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+          tiers[first.tier] || 'blue',
           pages,
         ),
       );

@@ -4,7 +4,7 @@ import { withAbortSignal } from './request-deadline.mjs';
 
 // Each scan sees isolated root fields. Only changed fields are merged at commit;
 // snapshot and notifications are persisted by one atomic rename before delivery.
-export function createTransactionalOutbox({ initial = {}, persist, deliver, onError = () => {}, immutableFields = new Set() }) {
+export function createTransactionalOutbox({ initial = {}, persist, deliver, onError = () => {}, priority, immutableFields = new Set() }) {
   let root = initial;
   let draining = false, requestedAgain = false;
   const context = new AsyncLocalStorage();
@@ -129,7 +129,11 @@ export function createTransactionalOutbox({ initial = {}, persist, deliver, onEr
       do {
         requestedAgain = false;
         // A failed alert must not starve unrelated newer alerts.
-        for (const candidate of [...(root._notificationOutbox || [])]) {
+        const batch = [...(root._notificationOutbox || [])];
+        if (priority) batch.sort((a, b) => priority(a.payload) - priority(b.payload));
+        for (const candidate of batch) {
+          // Re-evaluate priorities when another batch arrives during a send.
+          if (priority && requestedAgain) break;
           if (candidate.nextAttemptAt > now) continue;
           const update = patch => {
             const entries = (root._notificationOutbox || []).map(entry => entry.id === candidate.id ? { ...entry, ...patch } : entry);
