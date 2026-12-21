@@ -176,62 +176,76 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
   };
   process.once('disconnect', done);
   process.once('SIGTERM', done);
-  try {
-    const executablePath = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'].find(
-      existsSync,
-    );
-    browser = await chromium.launch({
-      executablePath,
-      ...(!executablePath && process.platform === 'win32' ? { channel: 'chrome' } : {}),
-      headless: true,
-      timeout: 12000,
-      args: ['--disable-dev-shm-usage'],
-    });
-    const page = await browser.newPage({
-      locale: 'zh-CN',
-      viewport: { width: 1440, height: 900 },
-      serviceWorkers: 'block',
-    });
-    await page.routeWebSocket('**/*', (socket) => socket.close());
-    let callsLeft = 12;
-    await page.route('**/*', (route) => {
-      const r = route.request(),
-        u = new URL(r.url());
-      const allowed =
-        u.protocol === 'https:' &&
-        (u.hostname === 'flap.sh' ||
-          u.hostname.endsWith('.flap.sh') ||
-          ['profile.taxed.fun', 'bnb-dividends.taxed.fun', 'bnb.taxed.fun'].includes(u.hostname) ||
-          u.hostname.endsWith('.flap.cool'));
-      if (
-        u.protocol === 'https:' &&
-        ['bsc-dataseed.bnbchain.org', 'bsc-dataseed.nariox.org'].includes(u.hostname)
-      ) {
-        if (r.method() === 'OPTIONS') return route.continue();
-        if (r.method() === 'POST')
-          try {
-            const calls = [].concat(r.postDataJSON());
-            if (calls.length && calls.length <= callsLeft && calls.every((c) => c?.method === 'eth_call')) {
-              callsLeft -= calls.length;
-              return route.continue();
-            }
-          } catch {}
-        return route.abort();
-      }
-      return allowed &&
-        ['GET', 'HEAD', 'OPTIONS'].includes(r.method()) &&
-        (!['image', 'media', 'font'].includes(r.resourceType()) ||
-          u.pathname.startsWith('/ui20/pnl-share/')) &&
-        (!r.isNavigationRequest() || u.hostname === 'flap.sh')
-        ? route.continue()
-        : route.abort();
-    });
-    const data = await inspect(page);
-    process.send(data);
-  } catch (error) {
-    process.send?.({ error: error.name === 'TimeoutError' ? '页面加载超时' : '公开页面或浏览器不可用' });
-  } finally {
-    await browser?.close().catch(() => {});
-    process.disconnect?.();
-  }
+  let busy = false;
+  process.on('message', async (request) => {
+    if (busy || request !== 'sample') return;
+    busy = true;
+    let page,
+      result,
+      phase = '浏览器启动';
+    try {
+      const executablePath = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'].find(
+        existsSync,
+      );
+      if (!browser?.isConnected())
+        browser = await chromium.launch({
+          executablePath,
+          ...(!executablePath && process.platform === 'win32' ? { channel: 'chrome' } : {}),
+          headless: true,
+          timeout: 22000,
+          args: ['--disable-dev-shm-usage'],
+        });
+      phase = '匿名页面加载';
+      page = await browser.newPage({
+        locale: 'zh-CN',
+        viewport: { width: 1440, height: 900 },
+        serviceWorkers: 'block',
+      });
+      await page.routeWebSocket('**/*', (socket) => socket.close());
+      let callsLeft = 12;
+      await page.route('**/*', (route) => {
+        const r = route.request(),
+          u = new URL(r.url());
+        const allowed =
+          u.protocol === 'https:' &&
+          (u.hostname === 'flap.sh' ||
+            u.hostname.endsWith('.flap.sh') ||
+            ['profile.taxed.fun', 'bnb-dividends.taxed.fun', 'bnb.taxed.fun'].includes(u.hostname) ||
+            u.hostname.endsWith('.flap.cool'));
+        if (
+          u.protocol === 'https:' &&
+          ['bsc-dataseed.bnbchain.org', 'bsc-dataseed.nariox.org'].includes(u.hostname)
+        ) {
+          if (r.method() === 'OPTIONS') return route.continue();
+          if (r.method() === 'POST')
+            try {
+              const calls = [].concat(r.postDataJSON());
+              if (calls.length && calls.length <= callsLeft && calls.every((c) => c?.method === 'eth_call')) {
+                callsLeft -= calls.length;
+                return route.continue();
+              }
+            } catch {}
+          return route.abort();
+        }
+        return allowed &&
+          ['GET', 'HEAD', 'OPTIONS'].includes(r.method()) &&
+          (!['image', 'media', 'font'].includes(r.resourceType()) ||
+            u.pathname.startsWith('/ui20/pnl-share/')) &&
+          (!r.isNavigationRequest() || u.hostname === 'flap.sh')
+          ? route.continue()
+          : route.abort();
+      });
+      result = await inspect(page);
+    } catch (error) {
+      result = { error: phase + (error.name === 'TimeoutError' ? '超时' : '失败') };
+    } finally {
+      // browser.newPage creates a fresh context. Dispose it, including all cookies and local storage.
+      await page
+        ?.context()
+        .close()
+        .catch(() => {});
+      busy = false;
+      if (process.connected) process.send(result);
+    }
+  });
 }

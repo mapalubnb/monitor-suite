@@ -187,41 +187,70 @@ export function publicTransition(previous = {}, sample, at, signals = [], static
   return { state, records };
 }
 
-export function readPublicUi() {
+export function createUiReader(spawn = fork) {
   const env = Object.fromEntries(
     ['PATH', 'HOME', 'LANG', 'USERPROFILE', 'LOCALAPPDATA', 'SystemRoot', 'TEMP', 'TMP']
       .filter((k) => process.env[k])
       .map((k) => [k, process.env[k]]),
   );
-  const child = fork(new URL('./public-ui-worker.mjs', import.meta.url), [], {
-    execArgv: [],
-    env,
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-  });
-  let kill;
-  const stop = () => {
-    if (child.exitCode !== null || child.signalCode || kill) return;
-    child.kill('SIGTERM');
-    kill = setTimeout(() => child.kill('SIGKILL'), 3000);
-  };
-  const promise = new Promise((resolve) => {
-    let sample;
-    const timer = setTimeout(stop, 40000);
-    const finish = () => {
-      clearTimeout(timer);
-      clearTimeout(kill);
-      resolve(sample || { error: '浏览器超时或异常退出' });
-    };
-    child.once('message', (result) => {
-      sample = result;
+  let worker, pending;
+  function start() {
+    const child = spawn(new URL('./public-ui-worker.mjs', import.meta.url), [], {
+      execArgv: [],
+      env,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
-    child.once('error', finish);
-    child.once('exit', finish);
-  });
-  return { promise, stop };
+    worker = child;
+    child.on('message', (result) => {
+      if (worker === child) pending?.(result);
+    });
+    const end = () => {
+      if (worker !== child) return;
+      worker = undefined;
+      pending?.({ error: '浏览器超时或异常退出' });
+    };
+    child.once('exit', end);
+    child.on('error', end);
+    return child;
+  }
+  function stop() {
+    const child = worker;
+    if (!child) return;
+    worker = undefined;
+    pending?.({ error: '浏览器超时或异常退出' });
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 3000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      child.kill('SIGTERM');
+    });
+  }
+  function read() {
+    if (pending) throw Error('已有公开页面采样');
+    const child = worker || start();
+    const promise = new Promise((resolve) => {
+      const timer = setTimeout(stop, 40000);
+      pending = (result) => {
+        clearTimeout(timer);
+        pending = undefined;
+        resolve(result);
+      };
+      child.send('sample', (err) => {
+        if (err && child === worker) void stop();
+      });
+    });
+    return { promise, stop };
+  }
+  read.stop = stop;
+  return read;
 }
 
-export function publicTracker({ snapshot, delivery, write, read = readPublicUi, now = Date.now }) {
+export function publicTracker({ snapshot, delivery, write, read = createUiReader(), now = Date.now }) {
   let current,
     busy,
     closed = false,
@@ -275,7 +304,7 @@ export function publicTracker({ snapshot, delivery, write, read = readPublicUi, 
     tick,
     async stop() {
       closed = true;
-      current?.stop();
+      await (current ? current.stop() : read.stop?.());
       await busy;
     },
   };

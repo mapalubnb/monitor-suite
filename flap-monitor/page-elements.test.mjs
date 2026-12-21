@@ -694,3 +694,35 @@ test('三页导航项被移除时跨两轮确认仍由原三页首报负责', ()
   assert.equal(after.state.sections.nav.length, 1);
   assert.deepEqual(after.records, []);
 });
+
+import { EventEmitter } from 'node:events';
+import { createUiReader } from './public-ui.mjs';
+
+test('复用独立浏览器，异常退出后换进程，拒绝迟到消息且停机释放空闲进程', async () => {
+  const children = [];
+  const read = createUiReader((_url, _args, { env }) => {
+    assert.ok(!Object.keys(env).some((k) => /FEISHU|FLAP|KEY|TOKEN/.test(k)));
+    const child = new EventEmitter();
+    child.send = () => {};
+    child.kill = () => {
+      child.killed = true;
+      child.emit('exit');
+    };
+    children.push(child);
+    return child;
+  });
+  const a = read();
+  assert.throws(read, /已有/);
+  children[0].emit('message', { ok: true });
+  assert.ok((await a.promise).ok);
+  const b = read();
+  assert.equal(children.length, 1);
+  children[0].emit('exit');
+  assert.ok((await b.promise).error);
+  const c = read();
+  children[0].emit('message', { ok: false });
+  children[1].emit('message', { ok: true });
+  assert.ok((await c.promise).ok);
+  await read.stop();
+  assert.ok(children[1].killed);
+});

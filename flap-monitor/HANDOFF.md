@@ -1,5 +1,11 @@
 # Flap 监控交接
 
+## 2026/12/22 发布记录（1.10.82，浏览器会话隔离）
+
+- 1.10.81 运行提交 c91fe77 两端各 1123 项通过。00:16:54 上线后 00:17:31 建立基线，00:18:19 一次超时保留基线，00:19:29、00:20:27 连续成功，均无误发。服务器冷启动采样约 21–26 秒。
+- public-ui、public-ui-worker 复用低优先级 Chromium 进程，每轮新建并销毁匿名会话。启动超时放宽到 22 秒，整轮仍限 40 秒，超时清理，异常退出后下轮重建。page-elements.test 新增复用、重建、迟到消息和停机回归。同步 README、MONITORING、根和模块 package、项目状态和本记录。仅重启 Flap，不改配置。浏览器驻留占用额外内存。
+- 本地语法与 1124 项测试通过。公开样本曾出现空持仓，保留上次分享状态。
+
 ## 2026/12/22 发布记录（1.10.81，公开功能阶段追踪）
 
 - 新增 public-ui.mjs、public-ui-worker.mjs，monitor.mjs 接入匿名浏览器复核。page-elements、page-pipeline、page-delivery 关联文案并将阶段与待发消息同时落盘。新增 page-elements.test.mjs 回归，同步根及模块 package.json、README、MONITORING、项目状态与本记录。
