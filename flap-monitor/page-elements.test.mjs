@@ -106,7 +106,8 @@ test('税率文本框和滑块合并，默认值、上限和开关逐项定位',
 });
 
 test('文字完全相同也能捕获按钮禁用、必填、步长和链接变化，剔除跟踪参数', () => {
-  const html = '<button>提交</button><input type="number" id="amount" step="1"><a href="/launch?ts=33">创建</a>';
+  const html =
+    '<button>提交</button><input type="number" id="amount" step="1"><a href="/launch?ts=33">创建</a>';
   const n = note(
     html,
     html
@@ -537,4 +538,159 @@ test('未知新模块多项相关静态文案作为提前信号，纯错误和�
     { type: 'added', key: 'components.someModule.collect', value: '查看勋章' },
   );
   assert.match(pageCards([n], now)[0].content, /成就中心.*查看勋章/);
+});
+
+import { publicTracker, publicTransition, updateSignals, signalLine, profileUrl } from './public-ui.mjs';
+
+test('语言包 → 公开入口禁用 → 弹窗实测 → 操作启用，跨重启各阶段只报一次', () => {
+  const labels = [],
+    history = new Map(),
+    n = note(form, form);
+  n.meta.i18nDiffs = [{ key: 'components.profile.portfolio.sharePnl', type: 'added', value: '分享盈亏' }];
+  assert.equal(pageCards([n], now, history, labels)[0].template, 'purple');
+  const at = Date.now(),
+    signals = updateSignals([], labels, at);
+  assert.deepEqual(updateSignals(signals, labels, at + 1), signals);
+  let state;
+  function run(status) {
+    const sample = { sections: { share: status ? [['分享盈亏', status]] : [] } };
+    const r = publicTransition(state, sample, at + 100, signals);
+    state = JSON.parse(JSON.stringify(r.state));
+    return r.records.map((x) => x.card);
+  }
+  assert.deepEqual(run(), []);
+  const blocked = run('disabled')[0];
+  assert.match(blocked.content, /入口禁用.*\n相关文案首次发现/);
+  assert.equal(blocked.template, 'yellow');
+  assert.equal(blocked.url, profileUrl);
+  assert.deepEqual(run('disabled'), []);
+  assert.equal(run('visible')[0].template, 'yellow');
+  assert.equal(run('open')[0].template, 'green');
+  assert.deepEqual(run('open'), []);
+  assert.match(run('ready')[0].content, /操作已启用/);
+  assert.deepEqual(run('open'), []);
+  assert.deepEqual(run('ready'), []);
+  assert.deepEqual(run('visible'), []);
+  assert.equal(signalLine(signals, '分享盈亏', at + 31 * 86400000), '');
+  assert.equal(signalLine(signals, '分享', at), '');
+});
+
+test('空仓与故障保留基线，移除及禁用需两次，重新开放会再通知', () => {
+  let state;
+  function step(sample) {
+    const r = publicTransition(state, sample, Date.now());
+    state = r.state;
+    return r.records;
+  }
+  const full = { sections: { share: [['分享盈亏', 'open']] } },
+    empty = { sections: { share: [] } },
+    off = { sections: { share: [['分享盈亏', 'disabled']] } };
+  assert.deepEqual(step(full), []);
+  assert.deepEqual(step({ error: '超时' }), []);
+  assert.deepEqual(step({ ...empty, issues: ['share'] }), []);
+  assert.equal(state.sections.share[0].status, 'open');
+  assert.deepEqual(step(empty), []);
+  assert.deepEqual(step(full), []);
+  assert.deepEqual(step(off), []);
+  assert.equal(step(off).length, 1);
+  assert.equal(step(full).length, 1);
+  assert.deepEqual(step(empty), []);
+  assert.equal(step(empty).length, 1);
+  assert.equal(step(full).length, 1);
+});
+
+test('导航复用三页证据，弹窗静态选项单独通知，过滤价格和重试', () => {
+  const run = (prev, rows, nav = []) =>
+    publicTransition(prev, { sections: { nav: rows, pnl: rows } }, Date.now(), [], nav);
+  const a = [
+    ['文档', 'visible'],
+    ['重试', 'visible'],
+    ['$100', 'visible'],
+  ];
+  const b = [
+    ['文档', 'visible'],
+    ['排行榜', 'visible', '/rank'],
+  ];
+  const first = run(undefined, a);
+  assert.deepEqual(
+    first.state.sections.pnl.map((x) => x.name),
+    ['文档'],
+  );
+  const second = run(first.state, b, ['排行榜']);
+  assert.equal(second.records.length, 1);
+  assert.match(second.records[0].card.content, /盈亏分享弹窗.*\n排行榜/);
+  assert.equal(run(first.state, b).records.length, 2);
+});
+
+test('已有提前信号的三页按钮直接在原首报补充证据，未验证不报绿', () => {
+  const at = Date.now(),
+    snapshot = { pages: { a: sample(form) }, featureSignals: updateSignals([], ['测试新机制'], at - 2000) };
+  const sent = [];
+  createPageRound({
+    snapshot,
+    delivery: {
+      wake() {},
+      publishViews(rs) {
+        sent.push(...rs);
+      },
+    },
+    write() {},
+  })({
+    url: launch,
+    key: 'a',
+    features: sample(form + '<button disabled>测试新机制</button>'),
+    observedAt: at,
+  });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].card.content, /当前禁用.*\n相关文案首次发现/);
+  assert.notEqual(sent[0].card.template, 'green');
+});
+
+test('浏览器检查不重叠，换版提前复核，停机后迟到数据不能覆盖快照', async () => {
+  let time = 1,
+    reads = 0,
+    done;
+  const snapshot = { pages: {} };
+  const delivery = createPageDelivery({ snapshot, saveViews() {}, saveQueue() {}, deliver: async () => 1 });
+  const t = publicTracker({
+    snapshot,
+    delivery,
+    now: () => time,
+    write() {},
+    read: () => {
+      reads++;
+      return {
+        promise: new Promise((resolve) => {
+          done = resolve;
+        }),
+        stop: () => done({ sections: { share: [] } }),
+      };
+    },
+  });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  t.tick('a');
+  await flush();
+  time += 18000;
+  t.tick('b');
+  assert.equal(reads, 1);
+  done({ sections: { share: [['分享盈亏', 'open']] } });
+  await flush();
+  t.tick('a');
+  await flush();
+  assert.equal(reads, 1);
+  t.tick('b');
+  await flush();
+  assert.equal(reads, 2);
+  await t.stop();
+  assert.equal(snapshot.publicUi.sections.share[0].status, 'open');
+  assert.equal(delivery.size(), 0);
+});
+
+test('三页导航项被移除时跨两轮确认仍由原三页首报负责', () => {
+  const sample = (rows) => ({ sections: { nav: rows.map((x) => [x, 'visible']) } });
+  const before = publicTransition({}, sample(['更多', '文档']), 10, [], ['文档']);
+  const pending = publicTransition(before.state, sample(['更多']), 20);
+  const after = publicTransition(pending.state, sample(['更多']), 30);
+  assert.equal(after.state.sections.nav.length, 1);
+  assert.deepEqual(after.records, []);
 });

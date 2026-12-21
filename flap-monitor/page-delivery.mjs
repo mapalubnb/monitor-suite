@@ -1,6 +1,14 @@
 import { createTransactionalOutbox } from '../shared/transactional-outbox.mjs';
 
-export function createPageDelivery({ snapshot, save, saveQueue, saveViews, deliver, onError, write = () => {} }) {
+export function createPageDelivery({
+  snapshot,
+  save,
+  saveQueue,
+  saveViews,
+  deliver,
+  onError,
+  write = () => {},
+}) {
   let flight;
   const store = createTransactionalOutbox({
     initial: { _notificationOutbox: snapshot.pageOutbox || [] },
@@ -8,7 +16,8 @@ export function createPageDelivery({ snapshot, save, saveQueue, saveViews, deliv
       saveQueue(pageOutbox);
       snapshot.pageOutbox = pageOutbox;
     },
-    priority: (record) => record.card?.priority ?? (record.kind === 'factory' || record.kind === 'vault' ? 0 : 1),
+    priority: (record) =>
+      record.card?.priority ?? (record.kind === 'factory' || record.kind === 'vault' ? 0 : 1),
     deliver: async (payload, options) => {
       const sendingAt = Date.now();
       const id = await deliver(payload, options);
@@ -55,10 +64,10 @@ export function createPageDelivery({ snapshot, save, saveQueue, saveViews, deliv
         );
     }
   }
-  function publishViews(records, pageViews) {
+  function publishViews(records, pageViews, extra = {}) {
     const before = snapshot.pageOutbox?.length || 0;
     store.publishBatch(timed(records), ({ _notificationOutbox: pageOutbox }) => {
-      const patch = { pageViews, pageOutbox };
+      const patch = { ...extra, ...(pageViews ? { pageViews } : {}), pageOutbox };
       if (saveViews) saveViews(patch);
       else save({ ...snapshot, ...patch });
       Object.assign(snapshot, patch);

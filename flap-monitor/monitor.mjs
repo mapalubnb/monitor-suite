@@ -41,6 +41,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { parseHTML } from "linkedom";
+import { publicTracker, updateSignals } from './public-ui.mjs';
 import { createPageRound, createResourceWorker } from './page-pipeline.mjs';
 import { pageView, partialPage, compareViews, compareVaultConfigs, pageCards } from './page-elements.mjs';
 import { createStartupNotifier, buildStartupCard } from "../shared/startup-notifier.mjs";
@@ -5467,7 +5468,7 @@ function buildCaStoreVaultChangeNotification(change, vaultFactoryMap = {}, optio
   };
 }
 
-function stagePageNotifications(notifications, records, updates, factories, time, write = () => {}, history) {
+function stagePageNotifications(notifications, records, updates, factories, time, write = () => {}, history, labels) {
   // Commit even silent updates, so the next poll cannot replay filtered noise.
   const structured = notifications.filter(n => Array.isArray(n.meta?.elements));
   for (const n of structured) {
@@ -5476,7 +5477,7 @@ function stagePageNotifications(notifications, records, updates, factories, time
       records.push({ kind: 'vault', card: buildCaStoreVaultChangeNotification(diff, factories) });
     }
   }
-  const briefs = pageCards(structured, time, history);
+  const briefs = pageCards(structured, time, history, labels);
   for (const card of briefs) records.push({ kind: 'page', card });
   if (structured.length) write(`[页面核对] 涉及 ${structured.length} 页，生成 ${briefs.length} 张摘要`);
   for (const n of coalesceFlapNotifications(notifications.filter(n => !Array.isArray(n.meta?.elements)))) {
@@ -6938,6 +6939,7 @@ async function startMonitor() {
     },
   });
   const resourceWorker = createResourceWorker(processPageResources, log);
+  const publicUi = publicTracker({ snapshot, delivery: pageDelivery, write: log });
   const scheduledTimers = new Set();
   function scheduleTask(run, delay) {
     if (isShuttingDown) return;
@@ -6954,6 +6956,7 @@ async function startMonitor() {
     for (const timer of scheduledTimers) clearTimeout(timer);
     scheduledTimers.clear();
     await Promise.allSettled([...scheduledRuns]);
+    await publicUi.stop();
     await resourceWorker.stop();
     await pageDelivery.stop();
     saveSnapshot(snapshot);
@@ -7019,6 +7022,8 @@ async function startMonitor() {
     ].map(([name, job]) => [name, job.snapshot()]));
     const metrics = { updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), performance: runtimeHealth(), memory: process.memoryUsage(), jobs,
       pagePending: pageDelivery.size(),
+      publicUi: snapshot.publicUi && { lastAttempt: snapshot.publicUi.lastAttempt, lastSuccess: snapshot.publicUi.lastSuccess,
+        issues: snapshot.publicUi.issues, failures: snapshot.publicUi.failures },
       scans: { integrityLag: Math.max(0,(contractIntegrityState.latestBlock || 0) - (contractIntegrityState.httpRealtimeLastBlock || 0)),
         health: Object.fromEntries(Object.entries(contractIntegrityState.scanHealth || {}).map(([k,h]) => [k,
           progressHealth(h.lastSuccessAt, h.failures, k === 'code' ? contractIntegrityState.codeAuditIntervalMs :
@@ -8066,7 +8071,8 @@ async function startMonitor() {
       },
     });
     const history = new Map((snapshot.pageSignalHistory || []).filter(([, item]) => Date.now()-item.at < 180_000));
-    stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log, history);
+    const signalLabels = [];
+    stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log, history, signalLabels);
     const parsedAt = Date.now();
     const times = pageResults.map(p => p.observedAt).filter(Boolean);
     if (parsedAt - resourceStarted > 5000 || records.length)
@@ -8076,6 +8082,7 @@ async function startMonitor() {
     }
     const patch = factoryResult.changed ? factoryDraft : {};
     if (records.some(r => r.card.template === 'purple')) patch.pageSignalHistory = [...history].slice(-256);
+    if (signalLabels.length) patch.featureSignals = updateSignals(snapshot.featureSignals, signalLabels, times.length ? Math.min(...times) : parsedAt);
     pageDelivery.publish(records, updates, patch);
     pageDelivery.wake();
     if (startupChecks.pages === "pending") {
@@ -8126,6 +8133,7 @@ async function startMonitor() {
       const pageResults = await Promise.all(tasks);
 
       resourceWorker.submit(pageResults, pollCount);
+      publicUi.tick(pageResults.every(r => r.features?.assetHash) ? pageResults.map(r => r.features.assetHash).join('|') : '');
       pageTimings.completed++;
       pageTimings.finishedAt = Date.now();
       pageTimings.durationMs = pageTimings.finishedAt - pageTimings.startedAt;

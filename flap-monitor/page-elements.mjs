@@ -400,6 +400,8 @@ export function compareViews(previous, current) {
       href: action === '移除' ? '' : x.href,
       name: x.context === '封面图片' ? '封面图片上传说明' : x.title,
       tier: changeTier(x, field, from, to, action),
+      entry: ['按钮', '入口', '控件'].includes(x.kind) && (action === '新增' || field === '状态'),
+      disabled: x.attrs?.状态 === '禁用',
     });
   };
   for (const x of current.items) {
@@ -570,7 +572,7 @@ function groupedCopy(diffs, visible, signals) {
           : d.type === 'removed'
             ? shorten(val, 42) + ' → 移除'
             : '新增 ' + shorten(val, 42);
-      signals.set(key, { group: name, entry });
+      signals.set(key, { group: name, entry, label: val });
     }
   }
 }
@@ -601,7 +603,7 @@ function resourceSignals(meta, visible, signals) {
     const group = /launcherMainnetAction/i.test(d.key) ? 'Launcher 主网操作' : '功能文案';
     const entry =
       d.type === 'modified' ? shorten(d.oldValue, 52) + ' → ' + shorten(value, 52) : shorten(value, 64);
-    signals.set('lang:' + d.key + ':' + value, { group, entry });
+    signals.set('lang:' + d.key + ':' + value, { group, entry, label: value });
   }
   groupedCopy(meta.i18nDiffs || [], visible, signals);
   const add = (group, entry) => signals.set(group + entry, { group, entry });
@@ -694,7 +696,7 @@ function makeCard(title, content, template, sources) {
 
 // Only compact page evidence travels through this path. Health, factory catalogue
 // and the durable outbox keep their existing independent delivery semantics.
-export function pageCards(notifications, time, history) {
+export function pageCards(notifications, time, history, labels) {
   const result = [],
     shared = new Map(),
     visible = new Set(),
@@ -732,6 +734,7 @@ export function pageCards(notifications, time, history) {
       const before = item.action === '新增' && item.href ? '无此入口' : item.from;
       const after = before === '无此入口' ? '新增入口' : item.to;
       const lines = [shorten(item.location, 82), ...pairLines(before, after)];
+      if (item.stage) lines.push(item.stage);
       if (before === '无此入口' && item.to !== '入口') lines.push(shorten(item.to));
       if (
         item.href &&
@@ -798,7 +801,8 @@ export function pageCards(notifications, time, history) {
       for (const signature of signals.keys())
         history.set(signature, { at: Date.now(), urls: sources.map((n) => n.url) });
     const groups = new Map();
-    for (const { group, entry } of signals.values()) {
+    for (const { group, entry, label } of signals.values()) {
+      if (labels && !entry.endsWith('→ 移除') && (label || group === '功能文案')) labels.push(label || entry);
       if (!groups.has(group)) groups.set(group, new Set());
       groups.get(group).add(entry);
     }

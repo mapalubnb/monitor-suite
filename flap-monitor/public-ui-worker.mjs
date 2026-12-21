@@ -1,0 +1,237 @@
+import { chromium } from 'playwright-core';
+import { existsSync } from 'node:fs';
+import { setPriority } from 'node:os';
+import { profileUrl } from './public-ui.mjs';
+
+// Anonymous public UI only. Never follow a token link, connect, share or sign.
+export async function inspect(page) {
+  const sections = {};
+  const issues = [];
+  const sample = async (key, fn) => {
+    try {
+      const rows = await fn();
+      if (!rows?.length) throw Error('empty');
+      sections[key] = rows;
+    } catch {
+      issues.push(key);
+    }
+  };
+  page.setDefaultTimeout(4000);
+  await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 15500 });
+  await page
+    .locator('main button:visible')
+    .filter({ hasText: /^(资产|資產)$/ })
+    .first()
+    .waitFor({ timeout: 7500 });
+  if (new URL(page.url()).pathname !== new URL(profileUrl).pathname) throw Error('profile');
+  // Wait for the portfolio, not just its skeleton. An empty wallet is not proof
+  // that the share feature was removed.
+  const share = page
+    .locator('main button[aria-label^="分享盈亏"]:visible,main button[aria-label^="分享盈虧"]:visible')
+    .first();
+  await share.waitFor({ timeout: 5500 }).catch(() => {});
+  await sample('profile', async () => {
+    const rows = await page.evaluate(() => {
+      const tabs = [...document.querySelectorAll('main button,main [role=tab]')].filter(
+        (e) => e.offsetWidth && /^(资产|資產|已收藏|创建的代币|創建的代幣)$/.test(e.innerText.trim()),
+      );
+      const bar = tabs.find((e) => /^(資產|资产)$/.test(e.innerText.trim()))?.parentElement;
+      if (!bar || !bar.contains(tabs.find((e) => e.innerText.trim() === '已收藏') || null)) return [];
+      return [...bar.querySelectorAll('button,[role=tab],a')]
+        .filter((e) => e.offsetWidth)
+        .map((e) => [
+          e.innerText.replace(/\s*[(（][\d,.万萬KMB]+[)）]$/i, '').trim(),
+          e.matches(':disabled,[aria-disabled=true]') ? 'disabled' : 'visible',
+        ]);
+    });
+    if (rows.length < 3) throw Error('tabs');
+    return rows;
+  });
+  await sample('nav', async () => {
+    const more = page
+      .locator('nav button:visible')
+      .filter({ hasText: /^更多$/ })
+      .first();
+    if (await more.count()) await more.hover();
+    const rows = await page.evaluate(() =>
+      [...document.querySelectorAll('nav a,nav button,nav [role=menuitem]')]
+        .filter(
+          (e) =>
+            e.offsetWidth &&
+            !e.closest('[aria-hidden=true]') &&
+            !e.closest('[style*="visibility: hidden"]') &&
+            getComputedStyle(e).visibility === 'visible' &&
+            !e.closest('button')?.hasAttribute('aria-haspopup'),
+        )
+        .map((e) => [
+          e.innerText.trim() || e.ariaLabel,
+          e.matches(':disabled,[aria-disabled=true]') ? 'disabled' : 'visible',
+          e.localName === 'a' && e.origin === location.origin ? e.pathname : '',
+        ]),
+    );
+    if (rows.length < 4) throw Error('nav');
+    return rows;
+  });
+  await page.mouse.move(1, 400);
+  const dialog = page.locator('[role=dialog]:visible,dialog:visible,[aria-modal=true]:visible').last();
+  const closeDialog = async () => {
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden', timeout: 1400 }).catch(() => {});
+  };
+  if (await share.count()) {
+    const disabled = await share.isDisabled();
+    sections.share = [['分享盈亏', disabled ? 'disabled' : 'visible']];
+    if (!disabled) {
+      await sample('pnl', async () => {
+        await share.click();
+        await dialog
+          .getByText(/^(复制|複製|保存|分享到 X)$/)
+          .first()
+          .waitFor();
+        await dialog
+          .locator('button:enabled')
+          .filter({ hasText: /复制|複製/ })
+          .first()
+          .waitFor({ timeout: 2800 })
+          .catch(() => {});
+        const rows = await dialog.evaluate((root) => {
+          if (!/分享/.test(root.innerText) || !/上传|上傳|自定义背景|自訂背景/.test(root.innerText))
+            return [];
+          return [...root.querySelectorAll('button,a,label,[role=button],h2,span,div')]
+            .filter((e) => e.offsetWidth && (!e.childElementCount || e.matches('button,a,label')))
+            .filter(
+              (e) =>
+                e.matches('button,a,label,[role=button],h2') ||
+                /^(保存|上传|上傳|分享到 X|复制|複製)$/.test(e.innerText.trim()),
+            )
+            .map((e) => [e.innerText.trim(), 'visible']);
+        });
+        if (!rows.some(([s]) => /复制|複製|保存|分享到 X/.test(s))) throw Error('panel');
+        const ready = await dialog.evaluate(
+          (root) =>
+            !/(暂无法|暫無法|无法获取|無法獲取|重试|重試|加载中)/.test(root.innerText) &&
+            [...root.querySelectorAll('button')].some(
+              (b) =>
+                /^(复制|複製|保存|分享到 X)$/.test(b.innerText.trim()) &&
+                b.offsetWidth &&
+                !b.matches(':disabled,[aria-disabled=true]'),
+            ),
+        );
+        sections.share = [['分享盈亏', ready ? 'ready' : 'open']];
+        return rows;
+      });
+      await closeDialog();
+    }
+  } else {
+    const hasAssets = await page
+      .locator('main')
+      .last()
+      .evaluate(
+        (el) => /总盈亏|總盈虧/.test(el.innerText) && !/暂无记录|暫無紀錄|正在加载/.test(el.innerText),
+      );
+    if (hasAssets) sections.share = [];
+    else issues.push('share');
+  }
+  const search = page
+    .locator('nav button[aria-label="搜尋"]:visible,nav button[aria-label="搜索"]:visible')
+    .first();
+  if (await search.count()) {
+    sections.find = [['搜索', (await search.isDisabled()) ? 'disabled' : 'visible']];
+    if (!(await search.isDisabled()))
+      await sample('search', async () => {
+        await search.click();
+        await dialog.locator('input[placeholder]').first().waitFor();
+        const rows = await dialog.evaluate((root) => {
+          const box = root.querySelector('input[placeholder]');
+          if (!/搜索|搜尋/.test(box.placeholder)) return [];
+          // Restrict to form chrome. Results contain arbitrary tokens and prices.
+          const bar = box.parentElement?.parentElement;
+          return [
+            box.placeholder,
+            ...[...bar.querySelectorAll('button,[role=tab]')]
+              .filter((e) => e.offsetWidth)
+              .map((e) => e.innerText.trim()),
+            ...[...root.querySelectorAll('h2,[role=tab]')]
+              .filter((e) => e.offsetWidth)
+              .map((e) => e.innerText.trim()),
+          ].map((s) => [s, 'visible']);
+        });
+        if (!rows.length) throw Error('search');
+        sections.find = [['搜索', 'open']];
+        return rows;
+      });
+  } else if (sections.nav) sections.find = [];
+  else issues.push('find');
+  return { sections, issues };
+}
+
+if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
+  try {
+    setPriority(0, 5);
+  } catch {}
+  let browser;
+  const done = async () => {
+    await browser?.close().catch(() => {});
+    process.exit(0);
+  };
+  process.once('disconnect', done);
+  process.once('SIGTERM', done);
+  try {
+    const executablePath = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'].find(
+      existsSync,
+    );
+    browser = await chromium.launch({
+      executablePath,
+      ...(!executablePath && process.platform === 'win32' ? { channel: 'chrome' } : {}),
+      headless: true,
+      timeout: 12000,
+      args: ['--disable-dev-shm-usage'],
+    });
+    const page = await browser.newPage({
+      locale: 'zh-CN',
+      viewport: { width: 1440, height: 900 },
+      serviceWorkers: 'block',
+    });
+    await page.routeWebSocket('**/*', (socket) => socket.close());
+    let callsLeft = 12;
+    await page.route('**/*', (route) => {
+      const r = route.request(),
+        u = new URL(r.url());
+      const allowed =
+        u.protocol === 'https:' &&
+        (u.hostname === 'flap.sh' ||
+          u.hostname.endsWith('.flap.sh') ||
+          ['profile.taxed.fun', 'bnb-dividends.taxed.fun', 'bnb.taxed.fun'].includes(u.hostname) ||
+          u.hostname.endsWith('.flap.cool'));
+      if (
+        u.protocol === 'https:' &&
+        ['bsc-dataseed.bnbchain.org', 'bsc-dataseed.nariox.org'].includes(u.hostname)
+      ) {
+        if (r.method() === 'OPTIONS') return route.continue();
+        if (r.method() === 'POST')
+          try {
+            const calls = [].concat(r.postDataJSON());
+            if (calls.length && calls.length <= callsLeft && calls.every((c) => c?.method === 'eth_call')) {
+              callsLeft -= calls.length;
+              return route.continue();
+            }
+          } catch {}
+        return route.abort();
+      }
+      return allowed &&
+        ['GET', 'HEAD', 'OPTIONS'].includes(r.method()) &&
+        (!['image', 'media', 'font'].includes(r.resourceType()) ||
+          u.pathname.startsWith('/ui20/pnl-share/')) &&
+        (!r.isNavigationRequest() || u.hostname === 'flap.sh')
+        ? route.continue()
+        : route.abort();
+    });
+    const data = await inspect(page);
+    process.send(data);
+  } catch (error) {
+    process.send?.({ error: error.name === 'TimeoutError' ? '页面加载超时' : '公开页面或浏览器不可用' });
+  } finally {
+    await browser?.close().catch(() => {});
+    process.disconnect?.();
+  }
+}
