@@ -783,7 +783,7 @@ if [ -f "$SNAP" ]; then
     console.log('页面：'+(pageStats.map(p=>mdLink(p.label,p.url)).join(' · ')||'暂无快照'));
     if(coverage){
       console.log('扩展页面：成功 '+coverage.success+'/'+coverage.routes+' · 待检 '+coverage.pending+' · 异常 '+coverage.failed+' · 站点地图 '+coverage.sitemap);
-      console.log('动态详情样本：'+coverage.samples+' 个 · 需浏览器渲染 '+coverage.renderTargets+' 个 · 本次启动已采 '+coverage.rendered+' 个');
+      console.log('动态详情样本：'+coverage.samples+' 个 · 需浏览器渲染 '+coverage.renderTargets+' 个 · 渲染成功 '+coverage.rendered+' 个 · 待复核 '+(coverage.renderFailed||0)+' 个');
       for(const issue of (coverage.issues||[]).slice(0,3))console.log(warn('页面 '+cleanLabel(issue)));
     }
     if(ui)console.log('公开界面：'+(ui.issues?.length?'待复核 '+ui.issues.map(cleanLabel).join('、'):'正常')+' · 最近成功 '+(ui.lastSuccess?fmtTime(ui.lastSuccess):'暂无'));

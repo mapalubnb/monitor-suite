@@ -299,8 +299,7 @@ export function publicTracker({ snapshot, delivery, write, site, read = createUi
           current = read(detail);
           const result = await current.promise;
           if (closed) return;
-          if (result.url === detail && result.rows?.length) site.rendered(result);
-          else write('[整站] 税费详情渲染不完整，保留上次有效基线');
+          site.rendered({ url: detail, rows: result.url === detail ? result.rows : undefined });
         }
       })
       .catch(() => write('[公开界面] 检查或保存异常，保留基线重试'))

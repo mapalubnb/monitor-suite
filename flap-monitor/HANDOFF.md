@@ -1,5 +1,10 @@
 # Flap 监控交接
 
+## 2026/12/22 发布记录（1.11.1，税费详情核验）
+
+- 1.11.0 未部署。隔离采集 58 个扩展目标两轮均正常，但二次渲染检出非 BNB 页面占位问题。public-ui-worker 针对固定链公开数据源及只读 eth_call 增加精确匹配、内容有效性校验。public-ui、site-pages、install.sh 区分 HTML 和渲染成功，保护并行更新。新增 site-pages 测试，同步版本和说明。
+- 本地 1137 项通过，Chrome 验证 BNB、Base、X Layer、Monad、Robinhood 五个税费样本。各链仅验证公开页面，分红等内容依赖具体代币和链支持程度。
+
 ## 2026/12/22 发布记录（1.11.0，扩展公开页面）
 
 - 新增 site-pages.mjs 与测试，使用公开站点地图及链接扩展覆盖。monitor 接入独立调度、语言包旧基线保护、状态统计与退出排空。调整 page-elements、page-pipeline 及测试，放宽单条文案和开关过滤，合并重复文案分支，新增图片、标题、素材和属性比较，简化卡片。public-ui 和 worker 轮转渲染空壳详情。install.sh 与测试更新 fl-status。同步根、模块 package、README、MONITORING、项目状态及本记录。

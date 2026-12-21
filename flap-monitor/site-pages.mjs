@@ -460,12 +460,18 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
   }
   function rendered({ url, rows }) {
     const prior = snapshot.sitePages?.[url];
-    if (closed || !prior?.render || !rows?.length) return;
+    if (closed || !prior?.render) return;
+    if (!rows?.length) {
+      health.set(url, { ...health.get(url), renderFailed: true });
+      write('[整站] ' + titleOf(url) + ' 渲染失败，保留有效基线');
+      return;
+    }
     const at = now();
     const changes = prior.rendered ? siteChanges(prior.rendered, rows) : [];
     if (!prior.rendered || changes.length)
       publish(url, { ...prior, rendered: rows }, notice(url, changes, at));
-    health.set(url, { ...health.get(url), renderSuccess: at });
+    health.set(url, { ...health.get(url), renderSuccess: at, renderFailed: false });
+    write('[整站] ' + titleOf(url) + ' 渲染成功 ' + rows.length + ' 项');
   }
   function publish(url, entry, records, extra = {}) {
     delivery.publishViews(records, undefined, {
@@ -501,8 +507,12 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
   }
   async function check(url) {
     try {
+      const res = await read(
+        url,
+        snapshot.sitePages?.[url],
+        AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+      );
       const prior = snapshot.sitePages?.[url];
-      const res = await read(url, prior, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]));
       if (closed) return;
       const at = now();
       const digest = res.cached ? null : hash(res.html);
@@ -571,7 +581,12 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
       if (records.length || (!cached && JSON.stringify(entry) !== JSON.stringify(prior)))
         publish(url, entry, records, extra);
       if (!cached) digests.set(url, digest);
-      health.set(url, { lastSuccess: at, failures: 0, renderSuccess: health.get(url)?.renderSuccess });
+      health.set(url, {
+        lastSuccess: at,
+        failures: 0,
+        renderSuccess: health.get(url)?.renderSuccess,
+        renderFailed: health.get(url)?.renderFailed,
+      });
       targets.set(url, at + intervalFor(url));
       scans++;
     } catch (err) {
@@ -605,7 +620,8 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
     return {
       routes: targets.size - 1,
       samples: samples.size,
-      rendered: rows.filter((x) => x.renderSuccess).length,
+      rendered: rows.filter((x) => x.renderSuccess && !x.renderFailed).length,
+      renderFailed: rows.filter((x) => x.renderFailed).length,
       renderTargets: Object.values(snapshot.sitePages || {}).filter((e) => e.render).length,
       success: rows.filter((x) => x.lastSuccess && !x.failures).length,
       failed: rows.filter((x) => x.failures).length,

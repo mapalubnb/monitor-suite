@@ -281,3 +281,13 @@ test('税费页空壳只建资源基线，浏览器补充后才比较操作', as
   assert.equal(a.sent.length, 1);
   assert.match(a.sent[0].card.content, /领取 → 一键领取/);
 });
+
+test('税费详情按链仅匹配官网使用的指定只读地址，拒绝占位错误', async () => {
+  const { taxEvidence, readOnlyEndpoint } = await import('./public-ui-worker.mjs');
+  assert.ok(readOnlyEndpoint('base', new URL('https://mainnet.base.org/')));
+  assert.ok(!readOnlyEndpoint('bnb', new URL('https://mainnet.base.org/')));
+  assert.ok(!readOnlyEndpoint('base', new URL('https://mainnet.base.org/write')));
+  assert.ok(!taxEvidence('未找到代幣 該代幣不存在於 BASE。'));
+  assert.ok(!taxEvidence('税收金库信息 加载失败'));
+  assert.ok(taxEvidence('稅收金庫信息 買入稅率: 1%'));
+});

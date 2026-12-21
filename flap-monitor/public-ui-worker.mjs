@@ -3,6 +3,22 @@ import { existsSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { profileUrl } from './public-ui.mjs';
 
+const networks = {
+  bnb: ['https://bsc-dataseed.bnbchain.org/', 'https://bsc-dataseed.nariox.org/'],
+  base: ['https://mainnet.base.org/'],
+  xlayer: ['https://rpc.xlayer.tech/'],
+  monad: ['https://7bc58mgate.execute-api.eu-west-3.amazonaws.com/monad-pri'],
+  robinhood: ['https://rpc.mainnet.chain.robinhood.com/'],
+};
+export function readOnlyEndpoint(chain, u) {
+  return Object.hasOwn(networks, chain) && networks[chain].includes(u.href);
+}
+export function taxEvidence(text) {
+  return (
+    !/未找到代[幣币]|代[幣币]不存在|token not found|加载失败|載入失敗|access denied/i.test(text) &&
+    /[税稅][收率]|[买買賣卖]入?[税稅]|分[紅红]|tax\s*(?:info|vault|rate)/i.test(text)
+  );
+}
 // Anonymous public UI only. Never follow a token link, connect, share or sign.
 export async function inspect(page) {
   const sections = {};
@@ -205,20 +221,26 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
         serviceWorkers: 'block',
       });
       await page.routeWebSocket('**/*', (socket) => socket.close());
+      const chain = detail ? new URL(request).pathname.split('/')[1] : 'bnb';
       let callsLeft = 12;
       await page.route('**/*', (route) => {
         const r = route.request(),
           u = new URL(r.url());
+        if (/agent-bonding-curve|^\/robinhood\/CAstore/i.test(u.pathname)) return route.abort();
         const allowed =
           u.protocol === 'https:' &&
           (u.hostname === 'flap.sh' ||
             u.hostname.endsWith('.flap.sh') ||
-            ['profile.taxed.fun', 'bnb-dividends.taxed.fun', 'bnb.taxed.fun'].includes(u.hostname) ||
+            [
+              'profile.taxed.fun',
+              'bnb-dividends.taxed.fun',
+              'bnb.taxed.fun',
+              'base.taxed.fun',
+              'xlayer.taxed.fun',
+              'batman.taxed.fun',
+            ].includes(u.hostname) ||
             u.hostname.endsWith('.flap.cool'));
-        if (
-          u.protocol === 'https:' &&
-          ['bsc-dataseed.bnbchain.org', 'bsc-dataseed.nariox.org'].includes(u.hostname)
-        ) {
+        if (readOnlyEndpoint(chain, u)) {
           if (r.method() === 'OPTIONS') return route.continue();
           if (r.method() === 'POST')
             try {
@@ -241,13 +263,36 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
       if (detail) {
         phase = '税费详情加载';
         await page.goto(request, { waitUntil: 'domcontentloaded', timeout: 12000 });
-        await page
-          .locator('main h2:visible,main h3:visible,main [role=tab]:visible')
-          .first()
-          .waitFor({ timeout: 6000 });
+        await page.waitForFunction(
+          () =>
+            /[税稅][收率]|分[紅红]|tax\s*(?:info|vault|rate)/i.test(
+              document.querySelector('main')?.innerText || '',
+            ),
+          undefined,
+          { timeout: 8500 },
+        );
+        if (!taxEvidence(await page.locator('main').first().innerText())) throw Error('缺少有效税费内容');
         if (page.url() !== request) throw Error('意外跳转');
+        await page
+          .waitForFunction(
+            () =>
+              /分[紅红]|查看工[厂廠]|此[鏈链]|[税稅]率/.test(document.querySelector('main')?.innerText || ''),
+            undefined,
+            { timeout: 1800 },
+          )
+          .catch(() => {});
         const rows = await page.evaluate(() => {
           const rows = new Set();
+          const lines = document
+            .querySelector('main')
+            .innerText.split('\n')
+            .map((s) => s.trim());
+          for (const [i, t] of lines.entries()) {
+            if (/^(?:[買买賣卖]入?|[賣卖]出)?[税稅]率|^此[鏈链]|^[税稅]收[金机機]/.test(t)) {
+              const amount = /^[\d.]+%$/.test(lines[i + 1]) ? lines[i + 1] : '';
+              rows.add((t + ' ' + amount).trim());
+            }
+          }
           for (const e of document.querySelectorAll(
             'main h2,main h3,main button,main [role=tab],main [role=switch],main input[placeholder],main label,main p',
           )) {
