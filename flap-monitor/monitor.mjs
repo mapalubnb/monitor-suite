@@ -5576,7 +5576,7 @@ function getFlapPageQuality(url, html, features) {
 
   if (/\/bnb\/CAstore/i.test(url) && !/Vault|金库|金庫|机制模板|機制模板|FEATURED TEMPLATES|CA STORE|STORE|Connect Wallet/i.test(text)) {
     warnings.push("CAstore 关键文案缺失");
-  } else if (/\/(?:launch|create)(?:$|\?)/i.test(url) && !/Create|Token|Connect Wallet/i.test(text)) {
+  } else if (/\/(?:launch|create)(?:$|\?)/i.test(url) && !/Create|Token|Connect Wallet|创建代币|創建代幣/i.test(text)) {
     warnings.push("创建页关键文案缺失");
   }
 

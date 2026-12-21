@@ -270,3 +270,15 @@ test('旧解析器留下的截断数字不能制造费率误报，绑定变更�
   const diffs = compareVaultConfigs(old, next);
   assert.deepEqual(diffs[0].fieldChanges, [{ key: 'factory', oldVal: '"' + a + '"', newVal: '"' + b + '"' }]);
 });
+
+test('简繁体创建页均可通过关键文案检查，缺标题仍告警，缺表单仍拒绝', () => {
+  for (const url of [launch, create]) {
+    for (const title of ['創建代幣', '创建代币', 'Create Token', '其他页面']) {
+      const body = '<h1>' + title + '</h1><p>' + '信息'.repeat(550) + '</p>';
+      const html = body + form;
+      const { warnings } = m.assertValidFlapPage(url, html, sample(html, url));
+      assert.equal(warnings.includes('创建页关键文案缺失'), title === '其他页面');
+      assert.throws(() => m.assertValidFlapPage(url, body, sample(body, url)), /表单控件缺失/);
+    }
+  }
+});
