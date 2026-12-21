@@ -17,6 +17,7 @@ export function createPageRound({ snapshot, delivery, write, now = Date.now }) {
       previous?.version === view.version &&
       previous?.count === view.count &&
       previous?.controls === view.controls &&
+      previous?.items.length === view.items.length &&
       previous?.items.every((item, index) => item.key === view.items[index]?.key)
     )
       return;

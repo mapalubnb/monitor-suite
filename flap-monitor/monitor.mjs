@@ -41,6 +41,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { parseHTML } from "linkedom";
+import { createSitePages, discoverLinks } from './site-pages.mjs';
 import { publicTracker, updateSignals } from './public-ui.mjs';
 import { createPageRound, createResourceWorker } from './page-pipeline.mjs';
 import { pageView, partialPage, compareViews, compareVaultConfigs, pageCards } from './page-elements.mjs';
@@ -377,7 +378,7 @@ function isMinifiedCodeFragment(value) {
 
 function isReadableBusinessText(value) {
   const s = String(value || "").trim();
-  if (!s || s.length < 4) return false;
+  if (!s || (s.length < 4 && !/^[\u4e00-\u9fff]{2,3}$/.test(s))) return false;
   if (isSvgPathLikeString(s) || isTailwindClassLikeString(s) || isCssUtilityFragment(s) || isMinifiedCodeFragment(s)) return false;
   if (codeSyntaxRatio(s) > 0.12 && /[{}()[\]=>;]/.test(s)) return false;
   if (/[\u4e00-\u9fff]/.test(s)) return true;
@@ -5256,6 +5257,7 @@ function extractPageFeatures(html, options = {}) {
   features.textContent = textContent;
   const { document } = parseHTML(html);
   features.pageView = pageView(document, options.url);
+  if (features.pageView) features.siteLinks = discoverLinks(document, options.url).links;
   if (!features.pageView || features.pageView.route === '/bnb/castore')
     features.caStoreVaults = extractCaStoreVaultSections(html, options, document);
   if (features.caStoreVaults.length > 0) {
@@ -5339,6 +5341,21 @@ function diffCaStoreVaultSections(oldSections = [], newSections = []) {
   return changes;
 }
 
+function preserveLanguageBaseline(old, current) {
+  if (!old?.i18nHash || current.i18nHash) return;
+  const cached = Object.values(current.assetContents || {}).find(x => x.i18nStrings);
+  if (cached) {
+    current.i18nStrings=cached.i18nStrings;
+    current.i18nHash=md5(JSON.stringify(current.i18nStrings));
+    current.i18nChunk=cached.path;
+    return;
+  }
+  current.i18nPending=true;
+  current.i18nStrings=old.i18nStrings;
+  current.i18nHash=old.i18nHash;
+  current.i18nChunk=old.i18nChunk;
+}
+
 function shouldRefreshDerivedFeatureBaseline(oldFeatures, newFeatures) {
   if (!oldFeatures || !newFeatures) return false;
   const caStoreBaselineMissing = Boolean(newFeatures.caStoreVaultHash) && (
@@ -5347,7 +5364,8 @@ function shouldRefreshDerivedFeatureBaseline(oldFeatures, newFeatures) {
   );
   const assetAnalysisBaselineMissing = newFeatures.assetAnalysisSchemaVersion === ASSET_ANALYSIS_SCHEMA_VERSION
     && oldFeatures.assetAnalysisSchemaVersion !== ASSET_ANALYSIS_SCHEMA_VERSION;
-  return caStoreBaselineMissing || assetAnalysisBaselineMissing || oldFeatures.pageView?.version !== newFeatures.pageView?.version;
+  return Boolean(oldFeatures.i18nPending && !newFeatures.i18nPending && newFeatures.i18nHash)
+    || caStoreBaselineMissing || assetAnalysisBaselineMissing || oldFeatures.pageView?.version !== newFeatures.pageView?.version;
 }
 
 function formatCaStoreVaultDiffsForChanges(diffs) {
@@ -6899,7 +6917,7 @@ function getMiniAppMonitor() {
 
 function buildFlapRestartCard(snapshot, checks, factoryState) {
   return buildStartupCard("Flap", checks, [
-    `页面 ${Object.keys(snapshot.pages || {}).length} 个｜金库工厂 ${Object.keys(snapshot.vaultFactories || {}).length} 个`,
+    `核心页面 ${CONFIG.urls.length} 个｜金库工厂 ${Object.keys(snapshot.vaultFactories || {}).length} 个`,
     `底池资产 ${Object.keys(factoryState.assets || {}).length} 个｜实时区块 ${factoryState.headLastScannedBlock ?? "待检查"}`,
     `页面轮询：${CONFIG.pollIntervalMs / 1000} 秒｜Safe 提案：${CONFIG.safeProposalMonitor.intervalMs / 1000} 秒`,
   ]);
@@ -6939,7 +6957,8 @@ async function startMonitor() {
     },
   });
   const resourceWorker = createResourceWorker(processPageResources, log);
-  const publicUi = publicTracker({ snapshot, delivery: pageDelivery, write: log });
+  const sitePages = createSitePages({ snapshot, delivery: pageDelivery, write: log });
+  const publicUi = publicTracker({ snapshot, delivery: pageDelivery, write: log, site: sitePages });
   const scheduledTimers = new Set();
   function scheduleTask(run, delay) {
     if (isShuttingDown) return;
@@ -6956,7 +6975,7 @@ async function startMonitor() {
     for (const timer of scheduledTimers) clearTimeout(timer);
     scheduledTimers.clear();
     await Promise.allSettled([...scheduledRuns]);
-    await publicUi.stop();
+    await Promise.all([sitePages.stop(), publicUi.stop()]);
     await resourceWorker.stop();
     await pageDelivery.stop();
     saveSnapshot(snapshot);
@@ -7021,7 +7040,7 @@ async function startMonitor() {
       ['vaultUiDelivery', vaultUiDeliveryJob], ['vaultUiAudit', vaultUiAuditJob],
     ].map(([name, job]) => [name, job.snapshot()]));
     const metrics = { updatedAt: new Date().toISOString(), rpc: rpcControl.summary(), performance: runtimeHealth(), memory: process.memoryUsage(), jobs,
-      pagePending: pageDelivery.size(),
+      pagePending: pageDelivery.size(), sitePages: sitePages.status(),
       publicUi: snapshot.publicUi && { lastAttempt: snapshot.publicUi.lastAttempt, lastSuccess: snapshot.publicUi.lastSuccess,
         issues: snapshot.publicUi.issues, failures: snapshot.publicUi.failures },
       scans: { integrityLag: Math.max(0,(contractIntegrityState.latestBlock || 0) - (contractIntegrityState.httpRealtimeLastBlock || 0)),
@@ -7935,7 +7954,7 @@ async function startMonitor() {
           features.contractHints = oldFeatures.contractHints || [];
           features.contractHintsFingerprint = oldFeatures.contractHintsFingerprint || "";
           // i18n: 仅当之前成功提取过才复用，否则按衰减频率重试
-          if (oldFeatures.i18nHash) {
+          if (oldFeatures.i18nHash && !oldFeatures.i18nPending) {
             features.i18nStrings = oldFeatures.i18nStrings;
             features.i18nHash = oldFeatures.i18nHash;
             features.i18nChunk = oldFeatures.i18nChunk;
@@ -7951,6 +7970,7 @@ async function startMonitor() {
           await hydrateAssetContents(features, oldQuality?.valid ? oldFeatures : null, { roundAssetCache });
         }
 
+        preserveLanguageBaseline(oldFeatures, features);
         completeMechanismTemplates(features);
         (snapshot.pageHealth ||= {})[url] = { lastError: '', lastSuccess: ts() };
         if (failCounts[key]) failCounts[key].count = 0;
@@ -8119,7 +8139,10 @@ async function startMonitor() {
             const prior = snapshot.pageViews?.[key] || snapshot.pages[key]?.pageView;
             assertValidFlapPage(url, html, features, { pageView: prior });
             // Resource hydration only replaces top-level fields on its own copy.
-            if (cached?.html !== html) parsedPages.set(key, { html, features: { ...features } });
+            if (cached?.html !== html) {
+              sitePages.discover(features.siteLinks);
+              parsedPages.set(key, { html, features: { ...features } });
+            }
             observe({ url, key, features, requestedAt, observedAt });
             return { url, key, html, features, observedAt };
           } catch (validationError) {
@@ -8193,6 +8216,7 @@ async function startMonitor() {
   }
 
   await poll();
+  if (!isShuttingDown) sitePages.start();
   scheduleNext();
 
 }
@@ -8250,6 +8274,7 @@ if (!IS_TEST_MODE) {
 
 export const __testables = {
   stagePageNotifications,
+  preserveLanguageBaseline,
   shouldRefreshDerivedFeatureBaseline,
   assertValidFlapPage,
   extractVaultConfigs,

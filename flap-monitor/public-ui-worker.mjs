@@ -178,7 +178,10 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
   process.once('SIGTERM', done);
   let busy = false;
   process.on('message', async (request) => {
-    if (busy || request !== 'sample') return;
+    const detail =
+      typeof request === 'string' &&
+      /^https:\/\/flap\.sh\/[a-z\d_-]+\/0x[\da-f]{40}\/taxinfo\?lang=zh$/i.test(request);
+    if (busy || (request !== 'sample' && !detail)) return;
     busy = true;
     let page,
       result,
@@ -235,7 +238,33 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
           ? route.continue()
           : route.abort();
       });
-      result = await inspect(page);
+      if (detail) {
+        phase = '税费详情加载';
+        await page.goto(request, { waitUntil: 'domcontentloaded', timeout: 12000 });
+        await page
+          .locator('main h2:visible,main h3:visible,main [role=tab]:visible')
+          .first()
+          .waitFor({ timeout: 6000 });
+        if (page.url() !== request) throw Error('意外跳转');
+        const rows = await page.evaluate(() => {
+          const rows = new Set();
+          for (const e of document.querySelectorAll(
+            'main h2,main h3,main button,main [role=tab],main [role=switch],main input[placeholder],main label,main p',
+          )) {
+            if (!e.offsetWidth || e.closest('nav,[hidden],[aria-hidden=true]')) continue;
+            const text = (e.placeholder || e.innerText || '').replace(/\s+/g, ' ').trim();
+            if (
+              text.length < 2 ||
+              text.length > 420 ||
+              /0x[\da-f]{3}|\$[\d,.]+|^\d|[\d,.]{6}|加载|載入|LOADING|连接钱包|連接錢包/i.test(text)
+            )
+              continue;
+            rows.add(text);
+          }
+          return [...rows].map((text) => ['文案', text, false, '税费详情 · 浏览器实测']);
+        });
+        result = { url: request, rows };
+      } else result = await inspect(page);
     } catch (error) {
       result = { error: phase + (error.name === 'TimeoutError' ? '超时' : '失败') };
     } finally {

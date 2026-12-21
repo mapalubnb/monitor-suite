@@ -10,8 +10,6 @@ const clean = (s) =>
     .replace(/\s+/g, ' ')
     .trim();
 const label = (el) => clean(el?.getAttribute('aria-label') || el?.textContent);
-const important =
-  /限制|限额|最低|最高|费用|費用|手[续續][费費]|[税稅]|分[红紅]|支付|支持|可交易|专属|[创創]建|回[购購]|启用|禁用|開放|开放|暂停|Gas|Agent ID|Mint|Launcher|Vault|金[库庫]|合约地址/i;
 const volatile =
   /(?:报价中|秒后刷新|秒後刷新|倒计时|倒計時|距结束|即时报价|行情更新|还剩\s*\d|剩余\s*\d|\d{1,2}:\d{2}:\d{2}|^第\s*\d+\s*名)|^(?:余额|餘額|市值|成交量|交易量|持有人数|排名|倒计时|剩余时间|收盘价|最新报价|当前价格|價格|24h|balance|volume|market cap|price\b|loading|加载中|正在获取|正在載入|连接钱包|連接錢包|connect wallet)|^0x[\da-f]{3,}[…\.]+|^\d+[:分]\d+|^[\d.,\s]+(?:%|BNB|USDT|USD)?$/i;
 const identity = (value) =>
@@ -48,7 +46,8 @@ function position(el) {
       break;
     }
     let i = 0;
-    for (let n = e.previousElementSibling; n; n = n.previousElementSibling) if (n.localName === e.localName) i++;
+    for (let n = e.previousElementSibling; n; n = n.previousElementSibling)
+      if (n.localName === e.localName) i++;
     parts.push(e.localName + i);
   }
   return parts.reverse().join('/');
@@ -100,7 +99,8 @@ function extraCopy(root, entries, cards) {
       !el.closest('[data-ca-vault-card],[data-ca-agent-id-card]')
     )
       section = clean(el.textContent).replace(/\*$/, '') || section;
-    const hidden = !!el.closest(concealed) && !(tag === 'summary' && el.parentElement?.localName === 'details');
+    const hidden =
+      !!el.closest(concealed) && !(tag === 'summary' && el.parentElement?.localName === 'details');
     if (!hidden && cards.has(el)) continue;
     let own = clean(
       [...el.childNodes]
@@ -135,7 +135,15 @@ function extraCopy(root, entries, cards) {
       const key = [hidden ? 'hidden' : 'extra', area, name, value].join('/');
       if (seen.has(key)) continue;
       seen.add(key);
-      raw.push({ key, area, title: value, slot: position(el) + '/' + name, kind: '说明', hidden, extra: true });
+      raw.push({
+        key,
+        area,
+        title: value,
+        slot: position(el) + '/' + name,
+        kind: '说明',
+        hidden,
+        extra: true,
+      });
     }
   }
   return raw;
@@ -237,9 +245,14 @@ export function pageView(document, url) {
     const id = identity(el.id);
     const role = get(el, 'role');
     const leaf = (tag === 'span' || tag === 'div') && !role;
-    if (leaf && (el.childElementCount || el.parentElement?.closest('h1,h2,h3,h4,p,label,summary,li'))) continue;
+    if (leaf && (el.childElementCount || el.parentElement?.closest('h1,h2,h3,h4,p,label,summary,li')))
+      continue;
     let title = leaf ? clean(el.textContent) : copyOf(el) || get(el, 'aria-label');
-    if (leaf && /^（.+）$/.test(title) && clean(el.previousElementSibling?.textContent) === title.slice(1, -1))
+    if (
+      leaf &&
+      /^（.+）$/.test(title) &&
+      clean(el.previousElementSibling?.textContent) === title.slice(1, -1)
+    )
       continue;
     if (tag === 'button' && fileInfo.test(title)) {
       const hint = Array.from(el.querySelectorAll('span,div')).find(
@@ -333,7 +346,36 @@ export function pageView(document, url) {
     (x) => x.kind !== '标签' || !controlsByLabel.has(x.area + '/' + x.title),
   );
   entries.push(...extraCopy(root, entries, cards));
-  return { version: 2, route, name, count, controls, items: entries };
+  // Supplement legacy snapshots without announcing all existing page metadata on upgrade.
+  for (const [key, value] of [
+    ['页面标题', document.querySelector('title')?.textContent],
+    ['页面简介', document.querySelector('meta[name=description]')?.getAttribute('content')],
+  ]) {
+    if (clean(value))
+      entries.push({
+        key: 'meta:' + key,
+        area: '页面信息',
+        kind: '说明',
+        title: key,
+        text: clean(value),
+        supplement: true,
+      });
+  }
+  for (const img of root.querySelectorAll('img[alt][src]')) {
+    if (img.closest('nav,[data-ca-vault-card],[data-ca-agent-id-card],a[href*="/0x"],[data-dynamic]'))
+      continue;
+    const alt = get(img, 'alt'),
+      src = target(get(img, 'src'), url);
+    if (!alt || !src || /0x[\da-f]{20}|ipfs|avatar/i.test(src)) continue;
+    const u = new URL(src);
+    const path =
+      u.hostname +
+      u.pathname +
+      (u.pathname === '/_next/image' ? ' ' + (u.searchParams.get('url') || '').split('?')[0] : '');
+    const key = 'img:' + position(img);
+    entries.push({ key, area: '图片', kind: '素材', title: alt, text: path, supplement: true });
+  }
+  return { version: 2, route, name, count, controls, items: entries, supplement: true };
 }
 
 export function partialPage(view, previous) {
@@ -352,6 +394,8 @@ const matchGroup = (x) => [x.area, x.kind, !!x.hidden, !!x.extra].join('/');
 export function compareViews(previous, current) {
   if (!previous || !current || previous.version !== current.version || previous.route !== current.route)
     return [];
+  if (!previous.supplement && current.supplement)
+    current = { ...current, items: current.items.filter((x) => !x.supplement) };
   const after = byKey(current);
   // A renamed heading should not turn its unchanged descendants into additions.
   const renamed = new Map();
@@ -433,7 +477,13 @@ export function compareViews(previous, current) {
     }
   }
   for (const x of removed) {
-    emit(x, '', x.rank ? '精选展示' : x.kind === '说明' ? x.title : x.kind, x.rank ? '移出精选' : '移除', '移除');
+    emit(
+      x,
+      '',
+      x.rank ? '精选展示' : x.kind === '说明' ? x.title : x.kind,
+      x.rank ? '移出精选' : '移除',
+      '移除',
+    );
   }
   return changes;
 }
@@ -464,7 +514,9 @@ const literal = (v) =>
   /^(?:0x[\da-f]{40}|-?\d+(?:\.\d+)?|true|false|![01])$/i.test(String(v).replace(/^["']|["']$/g, ''));
 function readable(v) {
   const raw = String(v).replace(/^["']|["']$/g, '');
-  return { '!0': '开', '!1': '关', true: '开', false: '关' }[raw] || (/^0x/i.test(raw) ? raw.toLowerCase() : raw);
+  return (
+    { '!0': '开', '!1': '关', true: '开', false: '关' }[raw] || (/^0x/i.test(raw) ? raw.toLowerCase() : raw)
+  );
 }
 
 export function compareVaultConfigs(oldConfigs, newConfigs) {
@@ -505,10 +557,6 @@ export function compareVaultConfigs(oldConfigs, newConfigs) {
   return out;
 }
 
-const hints =
-  /Launcher|launchpad|whitelist|allowlist|airdrop|eligibility|tradeRestriction|feeRate|mint|refund|withdraw|buyback|dividend|agentId|税率|销毁|白名单|交易限制|退款|回购|分红|发射台|费率|领取代币/i;
-const action =
-  /(?:^|\.)(?:mint|claim|refund|withdraw|redeem|buyback|deposit|launch|create|enable|bind|stake|burn|title|reviewTitle|label|name|.*mode|.*limit|.*rate)$/i;
 const escape = (s) =>
   clean(s)
     .replace(/&/g, '&amp;')
@@ -519,107 +567,63 @@ function shorten(s, limit = 98) {
   const chars = Array.from(clean(s));
   return escape(chars.length > limit ? chars.slice(0, limit).join('') + '…' : s);
 }
-const link = (title, url) => '[' + escape(title) + '](' + url.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
+const link = (title, url) =>
+  '[' + escape(title) + '](' + url.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
 
-// Catch previously unseen modules by related static strings, without promoting
-// their loading states, errors or runtime interpolation to a feature launch.
-function groupedCopy(diffs, visible, signals) {
-  const buckets = new Map();
+// Static copy is evidence even for a single unfamiliar dictionary key.
+// Discard runtime-only messages, never require a product keyword.
+function resourceSignals(meta, visible, signals) {
+  const diffs = meta.i18nDiffs || [];
+  const titles = new Map();
   for (const d of diffs) {
     const val = clean(d.newValue || d.value);
-    const parts = d.key.split('.');
-    const field = parts.pop(),
-      scope = parts.join('.');
+    if (/\.(title|heading|name)$/i.test(d.key) && val.length <= 18 && d.type !== 'removed')
+      titles.set(d.key.slice(0, d.key.lastIndexOf('.')), shorten(val, 18));
+  }
+  for (const d of diffs) {
+    const val = clean(d.newValue || d.value);
+    const scope = d.key.split('.').slice(0, -1).join('.');
+    const removed = d.type === 'removed';
+    const changed = d.type === 'modified';
     if (
-      !scope ||
-      !/^(components?|pages?|features?|modules?|dialogs?|modals?)\./i.test(scope) ||
-      /(?:errors?|loading|pending|common|toast|status|failures?|launcherMainnetAction)(?:\.|$)/i.test(scope) ||
-      /failed|errors?|retry|copied|unavailable|invalid|notFound|loading|rateLimited|noPosition|countdown|remaining/i.test(
-        field,
+      !val ||
+      (changed && val === clean(d.oldValue)) ||
+      /(?:^|\.)(errors?|loading|pending|toast|failures?|unknown|confirmed)(?:\.|$)|(?:failed|retry|copied|loading|countdown|rateLimited|notFound|retryIn)$/i.test(
+        d.key,
       ) ||
-      /[{}<>]|失败|请稍后|重试|暂无|无法|載入|成功|复制成功/.test(val) ||
-      !meaningful(val) ||
-      val.length > 120 ||
-      visible.has(val) ||
-      (val.length >= 5 && [...visible].some((v) => v.includes(val))) ||
-      /^(示例|取消|返回|确定|关闭|保存|复制|上传|分享|持仓|买入|卖出|盈亏|更多)$/.test(val)
+      /agent-bonding-curve|^(\{[^}]+\}|加载中|正在加载.*|重试|复制成功|暂无记录|暂无法.*|請稍後.*)$/i.test(
+        val,
+      ) ||
+      (!removed && visible.has(val)) ||
+      (!removed && /agentId/i.test(d.key) && [...visible].some((v) => /Agent ID/i.test(v))) ||
+      (!meaningful(val) && !changed && !/^\d+(\.\d+)?%?$/.test(val))
     )
       continue;
-    const profile = /^components\.profile\.(pnlShare|portfolio)$/i.test(scope);
-    if (profile && /^(xHint|hint|example|sample)$/i.test(field)) continue;
-    const group = profile ? (/pnlShare/i.test(scope) ? '个人中心 · 盈亏分享' : '个人中心 · 持仓') : scope;
-    if (!buckets.has(group)) buckets.set(group, []);
-    buckets.get(group).push({ d, val, field, profile });
+    const group = /launcherMainnetAction/i.test(d.key)
+      ? 'Launcher 主网操作'
+      : /^components\.profile\.pnlShare/i.test(scope)
+        ? '个人中心 · 盈亏分享'
+        : /^components\.profile\.portfolio/i.test(scope)
+          ? '个人中心 · 持仓'
+          : titles.get(scope) || '功能文案';
+    const entry = changed
+      ? pairLines(d.oldValue, val)[0]
+      : removed
+        ? shorten(val, 58) + ' → 移除'
+        : '新增 ' + shorten(val, 66);
+    signals.set('lang:' + d.key + ':' + val, { group, entry, label: val });
   }
-  for (const [group, items] of buckets) {
-    const related = new Set(items.map((x) => x.val)).size >= 2;
-    const title = items.find((x) => /^(title|heading|label|name)$/i.test(x.field) && x.val.length <= 18);
-    const name = items[0].profile ? group : title ? shorten(title.val, 18) : '功能文案';
-    for (const { d, val, field, profile } of items) {
-      if (
-        !related &&
-        !profile &&
-        !/^(title|heading|description|placeholder|hint|tooltip|label|answer|question)$/i.test(field)
-      )
-        continue;
-      if (!related && !profile && val.length < 4) continue;
-      if (d.type === 'modified' && clean(d.oldValue) === val) continue;
-      const key = 'lang:' + d.key + ':' + val;
-      if (signals.has(key)) continue;
-      const entry =
-        d.type === 'modified'
-          ? shorten(d.oldValue, 36) + ' → ' + shorten(val, 36)
-          : d.type === 'removed'
-            ? shorten(val, 42) + ' → 移除'
-            : '新增 ' + shorten(val, 42);
-      signals.set(key, { group: name, entry, label: val });
-    }
-  }
-}
-
-function resourceSignals(meta, visible, signals) {
-  for (const d of meta.i18nDiffs || []) {
-    const value = clean(d.newValue || d.value);
-    if (d.type === 'modified' && value === clean(d.oldValue)) continue;
-    if (
-      !value ||
-      volatile.test(value) ||
-      d.type === 'removed' ||
-      visible.has(value) ||
-      (value.length >= 6 && [...visible].some((v) => v.includes(value))) ||
-      /(?:^|\.)(errors?|loading|pending|unknown|confirmed)(\.|$)/i.test(d.key)
-    )
-      continue;
-    const rule =
-      /(?:^|\.)(?:launch|create|castore|vaults?|faq|fees?|tokenCreation)(?:\.|$)/i.test(d.key) &&
-      (coreAction.test(value) ||
-        mechanism.test(value) ||
-        money.test(value) ||
-        fileInfo.test(value) ||
-        /(?:description|tooltip|placeholder|hint|answer|question)$/i.test(d.key));
-    if (!rule && (!hints.test(d.key + ' ' + value) || (!action.test(d.key) && !important.test(value)))) continue;
-    if (/agentId/i.test(d.key) && [...visible].some((v) => /Agent ID/i.test(v))) continue;
-    if (/launcherMainnetAction/i.test(d.key) && !action.test(d.key)) continue;
-    const group = /launcherMainnetAction/i.test(d.key) ? 'Launcher 主网操作' : '功能文案';
-    const entry =
-      d.type === 'modified' ? shorten(d.oldValue, 52) + ' → ' + shorten(value, 52) : shorten(value, 64);
-    signals.set('lang:' + d.key + ':' + value, { group, entry, label: value });
-  }
-  groupedCopy(meta.i18nDiffs || [], visible, signals);
-  const add = (group, entry) => signals.set(group + entry, { group, entry });
+  const add = (group, entry) => signals.set(group + ':' + entry, { group, entry });
   for (const d of meta.assetStats?.jsTextDiffs || []) {
     const text = clean(d.text);
     if (
-      d.type === 'added' &&
-      !visible.has(text) &&
-      !volatile.test(text) &&
-      text.length <= 110 &&
-      /[\u4e00-\u9fff]/.test(text) &&
-      /开通|上线|白名单|开放|手续费|交易限制|专属模式|创建费用|领取代币|新玩法|开放创建/.test(text) &&
-      !/[{}<>;\x60]/.test(text) &&
-      ![...visible].some((v) => v.includes(text))
+      !meaningful(text) ||
+      visible.has(text) ||
+      /[{}<>;\\]|agent-bonding-curve/i.test(text) ||
+      (!/[\u4e00-\u9fff]/.test(text) && !/[a-z]+\s+[a-z]+/i.test(text))
     )
-      add('功能文案', shorten(text));
+      continue;
+    add('脚本文案', d.type === 'removed' ? shorten(text, 64) + ' → 移除' : '新增 ' + shorten(text, 64));
   }
   for (const change of meta.metadataSchemaDiffs || []) {
     if (!change.added.length && !change.removed.length) continue;
@@ -630,6 +634,8 @@ function resourceSignals(meta, visible, signals) {
     add('元数据字段', shorten(fields.join('，')));
   }
   for (const v of meta.assetStats?.vaultDiffs || []) {
+    if (['added', 'removed'].includes(v.type))
+      add('金库配置', (v.type === 'added' ? '新增 ' : '移除 ') + shorten(v.name));
     for (const d of v.fieldChanges || []) {
       if (configNames[d.key] && literal(d.oldVal) && literal(d.newVal))
         add(
@@ -645,19 +651,35 @@ function resourceSignals(meta, visible, signals) {
     }
   }
   for (const d of meta.assetStats?.configDiffs || []) {
-    const featureFlag =
-      /^(enable|allow|support|disable)[A-Z]\w{2,60}$/.test(d.field) &&
-      /launch|vault|subscription|tax|dividend|mint|pancake|refund|claim|cas20|swap|permit|whitelist|agent/i.test(
-        d.field,
-      );
+    const featureFlag = /^(enable|allow|support|disable|show|is|can|has|require)[A-Z]\w{1,70}$/.test(d.field);
     const name = Object.hasOwn(configNames, d.field) ? configNames[d.field] : featureFlag && d.field;
-    if (!name || /^(enabled|factory|showInCAStore)$/.test(d.field) || !literal(d.newVal)) continue;
+    if (!name || !literal(d.newVal)) continue;
     const added = d.oldVal === '(新增)' || d.oldVal === '(无)';
-    if (added && !featureFlag) continue;
+    if (added && !featureFlag && !/fee|[Rr]ate|[Ll]imit|[Cc]ap|[Tt]ax/i.test(d.field)) continue;
     if (!added && (!literal(d.oldVal) || readable(d.oldVal) === readable(d.newVal))) continue;
     add(
       '代码参数',
       escape(name) + ' ' + (added ? '未见' : escape(readable(d.oldVal))) + ' → ' + escape(readable(d.newVal)),
+    );
+  }
+  for (const diff of meta.assetStats?.codeIntentDiffs || [])
+    if (diff.label)
+      add('代码线索', shorten(diff.label) + ' · ' + (diff.type === 'removed' ? '移除' : '新增') + '相关代码');
+  for (const diff of meta.assetStats?.uiStyleDiffs || [])
+    if (diff.label)
+      add(
+        '界面样式',
+        shorten([diff.contextLabel, diff.label].filter(Boolean).join(' › ')) +
+          ' · ' +
+          (diff.type === 'removed' ? '移除' : '新增'),
+      );
+  if (meta.nextDataChanged) add('页面配置', '页面初始化数据发生变更，详见差异');
+  const paths = meta.assetStats?.substantiveAssetPaths || [];
+  if (!signals.size && paths.length) {
+    const names = [...new Set(paths.map((x) => x.split('/').pop()).filter(Boolean))];
+    add(
+      '前端资源',
+      shorten(names.slice(0, 2).join('、'), 75) + ' · 共 ' + names.length + ' 个文件，尚未定位具体控件',
     );
   }
 }
@@ -733,7 +755,12 @@ export function pageCards(notifications, time, history, labels) {
     for (const item of unique.sort((a, b) => weight(b) - weight(a))) {
       const before = item.action === '新增' && item.href ? '无此入口' : item.from;
       const after = before === '无此入口' ? '新增入口' : item.to;
-      const lines = [shorten(item.location, 82), ...pairLines(before, after)];
+      const icon = item.action === '新增' ? '＋' : item.action === '移除' ? '－' : '◆';
+      const pair = pairLines(before, after)[0];
+      const lines = [
+        icon + ' ' + shorten(item.location, 82),
+        pair.length > 54 ? pair.replace(' → ', '\n→ ') : pair,
+      ];
       if (item.stage) lines.push(item.stage);
       if (before === '无此入口' && item.to !== '入口') lines.push(shorten(item.to));
       if (
@@ -745,7 +772,7 @@ export function pageCards(notifications, time, history, labels) {
         lines.push(link('直达 ' + clean(item.name).slice(0, 32), item.href));
       const text = lines.join('\n');
       const size = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').length;
-      if (parts.length && visibleLength + size > 225) break;
+      if (parts.length && (visibleLength + size > 225 || parts.length >= 4)) break;
       parts.push(text);
       visibleLength += size;
     }
@@ -754,7 +781,12 @@ export function pageCards(notifications, time, history, labels) {
       const hidden = unique.length - parts.length;
       if (hidden) parts.push('另有 ' + hidden + ' 项变更，见完整差异文件。');
       const text = parts.join('\n\n');
-      const subject = first.name.length > 25 ? first.location.split(' › ')[0] : first.name;
+      const subject =
+        first.name.length > 25
+          ? first.name.startsWith('打开活动')
+            ? '活动内容'
+            : first.location.split(' › ').at(-1)
+          : first.name.split(' · ')[0];
       const verb = first.action === '移除' && first.to === '移出精选' ? '移出精选 · ' : first.action + ' ';
       const title =
         'Flap｜' +
@@ -767,10 +799,10 @@ export function pageCards(notifications, time, history, labels) {
         makeCard(
           title,
           [
-            pageLinks(pages),
+            '📍 ' + pageLinks(pages) + '  ·  ' + unique.length + ' 项',
             first.tier === 'signal' ? '隐藏或折叠区域文案，尚未确认页面开放。' : '',
             text,
-            '发现时间 ' + time,
+            '🕒 ' + time,
           ]
             .filter(Boolean)
             .join('\n\n'),
@@ -815,17 +847,29 @@ export function pageCards(notifications, time, history, labels) {
           : values.join('、');
         return group + ' · ' + copy;
       });
+    const order = (s) =>
+      /代码参数|主网操作|元数据|合约|权限|费率|金库|开放|创建/.test(s)
+        ? 0
+        : /界面样式|代码线索/.test(s)
+          ? 2
+          : 1;
+    lines.sort((a, b) => order(a) - order(b));
     const body = [
-      '仅在前端资源中发现，未确认页面开放或链上生效。',
+      '🧩 资源线索  ·  ' + signals.size + ' 项  ·  未确认页面开放',
       lines.join('\n').length > 215
         ? Array.from(lines.join('\n')).slice(0, 200).join('') + '…（详见差异文件）'
         : lines.join('\n'),
-      '采集来源 ' + pageLinks(sources),
-      '发现时间 ' + time,
+      '📍 来源 ' + pageLinks(sources) + '\n🕒 ' + time,
     ];
     result.push(
       makeCard(
-        'Flap｜提前信号 · ' + (groups.has('Launcher 主网操作') ? 'Launcher 主网操作' : [...groups.keys()][0]),
+        'Flap｜提前信号 · ' +
+          (groups.has('Launcher 主网操作')
+            ? 'Launcher 主网操作'
+            : lines[0]
+                .split(' · ')
+                .slice(0, lines[0].startsWith('个人中心') ? 2 : 1)
+                .join(' · ')),
         body.join('\n\n'),
         'purple',
         sources,

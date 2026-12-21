@@ -141,12 +141,12 @@ export function publicTransition(previous = {}, sample, at, signals = [], static
       'Flap｜' + (verified ? '公开页面实测' : '入口变化') + ' · ' + areas[area] + ' · ' + first.name;
     const content = [
       '[查看' + (first.path ? '入口' : '公开个人主页') + '](' + url + ')',
-      areas[area],
+      '📍 ' + areas[area],
       ...lines.slice(0, 4),
       lines.length > 4 ? '另有 ' + (lines.length - 4) + ' 项，见完整差异。' : '',
       signalLine(signals, first.name, at),
       verified ? '仅验证公开页面，无钱包交互，未提交操作。' : '',
-      '发现时间 ' + formatBeijingTime(at),
+      '🕒 ' + formatBeijingTime(at),
     ]
       .filter(Boolean)
       .join('\n');
@@ -230,7 +230,7 @@ export function createUiReader(spawn = fork) {
       child.kill('SIGTERM');
     });
   }
-  function read() {
+  function read(request = 'sample') {
     if (pending) throw Error('已有公开页面采样');
     const child = worker || start();
     const promise = new Promise((resolve) => {
@@ -240,7 +240,7 @@ export function createUiReader(spawn = fork) {
         pending = undefined;
         resolve(result);
       };
-      child.send('sample', (err) => {
+      child.send(request, (err) => {
         if (err && child === worker) void stop();
       });
     });
@@ -250,7 +250,7 @@ export function createUiReader(spawn = fork) {
   return read;
 }
 
-export function publicTracker({ snapshot, delivery, write, read = createUiReader(), now = Date.now }) {
+export function publicTracker({ snapshot, delivery, write, site, read = createUiReader(), now = Date.now }) {
   let current,
     busy,
     closed = false,
@@ -294,6 +294,14 @@ export function publicTracker({ snapshot, delivery, write, read = createUiReader
             (observed - at) +
             'ms',
         );
+        const detail = site?.nextRender();
+        if (detail && !closed) {
+          current = read(detail);
+          const result = await current.promise;
+          if (closed) return;
+          if (result.url === detail && result.rows?.length) site.rendered(result);
+          else write('[整站] 税费详情渲染不完整，保留上次有效基线');
+        }
       })
       .catch(() => write('[公开界面] 检查或保存异常，保留基线重试'))
       .finally(() => {

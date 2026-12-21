@@ -1,11 +1,11 @@
 {
   "name": "flap-monitor",
-  "version": "1.10.82",
+  "version": "1.11.0",
   "description": "Flap 机制模板、小程序、底池配置及 Safe／资金／CoW 订单／流动性提前监控",
   "type": "module",
   "private": true,
   "scripts": {
     "start": "node monitor.mjs",
-    "check": "node --check monitor.mjs && node --check page-elements.mjs && node --check page-pipeline.mjs && node --check public-ui.mjs && node --check public-ui-worker.mjs"
+    "check": "node --check site-pages.mjs && node --check monitor.mjs && node --check page-elements.mjs && node --check page-pipeline.mjs && node --check public-ui.mjs && node --check public-ui-worker.mjs"
   }
 }

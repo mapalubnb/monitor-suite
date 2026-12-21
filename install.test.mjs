@@ -550,3 +550,10 @@ test('核心和事件均正常时仍能展示过期的扩展与代码核验', ()
   assert.match(output, /合约扩展核验超过两周期未完成/);
   assert.match(output, /合约代码核验超过两周期未完成/);
 });
+
+test('Flap 状态区分扩展页面、动态样本与公开界面故障',()=>{
+ const out=renderFlapStatus({}, {}, {}, {}, {}, {sitePages:{routes:44,success:43,pending:0,failed:1,sitemap:'正常',samples:4,renderTargets:1,rendered:1,issues:['锁仓 HTTP 503']},publicUi:{issues:['share'],failures:3}});
+ assert.match(out,/扩展页面：成功 43\/44/);
+ assert.match(out,/锁仓 HTTP 503/);
+ assert.match(out,/公开界面连续异常/);
+});

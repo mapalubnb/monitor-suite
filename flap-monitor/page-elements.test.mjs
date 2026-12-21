@@ -213,7 +213,7 @@ test('长文本显示真正的变化处，完整差异保留，外站不生成�
   );
   const cards = pageCards([n], now);
   const text = cards.map((c) => c.content).join('');
-  assert.match(text, /费率 1% → .*费率 2%/);
+  assert.match(text, /费率 1%\s→ .*费率 2%/);
   assert.ok(cards[0].meta.fullDiffLines.join('').includes(common));
   assert.doesNotMatch(text, /直达 说明/);
 });
@@ -725,4 +725,15 @@ test('复用独立浏览器，异常退出后换进程，拒绝迟到消息且�
   assert.ok((await c.promise).ok);
   await read.stop();
   assert.ok(children[1].killed);
+});
+
+test('资源更新暂未取得新语言包时保留旧基线，恢复后可对照新增词条', () => {
+  const old = { i18nHash: 'before', i18nStrings: { 'a.feature': '升级' } };
+  const next = { assetContents: {} };
+  m.preserveLanguageBaseline(old, next);
+  assert.equal(next.i18nPending, true);
+  const current = { assetContents: { chunk: { i18nStrings: { 'a.feature': '升级', 'n.button': '新规' } } } };
+  m.preserveLanguageBaseline(next, current);
+  assert.equal(m.shouldRefreshDerivedFeatureBaseline(next, current), true);
+  assert.equal(m.diffFeatures(next, current).meta.i18nDiffs[0].value, '新规');
 });

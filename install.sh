@@ -659,7 +659,7 @@ if [ -f "$SNAP" ]; then
     const metricsPath='$SNAP'.replace(/snapshot\.json$/,'runtime-metrics.json');
     let runtime={};try{if(fs.existsSync(metricsPath))runtime=JSON.parse(fs.readFileSync(metricsPath,'utf-8'))}catch{}
     const pages=s.pages||{};
-    const keys=Object.keys(pages);
+    const keys=Object.keys(pages).filter(k=>!runtime.sitePages||!k.startsWith('https___flap_cool_'));
     const factories=s.vaultFactories||{};
     const factoryItems=Object.values(factories);
     const visibleFactoryItems=factoryItems.filter(v=>v&&v.showInCAStore);
@@ -771,12 +771,22 @@ if [ -f "$SNAP" ]; then
       if(pendingFeed.status!=='subscribed'||age>20000||pendingFeed.lastError)health.push(warn('Pending 交易流待恢复'));
     }
     if(runtime.pagePending)health.push(warn('页面待发 '+runtime.pagePending+' 条'));
+    const coverage=runtime.sitePages,ui=runtime.publicUi;
+    if(coverage?.overflow)health.push(warn('扩展页面达到容量上限'));
+    if(coverage?.issues?.length)health.push(warn('扩展页面连续异常 '+coverage.issues.length+' 项'));
+    if(ui?.failures>=3)health.push(warn('公开界面连续异常 '+ui.failures+' 次'));
     section('02｜📊 监控概览');
     if(runtime.updatedAt)console.log('运行指标采样：'+fmtTime(runtime.updatedAt));
     if(pendingFeed)console.log('Pending：'+pendingFeed.status+' · 有效交易 '+(pendingFeed.fullTransactions||0)+' · 最近交易 '+(pendingFeed.lastTransactionAtMs?fmtTime(pendingFeed.lastTransactionAtMs):'待接收')+' · 断流 '+(pendingFeed.stalls||0));
     console.log('状态：'+(health.length?warn('需要关注')+'｜'+health.join('｜'):ok('运行正常')));
     console.log('覆盖：页面 '+keys.length+' · 资源 '+totalAssets+' · 金库工厂 '+factoryItems.length+' · 链上金库 '+knownVaults.length);
     console.log('页面：'+(pageStats.map(p=>mdLink(p.label,p.url)).join(' · ')||'暂无快照'));
+    if(coverage){
+      console.log('扩展页面：成功 '+coverage.success+'/'+coverage.routes+' · 待检 '+coverage.pending+' · 异常 '+coverage.failed+' · 站点地图 '+coverage.sitemap);
+      console.log('动态详情样本：'+coverage.samples+' 个 · 需浏览器渲染 '+coverage.renderTargets+' 个 · 本次启动已采 '+coverage.rendered+' 个');
+      for(const issue of (coverage.issues||[]).slice(0,3))console.log(warn('页面 '+cleanLabel(issue)));
+    }
+    if(ui)console.log('公开界面：'+(ui.issues?.length?'待复核 '+ui.issues.map(cleanLabel).join('、'):'正常')+' · 最近成功 '+(ui.lastSuccess?fmtTime(ui.lastSuccess):'暂无'));
     if(runtime.performance){
       const p=runtime.performance;
       console.log('进程 CPU '+(p.cpuPercent??'-')+'% · 事件循环额外延迟 P99 '+(p.loopExcessP99Ms??'-')+'ms · 飞书卡片分片确认 '+(p.delivery?.acknowledgedParts||0)+' · 最近确认 '+fmtTime(p.delivery?.lastAckAt));
