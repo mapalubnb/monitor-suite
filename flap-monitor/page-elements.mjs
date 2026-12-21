@@ -519,6 +519,62 @@ function shorten(s, limit = 98) {
 }
 const link = (title, url) => '[' + escape(title) + '](' + url.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
 
+// Catch previously unseen modules by related static strings, without promoting
+// their loading states, errors or runtime interpolation to a feature launch.
+function groupedCopy(diffs, visible, signals) {
+  const buckets = new Map();
+  for (const d of diffs) {
+    const val = clean(d.newValue || d.value);
+    const parts = d.key.split('.');
+    const field = parts.pop(),
+      scope = parts.join('.');
+    if (
+      !scope ||
+      !/^(components?|pages?|features?|modules?|dialogs?|modals?)\./i.test(scope) ||
+      /(?:errors?|loading|pending|common|toast|status|failures?|launcherMainnetAction)(?:\.|$)/i.test(scope) ||
+      /failed|errors?|retry|copied|unavailable|invalid|notFound|loading|rateLimited|noPosition|countdown|remaining/i.test(
+        field,
+      ) ||
+      /[{}<>]|失败|请稍后|重试|暂无|无法|載入|成功|复制成功/.test(val) ||
+      !meaningful(val) ||
+      val.length > 120 ||
+      visible.has(val) ||
+      (val.length >= 5 && [...visible].some((v) => v.includes(val))) ||
+      /^(示例|取消|返回|确定|关闭|保存|复制|上传|分享|持仓|买入|卖出|盈亏|更多)$/.test(val)
+    )
+      continue;
+    const profile = /^components\.profile\.(pnlShare|portfolio)$/i.test(scope);
+    if (profile && /^(xHint|hint|example|sample)$/i.test(field)) continue;
+    const group = profile ? (/pnlShare/i.test(scope) ? '个人中心 · 盈亏分享' : '个人中心 · 持仓') : scope;
+    if (!buckets.has(group)) buckets.set(group, []);
+    buckets.get(group).push({ d, val, field, profile });
+  }
+  for (const [group, items] of buckets) {
+    const related = new Set(items.map((x) => x.val)).size >= 2;
+    const title = items.find((x) => /^(title|heading|label|name)$/i.test(x.field) && x.val.length <= 18);
+    const name = items[0].profile ? group : title ? shorten(title.val, 18) : '功能文案';
+    for (const { d, val, field, profile } of items) {
+      if (
+        !related &&
+        !profile &&
+        !/^(title|heading|description|placeholder|hint|tooltip|label|answer|question)$/i.test(field)
+      )
+        continue;
+      if (!related && !profile && val.length < 4) continue;
+      if (d.type === 'modified' && clean(d.oldValue) === val) continue;
+      const key = 'lang:' + d.key + ':' + val;
+      if (signals.has(key)) continue;
+      const entry =
+        d.type === 'modified'
+          ? shorten(d.oldValue, 36) + ' → ' + shorten(val, 36)
+          : d.type === 'removed'
+            ? shorten(val, 42) + ' → 移除'
+            : '新增 ' + shorten(val, 42);
+      signals.set(key, { group: name, entry });
+    }
+  }
+}
+
 function resourceSignals(meta, visible, signals) {
   for (const d of meta.i18nDiffs || []) {
     const value = clean(d.newValue || d.value);
@@ -547,6 +603,7 @@ function resourceSignals(meta, visible, signals) {
       d.type === 'modified' ? shorten(d.oldValue, 52) + ' → ' + shorten(value, 52) : shorten(value, 64);
     signals.set('lang:' + d.key + ':' + value, { group, entry });
   }
+  groupedCopy(meta.i18nDiffs || [], visible, signals);
   const add = (group, entry) => signals.set(group + entry, { group, entry });
   for (const d of meta.assetStats?.jsTextDiffs || []) {
     const text = clean(d.text);
@@ -637,7 +694,7 @@ function makeCard(title, content, template, sources) {
 
 // Only compact page evidence travels through this path. Health, factory catalogue
 // and the durable outbox keep their existing independent delivery semantics.
-export function pageCards(notifications, time) {
+export function pageCards(notifications, time, history) {
   const result = [],
     shared = new Map(),
     visible = new Set(),
@@ -724,10 +781,22 @@ export function pageCards(notifications, time) {
     const { meta } = n;
     const local = new Map();
     resourceSignals(meta, visible, local);
-    if (local.size) sources.push(n);
-    for (const [key, signal] of local) signals.set(key, signal);
+    let used = false;
+    for (const [key, signal] of local) {
+      // Only suppress a matching release already reported by a DIFFERENT
+      // route. Same-route reversals and new destination values stay visible.
+      const signature = JSON.stringify([key, signal.entry]);
+      const last = history?.get(signature);
+      if (last && !last.urls.includes(n.url)) continue;
+      signals.set(signature, signal);
+      used = true;
+    }
+    if (used) sources.push(n);
   }
   if (signals.size) {
+    if (history)
+      for (const signature of signals.keys())
+        history.set(signature, { at: Date.now(), urls: sources.map((n) => n.url) });
     const groups = new Map();
     for (const { group, entry } of signals.values()) {
       if (!groups.has(group)) groups.set(group, new Set());
@@ -735,7 +804,13 @@ export function pageCards(notifications, time) {
     }
     const lines = [...groups]
       .sort(([a], [b]) => Number(b === 'Launcher 主网操作') - Number(a === 'Launcher 主网操作'))
-      .map(([group, entries]) => group + ' · ' + [...entries].join('、'));
+      .map(([group, entries]) => {
+        const values = [...entries];
+        const copy = values.every((v) => v.startsWith('新增 '))
+          ? '新增 ' + values.map((v) => v.slice(3)).join('、')
+          : values.join('、');
+        return group + ' · ' + copy;
+      });
     const body = [
       '仅在前端资源中发现，未确认页面开放或链上生效。',
       lines.join('\n').length > 215

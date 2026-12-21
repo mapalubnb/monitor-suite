@@ -489,3 +489,52 @@ test('发送过程中到达的核心变化优先于尚未开始的普通文案�
   await d.stop();
   assert.deepEqual(sent, ['first', 'urgent', 'second', 'third']);
 });
+
+test('共享个人中心语言包分轮上线时保留有用文案，跨页及重启去重，原页面重新变更仍可报', () => {
+  const entries = [
+    ['pnlShare.shareOnX', '分享到 X'],
+    ['pnlShare.customBackground', '自定义背景'],
+    ['portfolio.sharePnl', '分享盈亏'],
+    ['portfolio.averagePrice', '平均买入价'],
+    ['portfolio.totalProfit', '总盈亏'],
+    ['pnlShare.loadFailed', '暂无法显示分享内容'],
+    ['pnlShare.retryIn', '{seconds} 秒后重试'],
+  ];
+  const notes = [store, launch, create].map((url) => {
+    const n = note(form, form, url);
+    n.meta.i18nDiffs = entries.map(([key, value]) => ({
+      type: 'added',
+      key: 'components.profile.' + key,
+      value,
+    }));
+    return n;
+  });
+  const history = new Map();
+  const cards = pageCards(notes.slice(0, 2), now, history);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].template, 'purple');
+  assert.match(cards[0].content, /分享盈亏/);
+  assert.match(cards[0].content, /平均买入价、总盈亏/);
+  assert.doesNotMatch(cards[0].content, /暂无法|重试/);
+  const restored = new Map(JSON.parse(JSON.stringify([...history])));
+  assert.equal(pageCards(notes.slice(2), now, restored).length, 0);
+  assert.equal(pageCards(notes.slice(0, 1), now, restored).length, 1);
+  notes[2].meta.i18nDiffs[0].value = '分享至社群';
+  const fresh = pageCards(notes.slice(2), now, restored);
+  assert.match(fresh[0].content, /分享至社群/);
+  assert.doesNotMatch(fresh[0].content, /平均买入价/);
+});
+
+test('未知新模块多项相关静态文案作为提前信号，纯错误和加载字段静默', () => {
+  const n = note(form, form);
+  n.meta.i18nDiffs = [
+    { type: 'added', key: 'components.someModule.retry', value: '再来一次' },
+    { type: 'added', key: 'components.someModule.loading', value: '正在加载图片' },
+  ];
+  assert.equal(pageCards([n], now).length, 0);
+  n.meta.i18nDiffs.push(
+    { type: 'added', key: 'components.someModule.title', value: '成就中心' },
+    { type: 'added', key: 'components.someModule.collect', value: '查看勋章' },
+  );
+  assert.match(pageCards([n], now)[0].content, /成就中心.*查看勋章/);
+});

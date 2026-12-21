@@ -4853,7 +4853,7 @@ async function downloadAssetContents(assetPaths, baseUrl = "https://flap.sh", op
   for (let i = 0; i < assetPaths.length; i += BATCH) {
     const batch = assetPaths.slice(i, i + BATCH);
     const tasks = batch.map((path, idx) =>
-      sleep(idx * STAGGER).then(async () => {
+      sleep(!options.fetchAsset && Date.now() - (assetRetryCache.get(baseUrl + path)?.at || 0) < 300_000 ? 0 : idx * STAGGER).then(async () => {
         try {
           const url = baseUrl + path;
           const cacheKey = url.split("?")[0];
@@ -5467,7 +5467,7 @@ function buildCaStoreVaultChangeNotification(change, vaultFactoryMap = {}, optio
   };
 }
 
-function stagePageNotifications(notifications, records, updates, factories, time, write = () => {}) {
+function stagePageNotifications(notifications, records, updates, factories, time, write = () => {}, history) {
   // Commit even silent updates, so the next poll cannot replay filtered noise.
   const structured = notifications.filter(n => Array.isArray(n.meta?.elements));
   for (const n of structured) {
@@ -5476,7 +5476,7 @@ function stagePageNotifications(notifications, records, updates, factories, time
       records.push({ kind: 'vault', card: buildCaStoreVaultChangeNotification(diff, factories) });
     }
   }
-  const briefs = pageCards(structured, time);
+  const briefs = pageCards(structured, time, history);
   for (const card of briefs) records.push({ kind: 'page', card });
   if (structured.length) write(`[页面核对] 涉及 ${structured.length} 页，生成 ${briefs.length} 张摘要`);
   for (const n of coalesceFlapNotifications(notifications.filter(n => !Array.isArray(n.meta?.elements)))) {
@@ -8065,7 +8065,8 @@ async function startMonitor() {
         return 'staged';
       },
     });
-    stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log);
+    const history = new Map((snapshot.pageSignalHistory || []).filter(([, item]) => Date.now()-item.at < 180_000));
+    stagePageNotifications(notifications, records, updates, factoryDraft.vaultFactories || {}, ts(), log, history);
     const parsedAt = Date.now();
     const times = pageResults.map(p => p.observedAt).filter(Boolean);
     if (parsedAt - resourceStarted > 5000 || records.length)
@@ -8073,7 +8074,9 @@ async function startMonitor() {
     for (const r of records) {
       if (r.kind !== 'health' && times.length) r.timing = { observedAt:r.card.observedAt || Math.min(...times), resourceStarted, parsedAt };
     }
-    pageDelivery.publish(records, updates, factoryResult.changed ? factoryDraft : {});
+    const patch = factoryResult.changed ? factoryDraft : {};
+    if (records.some(r => r.card.template === 'purple')) patch.pageSignalHistory = [...history].slice(-256);
+    pageDelivery.publish(records, updates, patch);
     pageDelivery.wake();
     if (startupChecks.pages === "pending") {
       startupChecks.pages = Object.values(failCounts).some(item => item.count > 0) ? "failed" : "complete";
