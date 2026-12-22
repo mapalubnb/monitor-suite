@@ -1,6 +1,10 @@
 # Four.meme 监控交接
 
-## 2026/12/22 发布记录（Four.meme 1.5.64，待部署）
+## 2026/12/22 发布记录（Four.meme 1.5.65，复核修正）
+
+18:14:14 上线的 a3bd47a 在生产环境出现 Advanced 慢采样及重试抢占，18:15:30 触发渲染核验异常，原有基线保留。frontend-render.mjs、frontend-render-worker.mjs、frontend-render-policy.mjs 和 frontend-render-scheduler.mjs 改为先核验栏目结构再完整读取一次，区分采样慢与结构持续变化。失败任务重新排队。两份前端专项测试共 54/54，本地 Chromium 中英文 Advanced 栏目与筛选均完整。同步两级 package.json、README、项目状态和交接。只重启 Four.meme，无配置调整。
+
+## 2026/12/22 发布记录（Four.meme 1.5.64，已由后续版本修正）
 
 - 首页搜索在主体就绪后才出现，整页删除确认还可能延迟独立新增。frontend-render-policy.mjs、frontend-render.mjs、frontend-render-worker.mjs、frontend-render-scheduler.mjs 和 monitor.mjs 改用同一页面稳定采样，按功能保存未决差异，失败中断、重启续接。稳定采集从首次有效样本起至少 1.5 秒，末段按 250ms 采样，3 次一致才接受，持续不稳 3 秒则保留基线重试。
 - 首页工具栏发现新入口，排除两种语言的页码、钱包与交易控件。新入口快速复核，同页近 3 分钟新增的同名路由段、API 段或文案可加速确认。普通删除两次确认，搜索、排序、筛选、刷新、布局连续至少三次且满 120 秒。仅首次补齐已实测构建 8069733ea7e04500 的搜索缺项，不吞并其他更新。

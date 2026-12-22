@@ -3,7 +3,7 @@
 export async function stableCapture(read, normalize, { now = Date.now,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), readyMs = 10000 } = {}) {
   const deadline = now() + readyMs;
-  let first, previous, streak = 0, error;
+  let first, previous, streak = 0, error, changed = false;
   for (;;) {
     const data = await read();
     const at = now();
@@ -12,14 +12,18 @@ export async function stableCapture(read, normalize, { now = Date.now,
     catch (e) { error = e; }
     if (normalized) {
       first ??= at;
+      if (previous != null && normalized.hash !== previous) changed = true;
       streak = normalized.hash === previous ? streak + 1 : 1;
       previous = normalized.hash;
-      if (at - first >= 1500 && at - first <= 3000 && streak >= 3) return data;
+      if (at - first >= 1500 && streak >= 3 && (!changed || at - first <= 3000)) return data;
     } else {
+      if (first != null) changed = true;
       streak = 0;
       previous = undefined;
     }
-    if (first != null && at - first >= 3000) throw Error('页面功能结构未稳定，保留旧基线');
+    // Slow IPC on a loaded host is not itself evidence of DOM churn.
+    // Still require three consistent observations within the job deadline.
+    if (first != null && at - first >= (changed ? 3000 : 10000)) throw Error('页面功能结构未稳定，保留旧基线');
     if (first == null && at >= deadline) throw error;
     await sleep(first == null ? 200 : Math.max(250, first + 1000 - at));
   }

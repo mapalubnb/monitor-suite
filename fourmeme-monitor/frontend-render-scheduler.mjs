@@ -204,7 +204,10 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           const dom = store.state._frontendRendered?.pages[target];
           if (!dom?.hash || dom.lastError) {
             item.lastError = dom?.lastError || '渲染未产生有效结果';
-            if (item.revision === scheduled.revision) item.retryAt = now() + (core.has(target) ? 10000 : fallbackMs);
+            if (item.revision === scheduled.revision) {
+              item.reason = 'retry'; item.queuedAt = now();
+              item.retryAt = now() + (core.has(target) ? 10000 : fallbackMs);
+            }
             errors.push([target, item.lastError]);
             continue;
           }
@@ -225,7 +228,10 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
         for (const [target, scheduled] of batch) {
           const item = state.pages[target];
           item.lastError = error.message;
-          if (item.revision === scheduled.revision) item.retryAt = now() + (core.has(target) ? 10000 : fallbackMs);
+          if (item.revision === scheduled.revision) {
+            item.reason = 'retry'; item.queuedAt = now();
+            item.retryAt = now() + (core.has(target) ? 10000 : fallbackMs);
+          }
         }
       });
       log(`[前端渲染队列] ${new URL(url).pathname}：${error.message}`);

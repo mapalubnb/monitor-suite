@@ -72,6 +72,10 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
     return { label: text(header.querySelector(headings) || header).slice(0, 100),
       controls: [...header.querySelectorAll('button')].filter(visible).map(controlLabel) };
   });
+  if (layer === 'advanced-structure') {
+    return { advancedBoardReady, columns, navigation: [...document.querySelectorAll('nav a[href]')]
+      .filter(visible).map(el => el.getAttribute('href')) };
+  }
   if (layer === 'advanced-filters') {
     // The browser updates Headless UI state asynchronously. Work against the
     // same verified header elements and use their ARIA-owned popup containers

@@ -1,8 +1,8 @@
 # 项目状态与独立发布
 
-## 2026/12/22 Four.meme 前端采集与逐项确认（Suite 1.16.6，待部署）
+## 2026/12/22 Four.meme 前端采集与逐项确认（Suite 1.16.7，复核中）
 
-Four.meme 1.5.64 等待功能结构稳定，独立确认变化并识别工具栏新入口。原轻量探测和核心页兜底周期不变，补充页 Contract、Agentic、Bridge 增加低频核验。详见 [Four.meme 交接](../fourmeme-monitor/HANDOFF.md)。
+Four.meme 1.5.65 等待功能结构稳定，独立确认变化并识别工具栏新入口。Advanced 拆分结构检查与完整读取，失败任务让位给等待页面。原轻量探测和核心页兜底周期不变，补充页 Contract、Agentic、Bridge 增加低频核验。详见 [Four.meme 交接](../fourmeme-monitor/HANDOFF.md)。
 
 ## 2026/12/22 Four.meme 首页搜索提醒降噪（Suite 1.16.5，已上线）
 

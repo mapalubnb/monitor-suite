@@ -514,3 +514,14 @@ test('候选新入口失败后重新计数，跨重启复查，不重复推送',
   assert.equal(h.notices().length, 2);
   assert.match(h.notices()[1].payload.content, /Agent Treasury/);
 });
+
+test('慢采样至少比较三次，耗时和控件变化分别处理', async () => {
+  let time = 0, rounds = 0;
+  const opts = { now: () => time, sleep: async ms => { time += ms; } };
+  await stableCapture(() => { time += 1500; rounds++; return home(); }, s => normalizeRenderedDom(s, homeUrl), opts);
+  assert.equal(rounds, 3);
+  await assert.rejects(stableCapture(() => {
+    time += 1500; rounds++;
+    return home(rounds % 2 ? ['Filters'] : []);
+  }, s => normalizeRenderedDom(s, homeUrl), opts), /未稳定/);
+});

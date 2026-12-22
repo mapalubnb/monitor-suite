@@ -217,3 +217,15 @@ test('新控件需复查时优先调度，确认后停止重复入队', async ()
   await s.poll(); await s.runNext(); await s.poll(); await s.runNext();
   assert.deepEqual(h.calls, [[u], [u]]);
 });
+
+test('失败页面重试让位给已有任务，避免慢页面反复抢占队列', async () => {
+  const h = harness();
+  const s = createRenderScheduler({ ...h.options, renderer: {
+    ...h.renderer, async poll(targets) { h.time(23000); await h.renderer.poll(targets); }
+  } });
+  h.failure('slow');
+  h.time(1000); await s.poll();
+  h.time(11000); h.hash('updated'); await s.poll(); await s.runNext();
+  h.failure(''); h.time(35000); await s.runNext();
+  assert.deepEqual(h.calls, [[urls[0]], [urls[1]]]);
+});

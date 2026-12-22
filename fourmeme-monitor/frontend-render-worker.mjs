@@ -71,7 +71,20 @@ async function scan(urls, id) {
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
       if (!response?.ok()) throw Error(`页面HTTP ${response?.status() || 0}`);
       stage('structure');
-      const data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url));
+      let data;
+      if (url.endsWith('/advanced')) {
+        const structure = await stableCapture(
+          () => page.evaluate(collectRenderedDom, { layer: 'advanced-structure', panelSelector: ADVANCED_PANEL }),
+          sample => {
+            if (!sample.advancedBoardReady || sample.navigation.length < 4) throw Error('Advanced 栏目未就绪');
+            return { hash: JSON.stringify(sample) };
+          });
+        data = await page.evaluate(collectRenderedDom);
+        normalizeRenderedDom(data, url);
+        if (JSON.stringify(structure.columns) !== JSON.stringify(data.columns)) throw Error('Advanced 栏目结构发生变化，保留旧基线');
+      } else {
+        data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url));
+      }
       data.stableCapture = true;
       stage('details');
       await readInteractiveDetails(page, data, url, Date.now() + 5000);
