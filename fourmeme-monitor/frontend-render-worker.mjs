@@ -73,15 +73,15 @@ async function scan(urls, id) {
       stage('structure');
       let data;
       if (url.endsWith('/advanced')) {
-        const structure = await stableCapture(
-          () => page.evaluate(collectRenderedDom, { layer: 'advanced-structure', panelSelector: ADVANCED_PANEL }),
-          sample => {
-            if (!sample.advancedBoardReady || sample.navigation.length < 4) throw Error('Advanced 栏目未就绪');
-            return { hash: JSON.stringify(sample) };
-          });
-        data = await page.evaluate(collectRenderedDom);
-        normalizeRenderedDom(data, url);
-        if (JSON.stringify(structure.columns) !== JSON.stringify(data.columns)) throw Error('Advanced 栏目结构发生变化，保留旧基线');
+        // Read the complete board before the live market feed fills in.
+        // Column stability is checked during the popup audit below.
+        const deadline = Date.now() + 10000;
+        for (;;) {
+          data = await page.evaluate(collectRenderedDom);
+          try { normalizeRenderedDom(data, url); break; }
+          catch (error) { if (Date.now() >= deadline) throw error; }
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
       } else {
         data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url));
       }

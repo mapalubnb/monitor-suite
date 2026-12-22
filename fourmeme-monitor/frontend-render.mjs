@@ -72,16 +72,29 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
     return { label: text(header.querySelector(headings) || header).slice(0, 100),
       controls: [...header.querySelectorAll('button')].filter(visible).map(controlLabel) };
   });
-  if (layer === 'advanced-structure') {
-    return { advancedBoardReady, columns, navigation: [...document.querySelectorAll('nav a[href]')]
-      .filter(visible).map(el => el.getAttribute('href')) };
-  }
   if (layer === 'advanced-filters') {
     // The browser updates Headless UI state asynchronously. Work against the
     // same verified header elements and use their ARIA-owned popup containers
     // so off-screen columns do not wait on pointer actionability or scrolling.
     return (async () => {
       const end = Date.now() + timeoutMs;
+      // Observe the same column headers three times while the existing filter
+      // audit runs. No repeated serialization of the live token feed.
+      const verifyHeaders = async () => {
+        for (const delay of [1000, 500]) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          const current = read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel')
+            .filter(panel => visible(panel.firstElementChild));
+          if (current.length !== columns.length || current.some((panel, i) => {
+            const header = panel.firstElementChild;
+            const label = text(header.querySelector(headings) || header).slice(0, 100);
+            const controls = [...header.querySelectorAll('button')].filter(visible).map(controlLabel);
+            return label !== columns[i].label || JSON.stringify(controls) !== JSON.stringify(columns[i].controls);
+          })) return false;
+        }
+        return true;
+      };
+      const stable = verifyHeaders();
       const toggle = (button, probe, until) => {
         return new Promise(resolve => {
           const finish = value => {
@@ -101,7 +114,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
           observer.observe(button, { attributes: true, attributeFilter: ['aria-expanded', 'aria-controls'] });
           const portalRoot = document.getElementById('headlessui-portal-root');
           // The portal itself can be mounted after aria-expanded has changed.
-          observer.observe(portalRoot || document.body, { childList: true, subtree: true });
+          if (portalRoot) observer.observe(portalRoot, { childList: true, subtree: true });
           button.click();
           check();
         });
@@ -121,6 +134,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
           await toggle(button, () => button.getAttribute('aria-expanded') === 'false', until);
         }
       }
+      if (!await stable) throw Error('Advanced 栏目或控件未稳定，保留旧基线');
       return { columns, labelsAfter: read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel')
         .filter(panel => visible(panel.firstElementChild))
         .map(panel => text(panel.firstElementChild.querySelector(headings) || panel.firstElementChild).slice(0, 100)) };
@@ -470,7 +484,7 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
       if (pending) return Promise.reject(Error('渲染工作器忙碌'));
       return new Promise((resolve, reject) => {
         const id = ++sequence;
-        pending = { id, resolve, reject, results: [], timer: setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器`)), timeoutMs) };
+        pending = { id, resolve, reject, results: [], timer: setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器 ${pending?.stage || 'launch'}`)), timeoutMs) };
         try { if (!child) start(); child.send({ id, urls }, error => { if (error && pending?.id === id) finish(error); }); }
         catch (error) { finish(error); }
       });

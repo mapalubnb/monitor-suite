@@ -1,5 +1,9 @@
 # Four.meme 监控交接
 
+## 2026/12/22 发布记录（Four.meme 1.5.66，Advanced 核验）
+
+9cc729b 上线后中英文 Advanced 冷启动分别超过 30 秒，重新排队后其他页面已推进。frontend-render-worker.mjs、frontend-render.mjs 调整为行情数据大量加载前采集主体，核验弹窗时同步采样栏目及控件，避免等待后再整页读取。保留硬截止并增加超时阶段信息。同步两级版本、README、项目状态及本交接。中英文实际采集 77/78 项，本地筛选完整。只重启 Four.meme。
+
 ## 2026/12/22 发布记录（Four.meme 1.5.65，复核修正）
 
 18:14:14 上线的 a3bd47a 在生产环境出现 Advanced 慢采样及重试抢占，18:15:30 触发渲染核验异常，原有基线保留。frontend-render.mjs、frontend-render-worker.mjs、frontend-render-policy.mjs 和 frontend-render-scheduler.mjs 改为先核验栏目结构再完整读取一次，区分采样慢与结构持续变化。失败任务重新排队。两份前端专项测试共 54/54，本地 Chromium 中英文 Advanced 栏目与筛选均完整。同步两级 package.json、README、项目状态和交接。只重启 Four.meme，无配置调整。
