@@ -409,6 +409,17 @@ const samplesOf = (url) => {
   const m = dynamic.exec(new URL(url).pathname);
   return m ? m[1] + (m[2] || '') : null;
 };
+// Legacy samples could contain only the title and provider, or the factory's
+// uninitialised BASKET template. Never diff either against the live vault.
+function incompleteTaxRows(rows) {
+  if (!rows?.length) return true;
+  const values = rows.map((row) => row[1]);
+  return (
+    values.every((s) => /^(?:[税稅]收金[库庫]信息|通[过過]\S+)$/.test(s)) ||
+    (values.includes('分红 Token') && !values.includes('BASKET') &&
+      values.some((s) => s.startsWith('BASKET 是这个 Vault 的分红凭证')))
+  );
+}
 const seedPaths = [
   ...Object.keys(names),
   '/base/board',
@@ -461,16 +472,26 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
   function rendered({ url, rows }) {
     const prior = snapshot.sitePages?.[url];
     if (closed || !prior?.render) return;
-    if (!rows?.length) {
-      health.set(url, { ...health.get(url), renderFailed: true });
+    const state = health.get(url);
+    if (incompleteTaxRows(rows)) {
+      health.set(url, { ...state, renderFailed: true, pendingShrink: undefined });
       write('[整站] ' + titleOf(url) + ' 渲染失败，保留有效基线');
       return;
     }
     const at = now();
-    const changes = prior.rendered ? siteChanges(prior.rendered, rows) : [];
-    if (!prior.rendered || changes.length)
+    const baseline = incompleteTaxRows(prior.rendered) ? undefined : prior.rendered;
+    if (baseline && baseline.length >= 6 && rows.length * 2 < baseline.length) {
+      const digest = hash(JSON.stringify(rows));
+      if (state?.pendingShrink !== digest) {
+        health.set(url, { ...state, renderFailed: true, pendingShrink: digest });
+        write('[整站] ' + titleOf(url) + ' 正文大幅缩减，保留基线等待复核');
+        return;
+      }
+    }
+    const changes = baseline ? siteChanges(baseline, rows) : [];
+    if (!baseline || changes.length)
       publish(url, { ...prior, rendered: rows }, notice(url, changes, at));
-    health.set(url, { ...health.get(url), renderSuccess: at, renderFailed: false });
+    health.set(url, { ...state, renderSuccess: at, renderFailed: false, pendingShrink: undefined });
     write('[整站] ' + titleOf(url) + ' 渲染成功 ' + rows.length + ' 项');
   }
   function publish(url, entry, records, extra = {}) {
@@ -586,6 +607,7 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
         failures: 0,
         renderSuccess: health.get(url)?.renderSuccess,
         renderFailed: health.get(url)?.renderFailed,
+        pendingShrink: health.get(url)?.pendingShrink,
       });
       targets.set(url, at + intervalFor(url));
       scans++;

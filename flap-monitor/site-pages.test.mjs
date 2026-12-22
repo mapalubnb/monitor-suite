@@ -291,3 +291,69 @@ test('税费详情按链仅匹配官网使用的指定只读地址，拒绝占�
   assert.ok(!taxEvidence('税收金库信息 加载失败'));
   assert.ok(taxEvidence('稅收金庫信息 買入稅率: 1%'));
 });
+
+const taxUrl = 'https://flap.sh/robinhood/' + token + '/taxinfo?lang=zh';
+const asRows = (...labels) => labels.map((s) => ['文案', s, false, '税费详情 · 浏览器实测']);
+const shell = asRows('稅收金庫信息', '通过FAC');
+const template = [
+  ...shell,
+  ...asRows('分红模式', '系统将随机在 1–6 小时内分配', '分红 Token', 'BASKET 是这个 Vault 的分红凭证'),
+  ...asRows(...Array.from({ length: 18 }, (_, i) => '金库字段' + i)),
+];
+const ready = [
+  ...shell,
+  ...asRows('分红模式', '每笔收益将立即分配', '分红 Token', 'IB-FA', 'IB-FA 是这个 Vault 的分红凭证'),
+  ...template.slice(6),
+];
+const renderSetup = (rendered) => setup({ sitePages: { [taxUrl]: { render: true, rendered } } });
+
+test('Robinhood 等待链上数据，标题、默认钻石手和代币符号占位均不提前返回', async () => {
+  const { stableTaxRows, taxEvidence } = await import('./public-ui-worker.mjs');
+  const prefix = '稅收金庫信息 查看工厂 分红模式 分红 Token ';
+  assert.ok(!taxEvidence('稅收金庫信息 通过FAC 查看工厂', shell));
+  assert.ok(!taxEvidence(prefix + 'address(0)', template));
+  assert.ok(!taxEvidence(prefix + 'BASKET 0x49Fc...d718 RWA -', ready));
+  assert.ok(taxEvidence('稅收金庫信息 此鏈暫不提供詳細稅收分配及分紅信息。'));
+  const text = prefix + 'IB-FA 0x49Fc...d718';
+  let clock = 0;
+  const pause = (ms) => { clock += ms; };
+  const read = () => clock < 2000
+    ? { text: prefix + 'address(0)', rows: template }
+    : { text, rows: clock < 2700 ? ready.slice(0, 10) : ready };
+  assert.deepEqual(await stableTaxRows(read, () => clock, pause), ready);
+  assert.ok(clock >= 3900);
+  await assert.rejects(stableTaxRows(() => ({ text: '稅收金庫信息', rows: shell }), () => clock, pause), /稳定正文/);
+});
+
+test('2 ↔ 24 项无效快照不推送，重启后静默补齐 25 项，真实分红规则变动只推送一次', async () => {
+  for (const legacy of [shell, template, ready]) {
+    const a = renderSetup(legacy);
+    for (const rows of [shell, template, shell, template, undefined]) a.service.rendered({ url: taxUrl, rows });
+    assert.deepEqual(a.snapshot.sitePages[taxUrl].rendered, legacy);
+    a.service.rendered({ url: taxUrl, rows: ready });
+    assert.deepEqual(a.snapshot.sitePages[taxUrl].rendered, ready);
+    assert.equal(a.service.status().renderFailed, 0);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(a.sent.length, 0);
+    const b = setup(structuredClone(a.snapshot));
+    const updated = structuredClone(ready);
+    updated[3][1] = '每小时分配收益';
+    for (const rows of [template, ready, updated, updated]) b.service.rendered({ url: taxUrl, rows });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(b.sent.length, 1);
+    assert.match(b.sent[0].card.content, /每笔收益将立即分配 → 每小时分配收益/);
+  }
+});
+
+test('大幅删减必须连续两次有效且一致，失败与恢复会清除上次待复核状态', async () => {
+  const a = renderSetup(ready);
+  const smaller = asRows('稅收金庫信息', '稅率: 3%', '分紅 100%');
+  const render = (rows) => a.service.rendered({ url: taxUrl, rows });
+  for (const rows of [smaller, undefined, smaller, ready, smaller]) render(rows);
+  assert.deepEqual(a.snapshot.sitePages[taxUrl].rendered, ready);
+  render(smaller);
+  render(smaller);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(a.sent.length, 1);
+  assert.deepEqual(a.snapshot.sitePages[taxUrl].rendered, smaller);
+});

@@ -13,11 +13,32 @@ const networks = {
 export function readOnlyEndpoint(chain, u) {
   return Object.hasOwn(networks, chain) && networks[chain].includes(u.href);
 }
-export function taxEvidence(text) {
-  return (
-    !/未找到代[幣币]|代[幣币]不存在|token not found|加载失败|載入失敗|access denied/i.test(text) &&
-    /[税稅][收率]|[买買賣卖]入?[税稅]|分[紅红]|tax\s*(?:info|vault|rate)/i.test(text)
-  );
+export function taxEvidence(text, rows = []) {
+  // A title, a factory link and even the default dividend terms can all
+  // appear before the vault has read its configuration.
+  if (/未找到代[幣币]|代[幣币]不存在|token not found|加载失败|載入失敗|access denied/i.test(text)) return false;
+  if (/分[紅红]\s*Token/i.test(text)) {
+    return /分[紅红]\s*Token\s*\S+\s+0x[\da-f]+/i.test(text) &&
+      !/分[紅红]\s*Token\s*\S+\s+0x0{40}\b|BASKET\s+0x\S+\s+RWA\s+-/i.test(text);
+  }
+  if (/[税稅]率\s*[:：]?\s*[\d.]+%|此[鏈链].*(?:分[紅红]|[税稅])|tax rate\s*:?\s*[\d.]+%/i.test(text))
+    return true;
+  return rows.length >= 5 && /查看工[厂廠]/.test(text) && /[税稅]收|分[紅红]/.test(text);
+}
+
+export async function stableTaxRows(read, now = Date.now, pause = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  const end = now() + 12000;
+  let previous, since;
+  while (now() < end) {
+    const { text, rows } = await read();
+    const key = rows.length && taxEvidence(text, rows) ? JSON.stringify(rows) : undefined;
+    if (key !== previous) {
+      previous = key;
+      since = now();
+    } else if (key && now() - since >= 1200) return rows;
+    await pause(300);
+  }
+  throw Error('税费详情未取得稳定正文');
 }
 // Anonymous public UI only. Never follow a token link, connect, share or sign.
 export async function inspect(page) {
@@ -263,29 +284,10 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
       if (detail) {
         phase = '税费详情加载';
         await page.goto(request, { waitUntil: 'domcontentloaded', timeout: 12000 });
-        await page.waitForFunction(
-          () =>
-            /[税稅][收率]|分[紅红]|tax\s*(?:info|vault|rate)/i.test(
-              document.querySelector('main')?.innerText || '',
-            ),
-          undefined,
-          { timeout: 8500 },
-        );
-        if (!taxEvidence(await page.locator('main').first().innerText())) throw Error('缺少有效税费内容');
-        if (page.url() !== request) throw Error('意外跳转');
-        await page
-          .waitForFunction(
-            () =>
-              /分[紅红]|查看工[厂廠]|此[鏈链]|[税稅]率/.test(document.querySelector('main')?.innerText || ''),
-            undefined,
-            { timeout: 1800 },
-          )
-          .catch(() => {});
-        const rows = await page.evaluate(() => {
+        const rows = await stableTaxRows(() => page.evaluate(() => {
           const rows = new Set();
-          const lines = document
-            .querySelector('main')
-            .innerText.split('\n')
+          const text = document.querySelector('main')?.innerText || '';
+          const lines = text.split('\n')
             .map((s) => s.trim());
           for (const [i, t] of lines.entries()) {
             if (/^(?:[買买賣卖]入?|[賣卖]出)?[税稅]率|^此[鏈链]|^[税稅]收[金机機]/.test(t)) {
@@ -306,8 +308,9 @@ if (process.send && process.argv[1]?.endsWith('public-ui-worker.mjs')) {
               continue;
             rows.add(text);
           }
-          return [...rows].map((text) => ['文案', text, false, '税费详情 · 浏览器实测']);
-        });
+          return { text, rows: [...rows].map((value) => ['文案', value, false, '税费详情 · 浏览器实测']) };
+        }));
+        if (page.url() !== request) throw Error('意外跳转');
         result = { url: request, rows };
       } else result = await inspect(page);
     } catch (error) {
