@@ -547,4 +547,81 @@ test('活动页拒绝只有状态的占位快照，同一活动补齐标题不�
   await h.monitor.poll(); await h.monitor.poll();
   assert.equal(h.notices().length, 2);
   assert.match(h.notices()[1].payload.content, /Changed[\s\S]*Title/);
+  assert.match(h.notices()[1].payload.content, /已结束[\s\S]*进行中/);
+});
+
+test('桌面排行榜提取真实选项，不携带币名，模板页忽略实时计数与分页', () => {
+  const u = 'https://four.meme/en/ranking';
+  const { document } = parseHTML('<main><section class="border-b h-16"><button>24H Trading Volume</button></section><div class="relative"><button>All Token</button></div><div class="inline-block relative"><button>Banana For Scale</button></div><a href="/en/token/0x' + 'a'.repeat(40) + '">x</a></main>');
+  const sample = vm.runInNewContext('(' + collectRenderedDom.toString() + ')()', { document, location: { href: u } });
+  const data = normalizeRenderedDom(sample, u);
+  assert.deepEqual(data.signals, ['功能：24H Trading Volume', '功能：All Token']);
+  assert.ok(data.exampleToken.endsWith('a'.repeat(40)));
+  const detail = 'https://four.meme/en/contract/42';
+  const page = (n, rate) => normalizeRenderedDom({ mainText: '4Gacha', listControls: ['Create with 4Gacha', 'Page ' + n], labels: [String(n), 'Redeem at ' + rate + '%'] }, detail);
+  assert.equal(page(166, 97).hash, page(170, 97).hash);
+  assert.notEqual(page(166, 97).hash, page(166, 98).hash);
+  assert.throws(() => normalizeRenderedDom({ mainText: 'loading' }, u), /未就绪/);
+});
+
+test('提交合约公开表单保留 Wallet 和 ERC 标准，活动页识别英文代号', () => {
+  const upload = 'https://four.meme/en/contract/create';
+  const form = raw({ url: upload, detailFields: [{ name: 'code', type: 'file' }], buttons: ['Wallet', 'ERC1155'] });
+  const data = normalizeRenderedDom(form, upload);
+  assert.ok(data.signals.includes('按钮：Wallet'));
+  assert.ok(data.signals.includes('按钮：ERC1155'));
+  assert.ok(data.signals.includes('表单字段：code file'));
+  assert.throws(() => normalizeRenderedDom({ ...form, detailFields: [] }, upload), /未就绪/);
+  const campaign = 'https://four.meme/en/campaign';
+  const events = normalizeRenderedDom(raw({ url: campaign, links: [{ href: '/competition/UPTOP', text: 'LIVE Trading Sprint' }] }), campaign);
+  assert.ok(Object.values(events.signalUrls).includes('https://four.meme/en/competition/UPTOP'));
+});
+
+test('模板真实修改经二次核验合为一张前后对照卡，丢失响应不覆盖基线，重复不再推送', async () => {
+  const target = 'https://four.meme/en/contract';
+  const page = description => raw({ url: target, captureVersion: 2, links: [{ href: '/en/contract/42', title: 'Demo', description }] });
+  const h = harness(target, page('Old rule'));
+  const m = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [], optionalUrls: [target] });
+  await m.poll([target]);
+  const submit = async data => { h.result([{ url: target, data }]); await m.poll([target]); };
+  await submit(page('New rule <at> [click](bad)'));
+  await submit({ ...page(''), links: [] });
+  assert.ok(h.store.state._frontendRendered.pages[target].lastError);
+  await submit(page('New rule <at> [click](bad)'));
+  assert.equal(h.notices().length, 0);
+  await submit(page('New rule <at> [click](bad)'));
+  await submit(page('New rule <at> [click](bad)'));
+  assert.equal(h.notices().length, 1);
+  const { title, content, url: link, template, cardOpts } = h.notices()[0].payload;
+  assert.equal(link, target + '/42');
+  assert.match(content, /修改 1[\s\S]*New rule[\s\S]*Old rule/);
+  assert.doesNotMatch(content, /<at>|\[click\]|新增|移除/);
+  assert.ok(JSON.parse(buildCardJson(title, content, template, cardOpts)).body.elements.length >= 3);
+  await h.store.drain();
+  assert.equal(h.notices().length, 0);
+});
+
+test('公开页连续失败单独告警，持久恢复只通知一次', async () => {
+  const u = 'https://four.meme/en/announcement', page = raw({ url: u, articles: ['Notice'] });
+  const h = harness(u, page);
+  let time = 100;
+  const m = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [], optionalUrls: [u], now: () => time });
+  await m.poll([u]); h.result([{ url: u, error: 'HTTP 503' }]);
+  await m.poll([u]); time += 61000; await m.poll([u]); await m.poll([u]);
+  assert.equal(h.notices().length, 1);
+  assert.equal(m.summary().optionalFailed, 1);
+  h.result([{ url: u, data: page }]); await m.poll([u]); time += 31000; await m.poll([u]); await m.poll([u]);
+  assert.equal(h.notices().length, 2);
+  assert.match(h.notices()[1].payload.title, /恢复/);
+});
+
+test('开放表单异步列表空窗保留模板，新增模板独立推送', async () => {
+  const page = templates => raw({ openMode: { ...raw(), selectedTab: 'Open Mode', templates } });
+  const first = ['TapeFour', 'Buy rigs'];
+  const h = harness(url, page([first]));
+  await h.monitor.poll();
+  h.result([{ url, data: page([]) }]); await h.monitor.poll(); await h.monitor.poll();
+  assert.equal(h.notices().length, 1);
+  h.result([{ url, data: page([first, ['New Mode', 'Agent Wallet']]) }]); await h.monitor.poll();
+  assert.match(h.notices()[1].payload.content, /New Mode/);
 });

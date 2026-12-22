@@ -229,3 +229,29 @@ test('失败页面重试让位给已有任务，避免慢页面反复抢占队�
   h.failure(''); h.time(35000); await s.runNext();
   assert.deepEqual(h.calls, [[urls[0]], [urls[1]]]);
 });
+
+test('轻量探测失败仍保留独立静态变化，正常后无需重复排队', async () => {
+  const h = harness(), url = urls[0];
+  let broken = false;
+  const s = createRenderScheduler({ ...h.options, urls: [url], probe: async () => {
+    if (broken) throw Error('HTTP 403');
+    return { fingerprint: 'same' };
+  } });
+  await s.poll(); await s.runNext(); h.calls.length = 0;
+  h.static('new'); broken = true; await s.poll();
+  assert.equal(s.summary().pages[url].reason, 'source-change');
+  await s.runNext(); broken = false; await s.poll(); await s.runNext();
+  assert.deepEqual(h.calls, [[url]]);
+});
+
+test('动态详情仅取同语言站内数字模板，目录撤下后不再执行旧任务', async () => {
+  const h = harness(), catalog = 'https://four.meme/en/contract', detail = catalog + '/123';
+  const pages = h.store.state._frontendRendered.pages;
+  pages[catalog] = { hash: 'd', signalUrls: { a: detail, b: detail + '?next=x', c: detail.replace('/en/', '/zh-TW/'), d: 'https://other.com/en/contract/123' } };
+  const s = createRenderScheduler({ ...h.options, urls: [], optionalUrls: [catalog] });
+  await s.poll();
+  assert.deepEqual(Object.keys(s.summary().pages), [catalog, detail]);
+  await s.runNext();
+  assert.equal(await s.runNext(), false);
+  assert.deepEqual(h.calls, [[catalog]]);
+});

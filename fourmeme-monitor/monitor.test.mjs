@@ -993,7 +993,9 @@ test("canonicalFrontendUrl normalizes tracking params, hash, query order, and tr
 test("configured URL validation is looser than discoverable route validation but honors removal list", () => {
   assert.equal(__testables.isConfiguredFrontendUrl("https://four.meme/zh-TW/custom-campaign"), true);
   assert.equal(__testables.isDiscoverableFrontendUrl("https://four.meme/zh-TW/custom-campaign"), true);
-  assert.equal(__testables.isConfiguredFrontendUrl("https://four.meme/en"), false);
+  assert.equal(__testables.isConfiguredFrontendUrl("https://four.meme/en"), true);
+  assert.equal(__testables.isConfiguredFrontendUrl("https://four.meme/zh-TW/create-token?entry=X-mode"), false);
+  assert.equal(__testables.isDiscoverableFrontendUrl("https://example.org/en/ranking"), false);
 });
 
 test("presale detail routes are discoverable from homepage links", () => {
@@ -1335,8 +1337,8 @@ test("single-page frontend merged card does not repeat URL in body", () => {
   assert.equal(card.url, "https://four.meme/en/announcement");
   assert.doesNotMatch(card.content, /URL:/);
   assert.equal((card.content.match(/https:\/\/four\.meme\/en\/announcement/g) || []).length, 0);
-  assert.match(card.content, /\*\*📄 \/en\/announcement\*\*/);
-  assert.match(card.content, /\*\*\/en\/announcement\*\*/);
+  assert.doesNotMatch(card.content, /\/en\/announcement|页面级附加/);
+  assert.match(card.content, /Live feed/);
 });
 
 test("frontend text change card content is readable without code block scrolling", () => {
@@ -2564,4 +2566,103 @@ test('双语待确认卡保留真实页面链接、审批命令和旧去重身�
     assert.ok(merged.compactContent.includes(`route ignore ${url}`));
     assert.ok(merged.compactContent.includes(`](${url})`));
   }
+});
+
+test('双语固定入口与历史忽略分开，主页不被快照迁移清掉', () => {
+  const home = 'https://four.meme/en', skip = home + '/campaign';
+  const state = { _schemaVersion: 9, frontendPages: { [__testables.urlToKey(home)]: { originalUrl: home } },
+    _frontendIgnoredRoutes: { [skip]: { status: 'ignored' } } };
+  __testables.setSnapshotForTests(state);
+  const urls = __testables.getFrontendMonitorUrls();
+  assert.ok(urls.includes(home) && urls.includes(home + '/ranking') && urls.includes('https://four.meme/zh-TW/ranking'));
+  assert.ok(!urls.includes(skip));
+  assert.equal(Object.keys(state.frontendPages).length, 1);
+  __testables.setSnapshotForTests({});
+});
+
+test('资源信号跨页面保留费用与新增配置，短名称和未命中关键词的新文案均可推送', () => {
+  const t = __testables;
+  const bundle = code => ({ 'chunk.js': { contentHash: code, strings: t.prioritizeFrontendStrings(t.extractStrings(code, 'js')) } });
+  const old = bundle('let c={buyFee:1,feeRate:2};"Previous rule"');
+  const next = bundle('let c={buyFee:5,feeRate:8,staking:true};"Quest";"Enter another world";"\\u6316\\u77ff"');
+  const diff = t.diffFrontendAssets(old, next), summary = t.analyzeFrontendAssetDiff(diff, old, next);
+  assert.deepEqual(summary.configDiffs.map(x => x.field).sort(), ['buyFee','feeRate','staking']);
+  const text = t.formatFrontendAssetBrief(summary);
+  for (const s of ['Quest', 'Enter another world', 'Previous rule', '挖矿', 'buyFee', 'staking']) assert.ok(text.includes(s), s);
+  const changed = t.frontendSemanticChangeSignature({ assetSummary: summary });
+  assert.notEqual(changed, t.frontendSemanticChangeSignature({ assetSummary: { ...summary, added: ['Test'] } }));
+  const moved = { 'other.js': next['chunk.js'] };
+  assert.equal(t.formatFrontendAssetBrief(t.analyzeFrontendAssetDiff(t.diffFrontendAssets(next, moved), next, moved)), '');
+  const logicOnly = { 'chunk.js': { ...next['chunk.js'], contentHash: 'different-logic' } };
+  assert.match(t.formatFrontendAssetBrief(t.analyzeFrontendAssetDiff(t.diffFrontendAssets(next, logicOnly), next, logicOnly)), /脚本内容/);
+});
+
+test('长页面同段数替换和重复文本减少保留具体差异，附件保留未展示的项', () => {
+  const t = __testables, base = 'Same. '.repeat(121);
+  const delta = t.diffTextContent(base + 'Alpha.', base + 'Beta.');
+  assert.deepEqual(delta.changes.map(x => x.text).sort(), ['Alpha.', 'Beta.']);
+  assert.equal(t.diffTextContent(base, base + 'Same.').changes.length, 1);
+  const old = { a: { contentHash: 'old', strings: [] } };
+  const next = { b: { contentHash: 'new', strings: Array.from({ length: 17 }, (_, i) => 'New capability ' + i) } };
+  const diff = t.diffFrontendAssets(old, next), summary = t.analyzeFrontendAssetDiff(diff, old, next);
+  assert.match(t.formatFrontendAssetBrief(summary), /另有 7 项/);
+  const full = t.buildFullDiffText('/en', diff, null, null, null, [], old, next);
+  for (const text of summary.added) assert.ok(full.includes(text));
+});
+
+test('版本参数变化重新下载，CSS更新独立触发，共享资源合并后不吞掉其他页面', () => {
+  const t = __testables, url = 'https://four.meme/_next/static/theme.css?v=';
+  const old = { 'theme.css': { url: url + '1', contentHash: 'old' } };
+  const next = { 'theme.css': { url: url + '2', contentHash: 'new' } };
+  assert.equal(t.planFrontendAssetRefresh(new Map([['theme.css', url + '2']]), { assetContents: old }).downloads.size, 1);
+  const diff = t.diffFrontendAssets(old, next);
+  assert.match(t.formatFrontendAssetBrief(t.analyzeFrontendAssetDiff(diff, old, next)), /样式表/);
+  const notice = path => ({ url: 'https://four.meme/en/' + path, pageLabel: path, assetSignature: 'same', assetContent: 'Demo', pageContent: 'Feature' });
+  const state = {}, pair = t.mergeFrontendNotifications([notice('contract'), notice('ranking')]);
+  assert.equal(pair.length, 1);
+  assert.equal(pair[0].content.match(/Feature/g).length, 1);
+  assert.equal(t.filterFrontendDedupe(pair, state).length, 1);
+  assert.equal(t.filterFrontendDedupe(pair, state).length, 0);
+  assert.equal(t.filterFrontendDedupe(t.mergeFrontendNotifications([notice('agentic')]), state).length, 1);
+});
+
+test('活动开始从匿名页面到飞书卡片，首次发送失败后跨重启交付，重复采样不重发', async () => {
+  const { createFrontendRenderMonitor, collectRenderedDom } = await import('./frontend-render.mjs');
+  const { createTransactionalOutbox } = await import('../shared/transactional-outbox.mjs');
+  const { parseHTML } = await import('linkedom');
+  const { runInNewContext } = await import('node:vm');
+  const { buildCardJson } = await import('../shared/feishu-client.mjs');
+  const target = 'https://four.meme/en/campaign';
+  let status = 'UPCOMING', disk = {}, attempts = 0;
+  const cards = [];
+  const capture = () => {
+    const { document } = parseHTML('<main><a href="/competition/SKYAI">' + status + ' Sky Rewards</a></main>');
+    return runInNewContext('(' + collectRenderedDom.toString() + ')()', { document, location: { href: target } });
+  };
+  const client = { scan: async () => [{ url: target, data: capture() }] };
+  const open = () => createTransactionalOutbox({ initial: structuredClone(disk), persist: data => { disk = structuredClone(data); },
+    deliver: (payload, opts) => __testables.deliverNotification({ ...payload, cardOpts: { ...payload.cardOpts, ...opts } },
+      async (title, content, template, file, retries, options) => {
+        if (++attempts === 1) throw Error('mock 503');
+        cards.push(JSON.parse(buildCardJson(title, content, template, options)));
+        return 'mock-receipt';
+      }) });
+  const worker = store => createFrontendRenderMonitor({ store, client, urls: [], optionalUrls: [target] });
+  const store = open(), first = worker(store);
+  await first.poll([target]); status = 'LIVE';
+  await first.poll([target]); await first.poll([target]);
+  await store.drain();
+  assert.equal(attempts, 1);
+  assert.equal(store.state._notificationOutbox.length, 1);
+  const recovered = open();
+  await worker(recovered).poll([target]);
+  await recovered.drain(Date.now() + 60000);
+  await recovered.drain(Date.now() + 61000);
+  assert.equal(cards.length, 1);
+  assert.equal(recovered.state._notificationOutbox.length, 0);
+  const body = JSON.stringify(cards[0].body);
+  assert.match(body, /修改 1[\s\S]*即将开始 → 进行中/);
+  assert.equal(body.match(/Sky Rewards/g).length, 1);
+  assert.match(body, /competition\/SKYAI/);
+  assert.doesNotMatch(body, /查看详情|\*\*/);
 });

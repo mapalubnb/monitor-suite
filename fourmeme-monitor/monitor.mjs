@@ -141,30 +141,10 @@ const CONFIG = {
   // Four.meme
   apiBase: "https://four.meme/meme-api",
   siteUrl: "https://four.meme",
-  monitorUrls: [
-    "https://four.meme/en/4stock",
-    "https://four.meme/zh-TW/4stock",
-    "https://four.meme/en/create-token",
-    "https://four.meme/en/advanced",
-    "https://four.meme/zh-TW/create-token",
-    "https://four.meme/zh-TW/advanced",
-    "https://four.meme/zh-TW/agentic",
-    "https://four.meme/zh-TW/contract",
-    "https://four.meme/zh-TW/contract/collection",
-    "https://four.meme/zh-TW/contract/create",
-    "https://four.meme/zh-TW/contract/profile",
-    "https://four.meme/zh-TW/announcement",
-    "https://four.meme/en/contract",
-    "https://four.meme/en/contract/collection",
-    "https://four.meme/en/contract/create",
-    "https://four.meme/en/contract/profile",
-    "https://four.meme/zh-TW/bridge",
-    "https://four.meme/en/bridge",
-  ],
-  frontendDiscoverySeedUrls: [
-    "https://four.meme/en",
-    "https://four.meme/zh-TW",
-  ],
+  monitorUrls: ['en', 'zh-TW'].flatMap(locale =>
+    ['', '4stock', 'create-token', 'advanced', 'ranking', 'agentic', 'contract',
+      'contract/collection', 'contract/create', 'contract/profile', 'announcement', 'campaign', 'bridge']
+      .map(path => 'https://four.meme/' + locale + (path ? '/' + path : ''))),
   networkCode: "BSC",
 
   // GitHub 仓库监控
@@ -205,10 +185,6 @@ const CONFIG = {
     initialMs: 30_000,
     maxMs: 300_000,
     decayFactor: 0.5,  // 成功后退避时间 ×0.5
-  },
-  frontendAssetJitter: {
-    maxFiles: 2,        // 少量 chunk 单独消失/恢复通常是 CDN/SSR 抖动
-    quickConfirmDelayMs: 2_500, // 同轮快速复抓确认，避免真实变更等到下一轮
   },
   frontendDiscovery: {
     enabled: true,
@@ -830,10 +806,6 @@ const snapshotWriteMetrics = { writes: 0, actorWrites: 0, lastDurationMs: 0, tot
 
 const REMOVED_FRONTEND_URLS = new Set([
   "https://four.meme",
-  "https://four.meme/en",
-  "https://four.meme/zh-TW",
-  "https://four.meme/en/ranking",
-  "https://four.meme/zh-TW/ranking",
   "https://four.meme/zh-TW/create-token?entry=X-mode",
   "https://four.meme/zh-TW/ja",
   "https://four.meme/zh-TW/vi",
@@ -896,7 +868,8 @@ function pruneFrontendSnapshot(data) {
 
   for (const [key, page] of Object.entries(data.frontendPages)) {
     const canonical = page?.originalUrl ? canonicalFrontendUrl(page.originalUrl) : "";
-    if (!canonical || REMOVED_FRONTEND_URLS.has(canonical) || !isDiscoverableFrontendUrl(canonical)) {
+    const configured = CONFIG.monitorUrls.includes(canonical) && isConfiguredFrontendUrl(canonical);
+    if (!canonical || (!configured && !isDiscoverableFrontendUrl(canonical))) {
       delete data.frontendPages[key];
       if (data._frontendFailCounts) delete data._frontendFailCounts[key];
       changed = true;
@@ -2070,7 +2043,7 @@ function getFrontendMonitorUrls() {
     .map(([url, item]) => canonicalFrontendUrl(item.url || url))
     .filter(url => !configuredSet.has(url))
     .filter(isDiscoverableFrontendUrl);
-  return [...new Set([...configured, ...approved, ...discovered])];
+  return [...new Set([...configured, ...approved, ...discovered])].filter(url => getFrontendRouteDecision(url) !== "ignored");
 }
 
 function getFrontendRouteDecision(url) {
@@ -2104,7 +2077,7 @@ function isConfiguredFrontendUrl(url) {
 
 function isDiscoverableFrontendUrl(url) {
   const canonical = canonicalFrontendUrl(url);
-  if (!canonical || REMOVED_FRONTEND_URLS.has(canonical)) return false;
+  if (!isConfiguredFrontendUrl(canonical)) return false;
   const route = normalizeRouteString(canonical).split("?")[0].replace(/\/+$/, "") || "/";
   if (isInfrastructureRoute(route)) return false;
   if (!isTrackableRouteString(route)) return false;
@@ -2404,14 +2377,6 @@ function isReadableFrontendSignalString(value) {
   return /[\u4e00-\u9fff]/.test(s) || /[A-Za-z][A-Za-z\s'’&/.-]{2,}/.test(s);
 }
 
-function isBusinessConfigDiff(cd) {
-  if (!cd || !CONFIG_BUSINESS_KEYS.has(cd.field)) return false;
-  if (!isConcreteConfigValue(cd.oldVal) && cd.oldVal !== "(无)" && cd.oldVal !== "(新增)") return false;
-  if (!isConcreteConfigValue(cd.newVal)) return false;
-  if (String(cd.oldVal).includes("`") || String(cd.newVal).includes("`")) return false;
-  return true;
-}
-
 function frontendDisplaySnippet(value, max = 120) {
   return String(value || "").replace(/\s+/g, " ").trim();
 }
@@ -2439,49 +2404,32 @@ const CONFIG_BUSINESS_KEYS = new Set([
 
 const CONFIG_NOISE_KEYS = /^([a-z]|[A-Z]{1,2}|prototype|constructor|Component|Fragment|Profiler|StrictMode|children|className|ref|displayName|props|isPureReactComponent|enqueue\w+|default|mounted|isMounted)$/;
 
+// Compare all concrete values of each field, including fields added or
+// removed in isolation. Do not pair unrelated minified snippets by position.
 function extractConfigDiffs(removedStrings, addedStrings) {
-  const configDiffs = [];
-  const configRe = /(\w+)\s*:\s*(\{[^}]+\}|![01]|"[^"]*"|'[^']*'|[\w.]+)/g;
-
-  function parseConfigTokens(str) {
-    const map = new Map();
-    let m;
-    const re = new RegExp(configRe.source, "g");
-    while ((m = re.exec(str)) !== null) {
-      const key = m[1];
-      if (CONFIG_NOISE_KEYS.test(key)) continue;
-      if (!CONFIG_BUSINESS_KEYS.has(key) && key.length < 4) continue;
-      map.set(key, m[2]);
+  const collect = strings => {
+    const fields = new Map();
+    for (const str of strings) {
+      for (const [, key, value] of str.matchAll(/["']?(\w+)["']?\s*:\s*(\{[^{}]+\}|![01]|"[^"]*"|'[^']*'|-?[\w.]+)/g)) {
+        if (!CONFIG_BUSINESS_KEYS.has(key) || CONFIG_NOISE_KEYS.test(key) || !isConcreteConfigValue(value)) continue;
+        if (!fields.has(key)) fields.set(key, new Set());
+        fields.get(key).add(value);
+      }
     }
-    return map;
-  }
-
-  for (const removed of removedStrings) {
-    const oldTokens = parseConfigTokens(removed);
-    if (oldTokens.size === 0) continue;
-    for (const added of addedStrings) {
-      const newTokens = parseConfigTokens(added);
-      if (newTokens.size === 0) continue;
-      const commonKeys = [...oldTokens.keys()].filter(k => newTokens.has(k));
-      if (commonKeys.length === 0) continue;
-      for (const key of commonKeys) {
-        const oldVal = oldTokens.get(key);
-        const newVal = newTokens.get(key);
-        if (oldVal !== newVal) {
-          const item = { field: key, oldVal, newVal };
-          if (isBusinessConfigDiff(item)) configDiffs.push(item);
-        }
-      }
-      for (const [key, val] of newTokens) {
-        if (!oldTokens.has(key) && CONFIG_BUSINESS_KEYS.has(key)) {
-          const item = { field: key, oldVal: "(新增)", newVal: val };
-          if (isBusinessConfigDiff(item)) configDiffs.push(item);
-        }
-      }
-      if (configDiffs.length > 0) break;
+    return fields;
+  };
+  const before = collect(removedStrings), after = collect(addedStrings), changes = [];
+  for (const field of new Set([...before.keys(), ...after.keys()])) {
+    const removed = [...(before.get(field) || [])].filter(v => !after.get(field)?.has(v));
+    const added = [...(after.get(field) || [])].filter(v => !before.get(field)?.has(v));
+    if (removed.length === 1 && added.length === 1) {
+      changes.push({ field, oldVal: removed[0], newVal: added[0] });
+    } else {
+      for (const oldVal of removed) changes.push({ field, oldVal, newVal: "(移除)" });
+      for (const newVal of added) changes.push({ field, oldVal: "(新增)", newVal });
     }
   }
-  return configDiffs;
+  return changes;
 }
 
 const CRITICAL_FRONTEND_STRING_PATTERNS = [
@@ -2502,24 +2450,26 @@ function isCriticalFrontendString(s) {
 
 function prioritizeFrontendStrings(strings, limit = 240) {
   const unique = [...new Set(strings || [])];
-  const readable = unique.filter(s => isCriticalFrontendString(s) || isReadableFrontendSignalString(s));
-  const rest = unique.filter(s => !isCriticalFrontendString(s) && !isReadableFrontendSignalString(s));
+  const readable = [], rest = [];
+  for (const s of unique) {
+    (isCriticalFrontendString(s) || isAssetCopy(s) || /\b\w+["']?\s*:/.test(s) && extractConfigDiffs([], [s]).length
+      ? readable : rest).push(s);
+  }
   return [...readable.sort(), ...rest.sort().slice(0, Math.max(0, limit - readable.length))];
 }
 
 /**
  * 从 JS/CSS 文件内容中提取有意义的字符串（用于内容级 diff）
- * - JS: 提取 >= 6 字符的字符串字面量（过滤纯 hex/数字/代码噪音）
+ * - JS: 保留短标签、业务配置与可读文案
  * - CSS: 提取自定义属性名 + 长选择器
  */
 function extractStrings(content, ext) {
   const strings = new Set();
   if (ext === "js") {
-    // 提取双引号和单引号字符串 >= 6 字符
     const re = /(?:"((?:[^"\\]|\\.){2,})")|(?:'((?:[^'\\]|\\.){2,})')/g;
     let m;
     while ((m = re.exec(content)) !== null) {
-      const s = (m[1] || m[2] || "").trim();
+      const s = (m[1] || m[2] || "").replace(/\\u([\da-f]{4})|\\x([\da-f]{2})/gi, (_, u, x) => String.fromCharCode(parseInt(u || x, 16))).trim();
       if (!s) continue;
       // 过滤纯 hex hash、纯数字、base64-like、sourcemap、webpack 内部路径
       if (/^[a-f0-9]{20,}$/i.test(s)) continue;
@@ -2527,8 +2477,12 @@ function extractStrings(content, ext) {
       if (/^data:/.test(s)) continue;
       if (/\.map$/.test(s)) continue;
       if (/^webpack/.test(s)) continue;
-      if (s.length < 6 && !isReadableFrontendSignalString(s) && !isCriticalFrontendString(s)) continue;
+      if (s.length < 6 && !isAssetCopy(s) && !isCriticalFrontendString(s)) continue;
       strings.add(s);
+    }
+    // Concrete inline literals are otherwise lost by the quoted-string scanner.
+    for (const [, key, value] of content.matchAll(/(?:^|[,{])\s*["']?(\w+)["']?\s*:\s*(![01]|true|false|-?\d+(?:\.\d+)?|["']0x[\da-f]{40}["'])(?=\s*[,}])/gi)) {
+      if (CONFIG_BUSINESS_KEYS.has(key)) strings.add(key + ':' + value);
     }
     const criticalKeyRe = /\b(?:enableTax|taxEnabled|taxFee|taxFeeSell|feeBurn|buyFee|sellFee|feeRate|feeBps|tradeFee|commission|create-token)\b/g;
     while ((m = criticalKeyRe.exec(content)) !== null) strings.add(m[0]);
@@ -4811,7 +4765,8 @@ function sameStaticAssetResource(cachedUrl, currentUrl) {
   try {
     const cached = new URL(cachedUrl);
     const current = new URL(currentUrl);
-    return cached.origin === current.origin && cached.pathname === current.pathname;
+    for (const url of [cached, current]) url.searchParams.delete("dpl");
+    return cached.origin === current.origin && cached.pathname === current.pathname && cached.search === current.search;
   } catch {
     return false;
   }
@@ -5095,62 +5050,14 @@ async function fetchAllFrontendData(oldPages = {}, urls = getFrontendMonitorUrls
   return { pages, failedUrls, failedDetails };
 }
 
-async function fetchFrontendDiscoverySeedPages(urls = []) {
-  frontendStage('discovery-seeds');
-  const pages = {};
-  if (!urls.length) return pages;
-  const limit = readPositiveIntEnv("FOURMEME_FRONTEND_DISCOVERY_SEED_CONCURRENCY", 2);
-  const tasks = urls.map((url, i) => async () => {
-    if (i < limit) await sleep(i * 250);
-    const startedAt = Date.now();
-    try {
-      const res = await fetchSafe(url, { headers: browserHeaders() });
-      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-      const html = await res.text();
-      if (html.length < 1000) throw new Error(`响应过短（${html.length} 字节），可能被拦截`);
-      const features = extractPageFeatures(html, url);
-      validateFrontendPageFeatures(url, html, features);
-      const routeSignals = extractRouteSignals(features.html, null, features.nextData);
-      features.pageRoutes = routeSignals.routes;
-      features.apiEndpoints = routeSignals.endpoints;
-      features.routes = routeSignals.combined;
-      features.fetchMeta = { status: res.status, durationMs: Date.now() - startedAt, discoverySeed: true };
-      delete features.html;
-      delete features.assetUrlMap;
-      return { key: urlToKey(url), data: { ...features, originalUrl: url } };
-    } catch (err) {
-      logFrontendInfoRateLimited(
-        `discovery-seed-fail:${canonicalFrontendUrl(url)}`,
-        `[前端] 发现入口抓取失败：${urlLabel(url)} ${err.message}`
-      );
-      return { key: urlToKey(url), data: null };
-    }
-  });
-  const results = await runLimited(tasks, limit);
-  for (const r of results) {
-    if (r.status === "fulfilled" && r.value.data) {
-      pages[r.value.key] = r.value.data;
-    }
-  }
-  return pages;
-}
-
 async function fetchFrontendDataWithDiscovery(oldPages = {}) {
   frontendStage('pages');
   const assetCache = new Map();
   const baseUrls = getFrontendMonitorUrls();
-  const baseUrlSet = new Set(baseUrls.map(canonicalFrontendUrl));
-  const seedUrls = (CONFIG.frontendDiscoverySeedUrls || [])
-    .map(canonicalFrontendUrl)
-    .filter(url => url && !baseUrlSet.has(url));
   const result = await fetchAllFrontendData(oldPages, baseUrls, assetCache);
-  const discoveryPages = {
-    ...result.pages,
-    ...(await fetchFrontendDiscoverySeedPages(seedUrls)),
-  };
+  const discoveryPages = { ...result.pages };
   const knownUrls = new Set([
     ...baseUrls,
-    ...seedUrls,
     ...Object.values(discoveryPages).map(p => p.originalUrl),
   ].map(canonicalFrontendUrl));
   const pendingRoutePages = [];
@@ -5344,7 +5251,7 @@ function diffFrontendAssets(oldAssets, newAssets) {
 }
 
 function diffTextContent(oldText, newText) {
-  if (!oldText || !newText) return null;
+  if (oldText == null || newText == null) return null;
   if (oldText === newText) return null;
   const split = (text) => {
     const segments = text.split(/(?<=[.!?。！？])\s+/).map(s => s.trim()).filter(s => s.length > 0);
@@ -5354,19 +5261,24 @@ function diffTextContent(oldText, newText) {
   const oldParts = split(oldText);
   const newParts = split(newText);
   const maxParts = readPositiveIntEnv("FOURMEME_TEXT_DIFF_MAX_PARTS", 100);
+  // Count duplicates too. For long pages skip quadratic similarity matching,
+  // never replace the changed copy with just the two paragraph counts.
+  const extra = (parts, other) => {
+    const counts = new Map();
+    for (const part of other) counts.set(part, (counts.get(part) || 0) + 1);
+    return parts.filter(part => {
+      const n = counts.get(part) || 0;
+      if (!n) return true;
+      counts.set(part, n - 1);
+      return false;
+    });
+  };
+  const rawAdded = extra(newParts, oldParts), rawRemoved = extra(oldParts, newParts);
+  if (!rawAdded.length && !rawRemoved.length) return { changes: [], reordered: true };
   if (oldParts.length > maxParts || newParts.length > maxParts) {
-    return {
-      changes: [
-        { type: "modified", oldText: `文案段落 ${oldParts.length} 段`, newText: `文案段落 ${newParts.length} 段，已超过详细 diff 上限` },
-      ],
-      reordered: false,
-    };
+    return { changes: [...rawAdded.map(text => ({ type: "added", text })),
+      ...rawRemoved.map(text => ({ type: "removed", text }))], reordered: false };
   }
-  const oldSet = new Set(oldParts);
-  const newSet = new Set(newParts);
-  const rawAdded = newParts.filter(s => !oldSet.has(s));
-  const rawRemoved = oldParts.filter(s => !newSet.has(s));
-  if (rawAdded.length === 0 && rawRemoved.length === 0) return { changes: [], reordered: true };
   const changes = [];
   const matchedAdded = new Set();
   const matchedRemoved = new Set();
@@ -5429,31 +5341,6 @@ function formatFrontendTextChanges(changes = []) {
   return lines.join("\n");
 }
 
-function frontendRoutePath(url) {
-  try {
-    return new URL(url, CONFIG.siteUrl).pathname.replace(/\/+$/, "") || "/";
-  } catch {
-    return "";
-  }
-}
-
-function isTaxOrCreateScopedAssetString(value) {
-  const s = String(value || "").trim();
-  return /^tax\.[A-Za-z][A-Za-z0-9 &'()\/.+-]{0,90}$/.test(s)
-    || /^(?:Enable Tax|Token Tax(?:es)?|Tax Rate|Tax Token Info|Tax Allocation & Basic Info)$/i.test(s)
-    || /^(?:enableTax|taxEnabled|taxFee|taxFeeSell|feeBurn|buyFee|sellFee|feeRateSell|feeRate|feeBps|tradeFee|commission)$/.test(s)
-    || /\bcreate-token\b/i.test(s);
-}
-
-function isTaxOrCreateScopedConfigField(field) {
-  return /^(?:fee|feeRate|feeBps|buyFee|sellFee|tradeFee|commission|tax|enableTax|taxEnabled|taxFee|taxFeeSell|feeBurn|buyTax|sellTax)$/i.test(String(field || ""));
-}
-
-function isTaxOrCreateScopedRoute(url) {
-  const path = frontendRoutePath(url);
-  return /^\/(?:en|zh-TW)\/(?:create-token|advanced)$/i.test(path);
-}
-
 function frontendAssetStats(assetDiff) {
   const parts = [];
   if (assetDiff?.unchanged) parts.push(`不变 ${assetDiff.unchanged}`);
@@ -5464,81 +5351,60 @@ function frontendAssetStats(assetDiff) {
   return parts.join(" | ") || "无资源变化";
 }
 
-function analyzeFrontendAssetDiff(assetDiff, oldAssets = {}, newAssets = {}, pageUrl = "") {
-  const summary = {
-    stats: frontendAssetStats(assetDiff),
-    configDiffs: [],
-    noisyStringChanges: 0,
-    fileOnlyChanges: (assetDiff?.added?.length || 0) + (assetDiff?.removed?.length || 0),
+const frontendPriority = /(?:\b(?:tax|fees?|agent|vault|mint|burn|launch|airdrop|mining|staking|rewards?|pool|treasury|liquidity|claim|presale|referral|wallet|buyback|swap)\b|稅|税|費率|费率|金庫|金库|挖礦|挖矿|回購|回购|空投|獎勵|奖励|流動性|流动性)/i;
+function isAssetCopy(s) {
+  return !isCodeLikeFrontendSignalSnippet(s) && !isNoiseString(s)
+    && (isReadableFrontendSignalString(s) || /^[A-Z][a-zA-Z0-9]{2,30}$/.test(s)
+      || /^0x[a-f0-9]{40}$/i.test(s) || (isCriticalFrontendString(s) || frontendPriority.test(s)) && /^[\w. -]+$/.test(s));
+}
+
+function analyzeFrontendAssetDiff(assetDiff, oldAssets = {}, newAssets = {}) {
+  // Compare the union across chunks. Moving text between bundles is not an edit.
+  const inventory = assets => {
+    const set = new Set();
+    for (const [file, asset] of Object.entries(assets)) {
+      if (!/\.css(?:\?|$)/i.test(file)) for (const s of asset?.strings || []) set.add(s);
+    }
+    return set;
   };
-  const suppressTaxScopedAssetStrings = pageUrl && !isTaxOrCreateScopedRoute(pageUrl);
-
-  for (const m of assetDiff?.matched || []) {
-    const added = m.addedStrings || [];
-    const removed = m.removedStrings || [];
-    const configDiffs = extractConfigDiffs(removed, added).filter(isBusinessConfigDiff);
-    for (const cd of configDiffs) {
-      if (suppressTaxScopedAssetStrings && isTaxOrCreateScopedConfigField(cd.field)) {
-        summary.noisyStringChanges++;
-        continue;
-      }
-      summary.configDiffs.push({ ...cd, file: m.newFile || m.oldFile });
-    }
-    for (const s of added) {
-      if (suppressTaxScopedAssetStrings && isTaxOrCreateScopedAssetString(s)) {
-        summary.noisyStringChanges++;
-        continue;
-      }
-      summary.noisyStringChanges++;
-    }
-    for (const s of removed) {
-      if (suppressTaxScopedAssetStrings && isTaxOrCreateScopedAssetString(s)) {
-        summary.noisyStringChanges++;
-        continue;
-      }
-      summary.noisyStringChanges++;
-    }
-  }
-
-  if (assetDiff?.added?.length || assetDiff?.removed?.length) {
-    const oldGlobalStrings = new Set();
-    const newGlobalStrings = new Set();
-    for (const data of Object.values(oldAssets || {})) for (const s of data?.strings || []) oldGlobalStrings.add(s);
-    for (const data of Object.values(newAssets || {})) for (const s of data?.strings || []) newGlobalStrings.add(s);
-    for (const s of [...newGlobalStrings].filter(v => !oldGlobalStrings.has(v))) {
-      if (suppressTaxScopedAssetStrings && isTaxOrCreateScopedAssetString(s)) continue;
-      summary.noisyStringChanges++;
-    }
-    for (const s of [...oldGlobalStrings].filter(v => !newGlobalStrings.has(v))) {
-      if (suppressTaxScopedAssetStrings && isTaxOrCreateScopedAssetString(s)) continue;
-      summary.noisyStringChanges++;
-    }
-  }
-
-  return summary;
+  const before = inventory(oldAssets), after = inventory(newAssets);
+  const added = [...after].filter(s => !before.has(s)), removed = [...before].filter(s => !after.has(s));
+  const copy = list => [...new Set(list.filter(isAssetCopy).map(s => frontendDisplaySnippet(s)))]
+    .sort((a, b) => Number(frontendPriority.test(b)) - Number(frontendPriority.test(a)) || a.localeCompare(b));
+  const changedHashes = pattern => {
+    const hashes = assets => new Set(Object.entries(assets).filter(([file]) => pattern.test(file))
+      .map(([, data]) => data.contentHash).filter(Boolean));
+    const old = hashes(oldAssets), next = hashes(newAssets);
+    return { added: [...next].filter(hash => !old.has(hash)).sort(),
+      removed: [...old].filter(hash => !next.has(hash)).sort() };
+  };
+  const styles = changedHashes(/\.css(?:\?|$)/i);
+  const scripts = changedHashes(/\.js(?:\?|$)/i);
+  return { stats: frontendAssetStats(assetDiff), styles, scripts, configDiffs: extractConfigDiffs(removed, added),
+    added: copy(added), removed: copy(removed) };
 }
 
-function hasMeaningfulFrontendAssetChange(assetSummary) {
-  if (!assetSummary) return false;
-  return assetSummary.configDiffs.length > 0;
+function hasMeaningfulFrontendAssetChange(summary) {
+  return !!(summary?.configDiffs.length || summary?.added?.length || summary?.removed?.length
+    || [summary?.styles, summary?.scripts].some(delta => delta?.added.length || delta?.removed.length));
 }
 
-function formatFrontendAssetBrief(assetSummary) {
-  if (!assetSummary) return "";
-  const lines = [`**资源变化：** ${assetSummary.stats}`];
-
-  if (assetSummary.configDiffs.length > 0) {
-    lines.push("");
-    lines.push("**功能/配置变化：**");
-    for (const cd of assetSummary.configDiffs.slice(0, 12)) {
-      lines.push(formatValueChangeLine(cd.field, cd.oldVal, cd.newVal, 80));
-    }
-    if (assetSummary.configDiffs.length > 12) lines.push(`- 还有 ${assetSummary.configDiffs.length - 12} 项配置变化，见 diff 附件`);
+function formatFrontendAssetBrief(summary) {
+  if (!hasMeaningfulFrontendAssetChange(summary)) return "";
+  const lines = ["### 🧩 前端资源 · 待页面核验"];
+  for (const [label, delta] of [['样式表', summary.styles], ['脚本', summary.scripts]]) {
+    if (delta?.added.length || delta?.removed.length) lines.push(label + '内容 · 新增 ' + delta.added.length + ' / 移除 ' + delta.removed.length);
   }
-
-  if (assetSummary.noisyStringChanges > 0 || assetSummary.fileOnlyChanges > 0) {
-    lines.push("");
-    lines.push(`构建产物变化已收敛：压缩/框架噪音 ${assetSummary.noisyStringChanges} 处，文件增删 ${assetSummary.fileOnlyChanges} 个。`);
+  if (summary.configDiffs.length) {
+    lines.push(cardStatus('changed', '配置 ' + summary.configDiffs.length));
+    for (const cd of summary.configDiffs) lines.push(formatValueChangeLine(cd.field, cd.oldVal, cd.newVal, 80));
+  }
+  for (const [key, label] of [['added', '新增'], ['removed', '移除']]) {
+    const list = summary[key] || [];
+    if (!list.length) continue;
+    lines.push(cardStatus(key, label + ' ' + list.length));
+    for (const s of list.slice(0, 10)) lines.push('- ' + diffSnippet(s).replace(/\[/g, '［').replace(/\]/g, '］').replace(/\*\*/g, '＊＊'));
+    if (list.length > 10) lines.push('另有 ' + (list.length - 10) + ' 项，见完整差异附件');
   }
   return lines.join("\n");
 }
@@ -5561,105 +5427,11 @@ function frontendNotificationTitle(label, { textDiff = null, i18nChanged = false
   return `前端变更：${label}`;
 }
 
-function assetDiffSignature(assetDiff) {
-  if (!assetDiff) return "";
-  const normalize = (list) => [...(list || [])].sort();
-  const matched = (assetDiff.matched || [])
-    .map(m => `${m.oldFile || ""}->${m.newFile || ""}`)
-    .sort();
-  return JSON.stringify({
-    added: normalize(assetDiff.added),
-    removed: normalize(assetDiff.removed),
-    matched,
-  });
-}
-
-function isSmallAssetListOnlyDiff(assetDiff) {
-  if (!assetDiff) return false;
-  const matchedCount = (assetDiff.matched || []).length;
-  const addedCount = (assetDiff.added || []).length;
-  const removedCount = (assetDiff.removed || []).length;
-  const touchedCount = addedCount + removedCount;
-  return matchedCount === 0
-    && touchedCount > 0
-    && touchedCount <= CONFIG.frontendAssetJitter.maxFiles;
-}
-
-function computeFrontendAssetDiff(oldData, newData) {
-  const hasOldContents = oldData?.assetContents && Object.keys(oldData.assetContents).length > 0;
-  const hasNewContents = newData?.assetContents && Object.keys(newData.assetContents).length > 0;
-  if (hasOldContents && hasNewContents) {
-    return diffFrontendAssets(oldData.assetContents, newData.assetContents);
-  }
-  const oldSet = new Set(oldData?.assetFiles || []);
-  const newSet = new Set(newData?.assetFiles || []);
-  return {
-    matched: [],
-    added: [...newSet].filter(f => !oldSet.has(f)),
-    removed: [...oldSet].filter(f => !newSet.has(f)),
-    unchanged: 0,
-    renamed: 0,
-  };
-}
-
-async function maybeSuppressTransientAssetJitter(label, oldData, newData, assetDiff, hasNonAssetChange) {
-  if (!isSmallAssetListOnlyDiff(assetDiff) || hasNonAssetChange) return { suppress: false };
-
-  const fileSummary = [
-    (assetDiff.added || []).length ? `新增 ${(assetDiff.added || []).length}` : "",
-    (assetDiff.removed || []).length ? `移除 ${(assetDiff.removed || []).length}` : "",
-  ].filter(Boolean).join("、");
-  log(`[前端] ${label} 疑似资源列表抖动（${fileSummary}），${CONFIG.frontendAssetJitter.quickConfirmDelayMs}ms 后快速复抓确认`);
-
-  await sleep(CONFIG.frontendAssetJitter.quickConfirmDelayMs);
-  const { data: fresh } = await fetchFrontendData(newData.originalUrl, oldData);
-  if (!fresh) {
-    log(`[前端] ${label} 快速复抓失败，为避免漏报仍推送本轮资源变更`);
-    return { suppress: false };
-  }
-
-  if (oldData.assetHash && fresh.assetHash === oldData.assetHash) {
-    log(`[前端] ${label} 资源列表快速复抓已恢复，判定为 CDN/SSR 短暂抖动，静默忽略`);
-    return { suppress: true };
-  }
-
-  const freshDiff = computeFrontendAssetDiff(oldData, fresh);
-  const sameSignature = assetDiffSignature(freshDiff) === assetDiffSignature(assetDiff);
-  log(`[前端] ${label} 快速复抓后仍存在资源变化${sameSignature ? "（签名一致）" : "（签名变化）"}，立即推送`);
-  return { suppress: false };
-}
-
-function hasFrontendAssetChanges(assetDiff) {
-  return Boolean(assetDiff)
-    && ((assetDiff.matched || []).length > 0
-      || (assetDiff.added || []).length > 0
-      || (assetDiff.removed || []).length > 0);
-}
-
-function frontendAssetChangeSignature(assetDiff, oldAssets, newAssets) {
-  if (!hasFrontendAssetChanges(assetDiff)) return "";
-  const contentHash = (assets, file) => assets?.[file]?.contentHash || "";
-  const matched = (assetDiff.matched || [])
-    .map(m => ({
-      oldFile: m.oldFile || "",
-      newFile: m.newFile || "",
-      oldHash: contentHash(oldAssets, m.oldFile),
-      newHash: contentHash(newAssets, m.newFile),
-      removedStrings: [...(m.removedStrings || [])].sort(),
-      addedStrings: [...(m.addedStrings || [])].sort(),
-    }))
-    .sort((a, b) => `${a.oldFile}->${a.newFile}`.localeCompare(`${b.oldFile}->${b.newFile}`));
-  return md5(JSON.stringify({
-    matched,
-    added: [...(assetDiff.added || [])].sort(),
-    removed: [...(assetDiff.removed || [])].sort(),
-  }));
-}
-
 function frontendSemanticChangeSignature({ assetSummary = null, businessSignalDiff = null, i18nChanges = null, textDiff = null, routeDiff = null } = {}) {
   const payload = {};
   if (assetSummary && hasMeaningfulFrontendAssetChange(assetSummary)) {
     payload.asset = {
+      added: assetSummary.added, removed: assetSummary.removed, styles: assetSummary.styles, scripts: assetSummary.scripts,
       configDiffs: assetSummary.configDiffs.map(({ field, oldVal, newVal }) => ({ field, oldVal, newVal })).sort((a, b) => a.field.localeCompare(b.field)),
     };
   }
@@ -5723,27 +5495,18 @@ function buildMergedFrontendAssetNotification(group) {
     ? `前端变更（影响 ${pageCount} 页）`
     : `前端变更：${pages[0]?.label || "未知页面"}`;
   const lines = [];
-  if (pageCount > 1) {
-    lines.push(`**📄 影响页面：${pageCount} 个**`);
-    for (const p of pages) lines.push(`- ${p.url ? pageLink(p.url, p.label) : diffSnippet(p.label)}`);
-    lines.push("");
-  } else if (pages[0]) {
-    lines.push(`**📄 ${pages[0].label}**`);
-    lines.push("");
+  const sections = new Map();
+  for (const item of group.items) {
+    if (!item.pageContent) continue;
+    if (!sections.has(item.pageContent)) sections.set(item.pageContent, []);
+    sections.get(item.pageContent).push(item.pageLabel || urlLabel(item.url));
+  }
+  for (const [body, labels] of sections) {
+    if (sections.size > 1) lines.push('### 📍 ' + labels.map(s => diffSnippet(s)).join(' · '));
+    lines.push(body);
   }
   if (group.assetContent) lines.push(group.assetContent);
-
-  const pageSpecific = group.items.filter(n => n.pageContent);
-  if (pageSpecific.length > 0) {
-    lines.push("");
-    lines.push("---");
-    lines.push("**📌 页面级附加变更：**");
-    for (const n of pageSpecific) {
-      lines.push("");
-      lines.push(`**${n.pageLabel || urlLabel(n.url)}**`);
-      lines.push(n.pageContent);
-    }
-  }
+  if (pageCount > 1) lines.push('📍 ' + pages.map(p => p.url ? pageLink(p.url, p.label) : diffSnippet(p.label)).join(' · '));
 
   return {
     title,
@@ -5752,7 +5515,8 @@ function buildMergedFrontendAssetNotification(group) {
     pageLabel: pageCount === 1 ? pages[0].label : undefined,
     fullDiff: group.fullDiffs.filter(Boolean).join("\n\n"),
     url: pages[0]?.url || CONFIG.siteUrl,
-    dedupeKey: group.signature ? `frontend:asset:${group.signature}` : undefined,
+    dedupeKey: group.signature ? `frontend:asset:${group.signature}:${md5(JSON.stringify(pages.map(p => p.url).sort()))}` : undefined,
+    skipAi: true,
   };
 }
 
@@ -5936,7 +5700,7 @@ function updateFrontendFetchHealth(state, failedDetails, pages, now = Date.now()
 
 /**
  * 构建完整 diff 详情文本（用于文件附件）
- * 资产内容只展示结构化配置和汇总，页面文案/i18n/路由仍完整展示。
+ * 保留资源的可读差异、配置和文件信息，过滤框架代码。
  */
 function hasMeaningfulFrontendDiffBody(diffText) {
   if (!diffText) return false;
@@ -5967,31 +5731,12 @@ function buildFullDiffText(label, assetDiff, textDiff, routeDiff, businessSignal
   if (assetDiff) {
     lines.push("");
     lines.push("[ 资源文件变更 ]");
-    const stats = [];
-    if (assetDiff.unchanged) stats.push(`不变 ${assetDiff.unchanged}`);
-    if (assetDiff.renamed) stats.push(`重命名 ${assetDiff.renamed}`);
-    if (assetDiff.matched?.length) stats.push(`修改 ${assetDiff.matched.length}`);
-    if (assetDiff.added?.length) stats.push(`新增 ${assetDiff.added.length}`);
-    if (assetDiff.removed?.length) stats.push(`移除 ${assetDiff.removed.length}`);
-    lines.push(`  统计: ${stats.join(" | ")}`);
-
-    // 修改文件：只输出结构化配置，压缩代码字符串统一收敛为统计。
-    if (assetDiff.matched?.length > 0) {
-      lines.push("");
-      lines.push("--- 修改文件详情 ---");
-      for (const m of assetDiff.matched) {
-        const totalChanges = (m.addedStrings?.length || 0) + (m.removedStrings?.length || 0);
-        if (totalChanges === 0) continue;
-        const fname = m.oldFile === m.newFile ? m.newFile : `${m.oldFile} → ${m.newFile}`;
-        const configDiffs = extractConfigDiffs(m.removedStrings || [], m.addedStrings || [])
-          .filter(cd => !(pageUrl && !isTaxOrCreateScopedRoute(pageUrl) && isTaxOrCreateScopedConfigField(cd.field)));
-        lines.push("");
-        lines.push(`  [${fname}] (${totalChanges} 处资源字符串差异，已收敛为构建产物变化)`);
-        for (const cd of configDiffs) {
-          lines.push(`    * ${cd.field}: ${frontendDisplaySnippet(cd.oldVal, 80)} -> ${frontendDisplaySnippet(cd.newVal, 80)}`);
-        }
-      }
-    }
+    const summary = options.assetSummary || analyzeFrontendAssetDiff(assetDiff, oldAssets, newAssets);
+    lines.push("  " + summary.stats);
+    for (const { field, oldVal, newVal } of summary.configDiffs) lines.push("  * " + field + ": " + oldVal + " → " + newVal);
+    for (const s of summary.added) lines.push("  + " + s);
+    for (const s of summary.removed) lines.push("  - " + s);
+    for (const m of assetDiff.matched || []) lines.push("  文件 " + m.oldFile + " → " + m.newFile);
 
     // 新增文件：只列文件名和字符串数量，不展开压缩内容。
     if (assetDiff.added?.length > 0) {
@@ -9460,7 +9205,7 @@ async function runFrontendCheck() {
   }
 
   // Cooldown skips are visible, but are not counted as failed network requests.
-  const failCountChanged = failedUrls.length > 0 || Object.keys(snapshot._frontendFailCounts).length > 0
+  const failCountChanged = failedUrls.length > 0 || Object.keys(newPages).some(key => snapshot._frontendFailCounts[key])
     || Object.keys(snapshot._frontendFetchIncidents || {}).length > 0;
   updateFrontendFetchHealth(snapshot, failedDetails, newPages);
   for (const detail of failedDetails) {
@@ -9606,8 +9351,8 @@ async function runFrontendCheck() {
     const contentParts = [];
     const assetContentParts = [];
     const pageContentParts = [];
-    let hasNonAssetChange = false;
     let cachedAssetDiff = null; // 缓存资源 diff 结果，避免重复计算
+    let assetSummary = null;
     let businessSignalDiff = null;
     let i18nChanges = null;
     let pageI18nChanges = null;
@@ -9628,7 +9373,7 @@ async function runFrontendCheck() {
         cachedAssetDiff = diffFrontendAssets(oldData.assetContents, newData.assetContents);
         const hasAssetChange = cachedAssetDiff.matched.length > 0 || cachedAssetDiff.added.length > 0 || cachedAssetDiff.removed.length > 0;
         if (hasAssetChange) {
-          const assetSummary = analyzeFrontendAssetDiff(cachedAssetDiff, oldData.assetContents, newData.assetContents, newData.originalUrl);
+          assetSummary = analyzeFrontendAssetDiff(cachedAssetDiff, oldData.assetContents, newData.assetContents);
           const assetContent = formatFrontendAssetBrief(assetSummary);
           if (hasMeaningfulFrontendAssetChange(assetSummary) && assetContent) {
             contentParts.push(assetContent);
@@ -9659,13 +9404,11 @@ async function runFrontendCheck() {
       if (signalContent) {
         contentParts.push(signalContent);
         pageContentParts.push(signalContent);
-        hasNonAssetChange = true;
       }
     } else if (isCreateTokenPage && newData.createTokenSignalHash) {
       const signalContent = `**🔎 创建页重点文案/功能信号首次建立：** ${(newData.createTokenSignals || []).length} 项`;
       contentParts.push(signalContent);
       pageContentParts.push(signalContent);
-      hasNonAssetChange = true;
     } else if (!isCreateTokenPage && oldData.createTokenSignals) {
       delete newData.createTokenSignals;
       delete newData.createTokenSignalHash;
@@ -9700,7 +9443,6 @@ async function runFrontendCheck() {
       if (i18nFormatted) {
         contentParts.push(i18nFormatted);
         pageContentParts.push(i18nFormatted);
-        hasNonAssetChange = true;
         i18nChanged = true;
       } else if (resourceOnly.length > 0) {
         logFrontendInfoRateLimited(
@@ -9714,13 +9456,11 @@ async function runFrontendCheck() {
       const pageContent = `**📝 i18n 国际化字符串首次检测到：** ${keyCount} 条翻译`;
       contentParts.push(pageContent);
       pageContentParts.push(pageContent);
-      hasNonAssetChange = true;
       i18nChanged = true;
     } else if (oldData.i18nHash && !newData.i18nHash) {
       const pageContent = "**📝 i18n 国际化字符串被移除**";
       contentParts.push(pageContent);
       pageContentParts.push(pageContent);
-      hasNonAssetChange = true;
       i18nChanged = true;
     }
 
@@ -9733,12 +9473,10 @@ async function runFrontendCheck() {
           const pageContent = "**📝 页面文案顺序调整（内容不变）**";
           contentParts.push(pageContent);
           pageContentParts.push(pageContent);
-          hasNonAssetChange = true;
         } else if (textDiff.changes.length > 0) {
-          const pageContent = formatFrontendTextChanges(textDiff.changes, 20);
+          const pageContent = formatFrontendTextChanges(textDiff.changes);
           contentParts.push(pageContent);
           pageContentParts.push(pageContent);
-          hasNonAssetChange = true;
         }
       }
     }
@@ -9750,18 +9488,15 @@ async function runFrontendCheck() {
       if (nextDataFormatted) {
         contentParts.push(nextDataFormatted);
         pageContentParts.push(nextDataFormatted);
-        hasNonAssetChange = true;
       }
     } else if (oldData.nextDataHash && !newData.nextDataHash) {
       const pageContent = "**📋 __NEXT_DATA__ 被移除**";
       contentParts.push(pageContent);
       pageContentParts.push(pageContent);
-      hasNonAssetChange = true;
     } else if (!oldData.nextDataHash && newData.nextDataHash) {
       const pageContent = "**📋 __NEXT_DATA__ 新出现**";
       contentParts.push(pageContent);
       pageContentParts.push(pageContent);
-      hasNonAssetChange = true;
     }
 
     // ── 5. 路由/API 引用按全站集合统一比较 ──
@@ -9770,19 +9505,16 @@ async function runFrontendCheck() {
 
     // ── 汇总：只要有任何变更就推送 ──
     const label = urlLabel(newData.originalUrl);
-    const jitterDecision = await maybeSuppressTransientAssetJitter(label, oldData, newData, cachedAssetDiff, hasNonAssetChange);
-    if (jitterDecision.suppress) {
-      snapshot.frontendPages[key] = oldData;
-      continue;
-    }
+    // Compare complete content hashes in this round. A shared build must not
+    // block other pages on one serial confirmation sleep per changed URL.
 
     if (contentParts.length > 0) {
       log(`[前端] ${label} 变化！`);
 
       // 构建详细 diff 文件（复用已计算的 assetDiff）
-      const fullDiff = buildFullDiffText(label, cachedAssetDiff, textDiff, null, businessSignalDiff, [], oldData.assetContents, newData.assetContents, newData.originalUrl, pageI18nChanges);
-      const assetSummary = cachedAssetDiff ? analyzeFrontendAssetDiff(cachedAssetDiff, oldData.assetContents, newData.assetContents, newData.originalUrl) : null;
-      const semanticSignature = frontendSemanticChangeSignature({ assetSummary, businessSignalDiff, i18nChanges: pageI18nChanges, textDiff });
+      const fullDiff = buildFullDiffText(label, cachedAssetDiff, textDiff, null, businessSignalDiff, [], oldData.assetContents, newData.assetContents, newData.originalUrl, pageI18nChanges, { assetSummary });
+      const signature = frontendSemanticChangeSignature({ assetSummary, businessSignalDiff, i18nChanges: pageI18nChanges, textDiff });
+      const semanticSignature = md5(JSON.stringify([signature, pageContentParts, textDiff?.reordered && newData.contentHash]));
       const contentV2 = [
         `**页面：${label}**`,
         "",
@@ -9796,7 +9528,7 @@ async function runFrontendCheck() {
         fullDiff,
         url: newData.originalUrl,
         pageLabel: label,
-        assetSignature: semanticSignature || frontendAssetChangeSignature(cachedAssetDiff, oldData.assetContents, newData.assetContents),
+        assetSignature: semanticSignature,
         assetContent: assetContentParts.join("\n\n"),
         pageContent: pageContentParts.join("\n\n"),
       });
@@ -10067,7 +9799,7 @@ const frontendRenderer = createFrontendRenderMonitor({
 const frontendRenderMonitor = createRenderScheduler({
   store: monitorStore, renderer: frontendRenderer, stopped: () => monitorStopping, log,
   optionalUrls: PUBLIC_RENDER_URLS,
-  optionalFallbackUrls: PUBLIC_RENDER_URLS.filter(url => /\/(?:campaign|announcement)$/.test(url)),
+  optionalFallbackUrls: PUBLIC_RENDER_URLS.filter(url => /\/(?:contract|campaign|announcement)$/.test(url)),
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端轻量 推送] ${error.message}`)); },
   staticFingerprint: url => {
     const p = monitorStore.state.frontendPages?.[urlToKey(url)];
@@ -10357,12 +10089,14 @@ export const __testables = {
   ensureActorNotificationLedger,
   rememberActorNotifications,
   buildFullDiffText,
+  analyzeFrontendAssetDiff, formatFrontendAssetBrief, frontendSemanticChangeSignature,
+  diffTextContent, extractStrings, prioritizeFrontendStrings, diffFrontendAssets,
   hasMeaningfulFrontendDiffBody,
   saveDiffLocally,
   collectFrontendRouteUnion,
   reconcileGlobalFrontendRoutes,
   buildGlobalFrontendRouteNotification,
-  frontendAssetChangeSignature,
+  mergeFrontendNotifications, filterFrontendDedupe,
   classifyFetchFailure,
   classifyAssetDownloadFailure,
   isTransientNetworkError,

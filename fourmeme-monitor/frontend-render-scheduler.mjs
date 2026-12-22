@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cardStatus, cardTime } from './card-style.mjs';
-import { RENDER_URLS } from './frontend-render.mjs';
+import { RENDER_URLS, renderDetails, publicDetail } from './frontend-render.mjs';
 import { withDeadline } from '../shared/request-deadline.mjs';
 
 // Resource URLs identify a deployed frontend build without hashing volatile
@@ -64,7 +64,7 @@ export async function probeRenderSource(url, previous = {}, { fetchFn = fetch, t
 export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, probe = probeRenderSource,
   now = Date.now, fallbackMs = 60000, minGapMs = 1500, stopped = () => false, log = () => {}, wake = () => {},
   staticFingerprint = () => '', optionalUrls = [], optionalFallbackUrls = [], secondaryFallbackMs = 300000, autoRun = true }) {
-  const targets = [...new Set([...urls, ...optionalUrls])];
+  const activeTargets = () => [...new Set([...urls, ...optionalUrls, ...renderDetails(store.state._frontendRendered?.pages, optionalUrls)])];
   // A successful static fetch may confirm the last known build once. On a
   // different build or representation, retain the independent source probe.
   const confirmations = new Map();
@@ -116,11 +116,17 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     checking = true; const start = now();
     try {
       const results = await Promise.all(urls.map(async url => {
-        try { return { url, result: await probePage(url), staticHash: staticFingerprint(url) }; }
-        catch (e) { return { url, error: e.message }; }
+        let result, error;
+        try { result = await probePage(url); }
+        catch (e) { error = e.message; }
+        return { url, result, error, staticHash: staticFingerprint(url) };
       }));
-      for (const url of optionalUrls) {
-        const staticHash = staticFingerprint(url);
+      for (const url of activeTargets()) {
+        if (core.has(url)) continue;
+        // Template pages share the catalogue build, token pages the ranking
+        // entry point. Trigger their audit on deployment without another GET.
+        const source = publicDetail.test(url) ? url.replace(/\/contract\/\d+$/, '/contract').replace(/\/token\/0x[\da-f]+$/i, '/ranking') : url;
+        const staticHash = staticFingerprint(source);
         results.push({ url, staticHash });
       }
       if (closed || stopped()) return false;
@@ -129,9 +135,8 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           const old = state.pages[url] || {};
           const dom = store.state._frontendRendered?.pages[url];
           const changedStatic = old.staticHash && staticHash && old.staticHash !== staticHash;
-          const sourceChanged = core.has(url)
-            ? result && old.fingerprint && (old.fingerprint !== result.fingerprint || changedStatic)
-            : changedStatic;
+          // Static evidence must survive a simultaneous probe timeout.
+          const sourceChanged = changedStatic || (result && old.fingerprint && old.fingerprint !== result.fingerprint);
           // Startup audit is staggered; retained DOM baselines are never reset.
           const nextAuditAt = old.nextAuditAt ?? (dom?.hash && core.has(url) ? start + urls.indexOf(url) * fallbackMs / urls.length : start);
           const due = !dom?.hash || dom.candidateHash || dom.needsConfirmation || dom.lastError || start >= nextAuditAt;
@@ -145,7 +150,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           }
           state.pages[url] = item;
         }
-        const errors = Object.entries(state.pages).filter(([, p]) => p.probeError);
+        const errors = Object.entries(state.pages).filter(([url, p]) => core.has(url) && p.probeError);
         state.health ||= {};
         const health = state.health;
         let title = '';
@@ -177,9 +182,11 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   }
   async function runNext() {
     if (running || closed || stopped() || now() < nextStartAt) return false;
+    const targets = activeTargets();
     const priority = (url, p) => {
-      if (p.reason === 'source-change') return 0;
+      if (p.reason === 'source-change') return publicDetail.test(url) ? 2 : 0;
       if (p.reason === 'confirm-removal') return 1;
+      if (publicDetail.test(url)) return now() - p.queuedAt >= secondaryFallbackMs ? 2 : 4;
       return core.has(url) || now() - p.queuedAt >= fallbackMs ? 2 : 3;
     };
     const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > now()))
@@ -238,19 +245,20 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       return false;
     } finally {
       running = false; nextStartAt = now() + minGapMs;
-      if (Object.values(read().pages).some(p => p.pending && !(p.retryAt > now()))) arm();
+      if (activeTargets().some(url => read().pages[url]?.pending && !(read().pages[url].retryAt > now()))) arm();
     }
   }
   return { poll, runNext, confirmSource, close() { closed = true; clearTimeout(timer); renderer.close(); },
     summary() {
       const pages = urls.map(url => read().pages[url]).filter(Boolean);
-      const optional = optionalUrls.map(url => read().pages[url]).filter(Boolean);
+      const targets = activeTargets();
+      const optional = targets.filter(url => !core.has(url)).map(url => read().pages[url]).filter(Boolean);
       const rendered = renderer.summary();
       return { ...rendered, running, checking, mode: 'on-demand', fallbackMs, minGapMs, lastCheckAt, lastCheckDurationMs, checkCount, recentChecks: [...recentChecks],
         probeError: lastError, pendingPages: pages.filter(p => p.pending).length,
         oldestQueuedAt: pages.some(p => p.pending) ? Math.min(...pages.filter(p => p.pending).map(p => p.queuedAt)) : 0,
         maxQueueDelayMs: Math.max(0, ...pages.map(p => p.lastQueueDelayMs || 0)),
-        optionalPages: optionalUrls.length, optionalPendingPages: optional.filter(p => p.pending).length,
+        optionalPages: targets.length - core.size, optionalPendingPages: optional.filter(p => p.pending).length,
         pages: Object.fromEntries(targets.map(url => [url, { ...rendered.pages[url], ...read().pages[url] }])) };
     } };
 }

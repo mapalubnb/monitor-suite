@@ -2,7 +2,7 @@ import { chromium } from 'playwright-core';
 import { existsSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { stableCapture } from './frontend-render-policy.mjs';
-import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS } from './frontend-render.mjs';
+import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS, publicDetail } from './frontend-render.mjs';
 
 let server, browser, context, page, busy = false;
 // Lower priority only for this worker and its subsequently spawned browser.
@@ -30,12 +30,16 @@ async function readInteractiveDetails(page, data, url, deadline) {
     const tab = page.locator('main').getByRole('tab', { name: CREATE_OPEN_MODE });
     await tab.dispatchEvent('click', {}, timeLeft());
     await tab.and(page.locator('[aria-selected="true"]')).waitFor(timeLeft());
+    // The shared form mounts before the asynchronous preset catalogue.
+    // Give it a bounded wait, without suppressing changes to the form on failure.
+    await page.locator('main button [title]').first().waitFor({ state: 'attached',
+      timeout: Math.min(2200, timeLeft().timeout) }).catch(() => {});
     const openMode = await page.evaluate(collectRenderedDom, { layer: 'open-form' });
     if (!CREATE_OPEN_MODE.test(openMode.selectedTab) || openMode.detailFields.length < 3 || !openMode.headings.length) {
       throw Error('创建页开放模式尚未完整渲染');
     }
     const { selectedTab, headings, tabs, labels, buttons, detailFields, switches } = openMode;
-    data.openMode = { selectedTab, headings, tabs, labels, buttons, detailFields, switches };
+    data.openMode = { selectedTab, headings, tabs, labels, buttons, detailFields, switches, templates: openMode.templates };
   }
   if (/\/advanced$/.test(url)) {
     // Additional popup checks have their own small budget. The original
@@ -53,7 +57,7 @@ async function readInteractiveDetails(page, data, url, deadline) {
 }
 
 async function scan(urls, id) {
-  if (urls.some(url => !RENDER_URLS.includes(url) && !PUBLIC_RENDER_URLS.includes(url))) throw Error('拒绝非公开监控目标');
+  if (urls.some(url => !RENDER_URLS.includes(url) && !PUBLIC_RENDER_URLS.includes(url) && !publicDetail.test(url))) throw Error('拒绝非公开监控目标');
   await launch();
   // Reuse only this worker's anonymous context and normal HTTP cache. Routing
   // every request disables Chromium's cache and repeatedly cold-loads ~50 JS

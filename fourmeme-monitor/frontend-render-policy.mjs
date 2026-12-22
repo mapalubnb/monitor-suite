@@ -71,7 +71,8 @@ export function confirmSignals(old, data, at, evidence) {
   const pending = new Map((old.lastError ? [] : old.signalCandidates || []).map(c => [c.signal, c]));
   // Keep a replacement of a heading or field together in one card. The new
   // value still has its own counter if the removed set changes again.
-  const family = signal => signal.startsWith('活动：') ? signal.split(' · ').at(-1)
+  const family = signal => /^(活动|模板)：/.test(signal) ? signal.split(' · ').at(-1)
+    : signal.startsWith('可选模板：') ? signal.split(' · ')[0]
     : signal.match(/^(?:标题：|筛选字段：.+? \/ |表单字段：.+? \/ |面板字段：|开关数量：)/)?.[0];
   const replaced = new Set(old.signals.filter(s => !observed.has(s)).map(family).filter(Boolean));
   let recheck = false;

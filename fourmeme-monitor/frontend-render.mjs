@@ -1,22 +1,40 @@
 import { createHash } from 'node:crypto';
 import { fork, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { formatBeijingTime } from '../shared/display-format.cjs';
 import { cardStatus, cardTime } from './card-style.mjs';
 import { confirmSignals, isUtility, knownHomeControl } from './frontend-render-policy.mjs';
 
 export const RENDER_URLS = ['zh-TW', 'en'].flatMap(locale =>
   ['create-token', 'advanced', '4stock', ''].map(path => `https://four.meme/${locale}${path ? '/' + path : ''}`));
 export const PUBLIC_RENDER_URLS = ['zh-TW', 'en'].flatMap(locale =>
-  ['contract', 'agentic', 'campaign', 'announcement', 'bridge'].map(path => `https://four.meme/${locale}/${path}`));
+  ['contract', 'contract/create', 'ranking', 'agentic', 'campaign', 'announcement', 'bridge'].map(path => `https://four.meme/${locale}/${path}`));
+export const publicDetail = /^https:\/\/four\.meme\/(?:en|zh-TW)\/(?:contract\/\d{1,24}|token\/0x[a-fA-F0-9]{40})$/;
+// Follow only confirmed catalogue entries. A single stable example per
+// language exercises the token UI without crawling the live trading feed.
+export function renderDetails(pages, catalogues) {
+  const targets = new Set();
+  for (const url of catalogues) {
+    const item = pages?.[url];
+    if (url.endsWith('/contract')) {
+      for (const target of Object.values(item?.signalUrls || {})) {
+        if (publicDetail.test(target) && target.startsWith(url + '/')) targets.add(target);
+      }
+    }
+    if (url.endsWith('/ranking') && publicDetail.test(item?.exampleToken)
+      && item.exampleToken.startsWith(url.replace(/ranking$/, 'token/'))) targets.add(item.exampleToken);
+  }
+  return [...targets];
+}
 export const ADVANCED_PANEL = '.no-scrollbar > .flex-h > .glass-panel';
 export const ADVANCED_FILTER = /^(?:篩選|筛选|Filters?)$/i;
 export const CREATE_OPEN_MODE = /^(?:開放模式|开放模式|Open(?: Mode)?)$/i;
 
-const profileFor = pathname => pathname.split('/').filter(Boolean)[1] || 'home';
+const profileFor = pathname => /\/contract\/create\/?$/.test(pathname) ? 'upload'
+  : /\/contract\/\d+\/?$/.test(pathname) ? 'template' : pathname.split('/').filter(Boolean)[1] || 'home';
 const pageNames = {
   home: '首页', advanced: 'Advanced', 'create-token': '创建代币', '4stock': '4Stock',
   contract: 'Open Four', agentic: 'Agentic', campaign: '活动', announcement: '公告', bridge: '跨链桥',
+  ranking: '排行榜', upload: '提交合约', template: '模板详情', token: '代币详情 · 功能抽样',
 };
 
 export function isInfrastructureRoute(route) {
@@ -142,6 +160,17 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
   }
   const stockSelector = stock && read('button[id^="headlessui-popover-button"]').find(el => el.hasAttribute('aria-expanded'));
   const buttons = read('button');
+  const ranking = /\/ranking\/?$/.test(path);
+  const token = /\/token\/0x[a-f\d]{40}\/?$/i.test(path);
+  const details = /\/contract\/\d+\/?$/.test(path);
+  const outsideFeed = el => !el.closest('article,table,[role="row"],[role="listitem"],[data-token],a[href*="/token/"],[role="dialog"]');
+  const listControls = ranking || token || details ? buttons.filter(el => {
+    if (ranking) return outsideFeed(el) && (el.closest('[role="tablist"],.overflow-x-auto,.border-b.h-16')
+      || el.parentElement?.classList.contains('relative') && !el.parentElement.classList.contains('inline-block'));
+    if (token || details) return outsideFeed(el) && !el.closest('[data-index]') && !el.querySelector('img')
+      && !el.closest('[class*="ticker"]');
+    return false;
+  }).map(controlLabel) : [];
   const toolbar = '.segmented.min-w-max,.icon-pill-group,[role="toolbar"],[role="tablist"]';
   // Discover new actions in persistent controls only, never the token feed.
   const toolbarControls = home ? read('button,[role="button"],[role="tab"],a[href]').filter(el =>
@@ -150,6 +179,10 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
   return {
     url: location.href,
     mainText: main ? text(main).slice(0, 20000) : '',
+    ...(ranking || details || token ? { listControls } : {}),
+    ...(ranking ? { exampleToken: read('a[href*="/token/"]').map(a => a.getAttribute('href')).find(href => /\/token\/0x[a-f\d]{40}$/i.test(href)) } : {}),
+    ...(layer === 'open-form' ? { templates: [...(main?.querySelectorAll('button') || [])].filter(visible).map(el => [...el.querySelectorAll('[title]')].map(x => x.getAttribute('title')))
+      .filter(values => values.length >= 3).map(values => [values[0], values.at(-1)]) } : {}),
     ...(advanced ? { advancedBoardReady } : {}),
     ...(advanced ? { columns } : {}),
     ...(stock ? { stockReady: !!stockSelector && !/(?:loading|載入|加载)/i.test(text(stockSelector)) && /[\p{L}\p{N}]/u.test(text(stockSelector)) } : {}),
@@ -164,11 +197,14 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
     selectedTab: read('[role="tab"][aria-selected="true"]').map(text)[0] || '',
     navigation: [...document.querySelectorAll('nav a[href]')].filter(visible).map(el => ({ text: text(el), href: el.getAttribute('href') })),
     switches: read('[role="switch"],input[type="checkbox"]').length,
-    ...(/\/(?:contract|agentic|campaign|announcement|bridge)\/?$/.test(path) ? {
-      links: read('a[href]').slice(0, 150).map(el => ({ href: el.getAttribute('href'), text: text(el).slice(0, 180) })),
+    ...(/\/(?:contract(?:\/create)?|agentic|campaign|announcement|bridge)\/?$/.test(path) ? {
+      links: read('a[href]').map(el => {
+        const title = el.querySelector('h3,h4'), description = el.querySelector('p');
+        return { href: el.getAttribute('href'), text: text(el), ...(title ? { title: text(title), description: description && text(description) } : {}) };
+      }),
       frames: read('iframe[src]').map(el => el.getAttribute('src')),
       articles: /\/announcement\/?$/.test(path) ? read('button').filter(el => /^(?:Learn More|Read More|瞭解更多|了解更多)$/i.test(text(el)))
-        .map(el => text(el.parentElement.parentElement).split(/(?:Learn More|Read More|瞭解更多|了解更多)/i).join(' ').replace(/\s+/g, ' ').trim()).slice(0, 30) : [],
+        .map(el => text(el.parentElement.parentElement).split(/(?:Learn More|Read More|瞭解更多|了解更多)/i).join(' ').replace(/\s+/g, ' ').trim()) : [],
     } : {}),
   };
 }
@@ -177,16 +213,17 @@ function stableLabel(value, allowNumbers = false) {
   const s = String(value || '').replace(/\s+/g, ' ').trim();
   // Market/asset buttons contain ticker amounts, percentages or prices. A
   // number-only normalization would still leak changing ticker inventories.
-  if (!s || /(?:0x[a-f\d]{4}|錢包|Wallet|Orders|訂單|Loading|載入|Connect Wallet|連接錢包|登入|Log.?in)/i.test(s)
+  if (!s || /(?:0x[a-f\d]{4}|^(?:Loading|載入中?|加载中|Connect Wallet|連接錢包|登入|Log.?in|Please connect your wallet and log in)[.\s…]*$|^(?:Wallet|錢包|Active Orders|訂單)\s*[\d.,]+$)/i.test(s)
     || (!allowNumbers && /\$|\d/.test(s))) return '';
-  return s.slice(0, 200);
+  return s;
 }
 
 const transientSignal = signal => /^按钮：(打開聊天|關閉聊天|打开聊天|关闭聊天|Open chat|Close chat)$/i.test(signal);
+const pagination = /^(?:(?:previous|next|first|last) page|page\s*\d+|[上下]一[頁页]|第\s*\d+\s*[頁页]|首頁|尾頁)$/i;
 const signalHash = signals => createHash('sha256').update(JSON.stringify(signals)).digest('hex');
 const detailSignal = /^(?:页面控件|栏目控件|筛选字段|筛选控件|模式结构|表单字段|面板字段)：/;
 const isColumnFilterSignal = (column, signal) => signal.startsWith(`筛选字段：${column} / `) || signal.startsWith(`筛选控件：${column} / `);
-const publicProfile = /^(?:contract|agentic|campaign|announcement|bridge)$/;
+const publicProfile = /^(?:contract|agentic|campaign|announcement|bridge|upload|ranking|template|token)$/;
 const knownAdvancedButton = /^(?:Filters?|篩選|筛选|Pause updates|Resume updates|暫停更新|繼續更新|暂停更新|继续更新|Drag to reorder|拖曳排序|拖动排序)$/i;
 const dragOrPause = /(?:Pause updates|Resume updates|暫停更新|繼續更新|暂停更新|继续更新)/i;
 const displayControl = value => dragOrPause.test(value) ? '暂停/继续更新' : /^drag to reorder$|拖曳排序|拖动排序/i.test(value) ? '拖曳排序' : ADVANCED_FILTER.test(value) ? '筛选' : value;
@@ -201,7 +238,7 @@ function addFields(out, prefix, fields = []) {
   for (const [index, field] of fields.entries()) {
     const name = /^[\w.:[\]-]{1,80}$/.test(field.name) ? field.name : '';
     const label = stableLabel(field.label, true) || (prefix === '面板字段：' ? `输入 ${index + 1}` : '');
-    if (name || label) out.push(`${prefix}${[label || name, name && name !== label ? `[${name}]` : '', field.type].filter(Boolean).join(' ')}`);
+    if (name || label) out.push(`${prefix}${[label || name, label && name && name !== label ? `[${name}]` : '', field.type].filter(Boolean).join(' ')}`);
   }
 }
 
@@ -218,7 +255,7 @@ function groupRenderedChanges(changes) {
   const groups = new Map();
   for (const change of changes) {
     const page = new URL(change.url);
-    const signature = JSON.stringify([profileFor(page.pathname),
+    const signature = JSON.stringify([page.pathname.replace(/^\/(?:en|zh-TW)/, ''),
       change.added.map(comparableSignal).sort(), change.removed.map(comparableSignal).sort()]);
     const group = groups.get(signature) || [];
     group.push(change);
@@ -227,17 +264,41 @@ function groupRenderedChanges(changes) {
   return [...groups.values()];
 }
 
-function formatRenderedChanges(changes) {
+function cardCopy(value) {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/\[/g, '［').replace(/\]/g, '］').replace(/\*\*/g, '＊＊');
+}
+
+export function formatRenderedChanges(changes) {
   const link = (url, label) => `[${label}](${url})`;
   const locale = url => new URL(url).pathname.split('/')[1] === 'zh-TW' ? '繁中' : '英文';
   const sections = groupRenderedChanges(changes).map(group => {
     const change = group[0];
     const path = new URL(change.url).pathname;
     const profile = profileFor(path);
-    const name = pageNames[profile] || path;
+    const name = profile === 'template' ? '模板 #' + path.split('/').at(-1) : pageNames[profile] || path;
     const heading = group.length === 1
       ? link(change.url, `${name} · ${locale(change.url)}`)
       : `${name} · ${group.map(p => link(p.url, locale(p.url))).join(' / ')}`;
+    // Only pair edits when a stable identity proves the relationship.
+    const identity = (s, urls) => urls?.[s] || (/^(?:开关数量|可选模板)：/.test(s)
+      ? s.split(' · ')[0].replace(/^开关数量：\d+$/, '开关数量') : null);
+    const edits = [], paired = new Set();
+    for (const current of change.added) {
+      const key = identity(current, change.addedUrls);
+      if (!key) continue;
+      const before = change.removed.filter(s => identity(s, change.removedUrls) === key);
+      if (before.length !== 1 || change.added.filter(s => identity(s, change.addedUrls) === key).length !== 1) continue;
+      paired.add(before[0]); paired.add(current);
+      const detail = change.addedUrls?.[current];
+      const event = s => s.match(/^活动：【([^】]+)】(.+) · (\/(?:competition|presale)\/[\w-]+)$/);
+      const next = event(current), previous = event(before[0]);
+      if (detail && next && previous && next[2] === previous[2] && next[3] === previous[3]) {
+        edits.push(cardCopy(next[2]) + ' · ' + link(detail, '详情') + '\n' + cardCopy(previous[1]) + ' → ' + cardCopy(next[1]));
+        continue;
+      }
+      edits.push('现  ' + cardCopy(current) + (detail ? ' · ' + link(detail, '详情') : '') + '\n原  ' + cardCopy(before[0]));
+    }
     const format = (list, removed, urls) => {
       if (!list.length) return '';
       const rows = [], sameType = new Map();
@@ -251,9 +312,9 @@ function formatRenderedChanges(changes) {
             sameType.set(type, names);
             rows.push({ type, names });
           }
-          sameType.get(type).push(label[2]);
+          sameType.get(type).push(cardCopy(label[2]));
         } else {
-          rows.push(target ? `${value} · ${link(target, '详情')}` : value);
+          rows.push(target ? `${cardCopy(value)} · ${link(target, '详情')}` : cardCopy(value));
         }
       }
       const status = removed ? `🔴 移除 ${list.length} · ${list.some(isUtility) ? '多次确认' : '两次确认'}` : `🟢 新增 ${list.length}`;
@@ -264,8 +325,9 @@ function formatRenderedChanges(changes) {
       [...new Set([...peer.added.map(value => peer.addedUrls?.[value]), ...peer.removed.map(value => peer.removedUrls?.[value])].filter(Boolean))]);
     return [
       `## 📍 ${heading}`,
-      format(change.added, false, change.addedUrls),
-      format(change.removed, true, change.removedUrls),
+      edits.length ? [cardStatus('changed', '修改 ' + edits.length), ...edits].join('\n') : '',
+      format(change.added.filter(s => !paired.has(s)), false, change.addedUrls),
+      format(change.removed.filter(s => !paired.has(s)), true, change.removedUrls),
       localizedDetails.length ? `详情 · ${localizedDetails.map(target => link(target, locale(target))).join(' / ')}` : '',
     ].filter(Boolean).join('\n');
   });
@@ -293,16 +355,38 @@ function publicPageSignals(raw, url, kind) {
       } catch {}
     }
   }
-  if (kind === 'contract' || kind === 'agentic') {
+  if (kind === 'ranking' || kind === 'template' || kind === 'token') {
+    for (const label of [...(raw.listControls || []), ...(raw.tabs || [])]) {
+      if (pagination.test(label) || !/\p{L}/u.test(label) || /(?:\d[.,]\d|[$%]|copy CA|複製地址|^(\d+[\s,.]*)+(?:BNB|USD\w*)$)/i.test(label)) continue;
+      add('功能', label);
+    }
+    if (kind === 'template') for (const label of [...(raw.headings || []), ...(raw.labels || [])]) {
+      if (!/^[\d,./\s]+$/.test(label)) add('说明', label);
+    }
+    if (!signals.some(s => s.startsWith('功能：'))) throw Error('功能区未就绪，保留旧基线');
+  }
+  if (kind === 'upload') {
+    if (!raw.headings?.length || !raw.detailFields?.length) throw Error('合约表单未就绪，保留旧基线');
+    addFields(signals, '表单字段：', raw.detailFields);
+    for (const label of raw.buttons || []) add('按钮', label);
+  }
+  if (kind === 'contract' || kind === 'agentic' || kind === 'upload') {
+    if (kind === 'agentic') for (const label of raw.labels || []) add('说明', label);
     for (const [key, labels] of [['标题', kind === 'contract' ? raw.headings?.slice(0, 1) : raw.headings], ['选项卡', raw.tabs]]) {
       for (const label of labels || []) add(key, label);
     }
     for (const link of raw.links || []) {
       try {
         const u = new URL(link.href, url);
+        const id = u.pathname.match(/^\/(?:(?:en|zh-TW)\/)?contract\/(\d{1,24})\/?$/)?.[1];
+        if (kind === 'contract' && id && u.origin === url.origin) {
+          if (!link.title) throw Error('模板标题未就绪，保留旧基线');
+          add('模板', [link.title, link.description, '#' + id].filter(Boolean).join(' · '), url.href + '/' + id);
+          continue;
+        }
         if (u.protocol !== 'https:' || /\/(?:contract\/(?:\d+|profile|collection)|token|user)(?:\/|$)/i.test(u.pathname)) continue;
         add('页面链接', `${link.text} → ${u.origin === url.origin ? u.pathname : u.origin + u.pathname}`);
-      } catch {}
+      } catch (error) { if (!(error instanceof TypeError)) throw error; }
     }
   }
   if (kind === 'campaign') {
@@ -314,26 +398,34 @@ function publicPageSignals(raw, url, kind) {
       try {
         const u = new URL(link.href, url);
         if (u.protocol !== 'https:' || !link.text) continue;
-        const object = u.origin === url.origin && u.pathname.match(/^\/(?:(?:en|zh-TW)\/)?((?:presale|competition)\/\d+)\/?$/);
+        const object = u.origin === url.origin && u.pathname.match(/^\/(?:(?:en|zh-TW)\/)?((?:presale|competition)\/[a-zA-Z0-9_-]{1,80})\/?$/);
         if (u.origin === url.origin && !object) continue;
         // Campaign cards link to the language-neutral route, then the site
         // resolves it to the active locale. Retain the event ID across locales.
-        const title = link.text.replace(/^(?:ENDED|LIVE|UPCOMING|已[結结]束|進行中|即[將将][開开]始)\s*/i, '');
+        const badge = link.text.match(/^(?:ENDED\b|LIVE\b|UPCOMING\b|已[結结]束|[進进]行中|即[將将][開开]始)/i)?.[0] || '';
+        const title = link.text.slice(badge.length).trim();
         // A status badge can arrive before the title and the tab strip.
         // Never commit an anonymous link as a named event or mass deletion.
         if (!title.trim()) { waitingForTitle = true; continue; }
         const locale = u.pathname.match(/^\/(en|zh-TW)\//)?.[1] || url.pathname.split('/')[1];
         const target = object ? `${url.origin}/${locale}/${object[1]}` : '';
-        add('活动', `${title} · ${object ? '/' + object[1] : u.origin + u.pathname}`, target);
+        const phase = !badge ? '' : /^(ENDED|已)/i.test(badge) ? '已结束' : /^(LIVE|[進进])/i.test(badge) ? '进行中' : '即将开始';
+        add('活动', (phase ? '【' + phase + '】' : '') + title + ' · ' + (object ? '/' + object[1] : u.origin + u.pathname), target);
       } catch {}
     }
     if (waitingForTitle) throw Error('活动标题未就绪，保留旧基线');
   }
   if (kind === 'announcement') for (const article of raw.articles || []) add('公告', article);
-  const content = kind === 'campaign' ? signals.some(s => s.startsWith('活动：')) : signals.length > 0;
+  const content = kind === 'campaign' ? signals.some(s => s.startsWith('活动：'))
+    : kind === 'contract' ? signals.some(s => s.startsWith('模板：')) : signals.length > 0;
   if (!content) throw Error('公开页面主体未完成核验，保留旧基线');
   const sorted = [...new Set(signals)].sort();
-  return { url: url.href, kind, signals: sorted, signalUrls, hash: signalHash(sorted) };
+  const result = { url: url.href, kind, signals: sorted, signalUrls, hash: signalHash(sorted) };
+  if (kind === 'ranking' && raw.exampleToken) {
+    const target = new URL(raw.exampleToken, url).href;
+    if (publicDetail.test(target) && target.includes('/token/')) result.exampleToken = target;
+  }
+  return result;
 }
 
 const advancedLegacyControls = {
@@ -375,6 +467,9 @@ export function normalizeRenderedDom(raw, url) {
     if (raw.openMode) {
       const { headings, tabs, detailFields, switches, labels, buttons } = raw.openMode;
       const openLabel = raw.openMode.selectedTab;
+      for (const [name, description] of raw.openMode.templates || []) {
+        if (name && description) signals.push('可选模板：' + name + ' · ' + description);
+      }
       for (const value of [...headings, ...labels]) {
         const label = stableLabel(value, true);
         if (label) signals.push(`模式结构：${openLabel} / ${label}`);
@@ -395,9 +490,9 @@ export function normalizeRenderedDom(raw, url) {
     const scoped = new Set(raw.toolbarControls ?? raw.homeControls ?? []);
     for (const value of new Set([...controls, ...scoped])) {
       const label = stableLabel(value, true);
-      if (/^(?:(?:previous|next|first|last) page|page\s*\d+|[上下]一[頁页]|第\s*\d+\s*[頁页]|首頁|尾頁)$/i.test(label)) continue;
-      if (!knownHomeControl(label) && (!scoped.has(value) || !label || label.length > 64
-        || !/\p{L}/u.test(label) || /[$%<>\[\]@]|\d[.,]\d|\b(?:BNB|USDT|USDC|Buy|Sell|Trade|Swap|Balance|Profile|Login|Sign in|Logout|Settings|Open chat|Close chat)\b|買入|賣出|交易|錢包|聊天|登入|登出/i.test(label))) continue;
+      if (pagination.test(label)) continue;
+      if (!knownHomeControl(label) && (!scoped.has(value) || !label || label.length > 120
+        || !/\p{L}/u.test(label) || /[<>\[\]@]|\d[.,]\d+\s*(?:BNB|USDT|USDC)|^(?:BNB|USDT|USDC|Buy|Sell|Trade|Swap|Balance|Profile|Login|Sign in|Logout|Settings|Open chat|Close chat|買入|賣出|交易|錢包|聊天|登入|登出)$/i.test(label))) continue;
       signals.push(`页面控件：${/^search$/i.test(label) ? 'Search' : label}`);
     }
   }
@@ -420,12 +515,13 @@ export function normalizeRenderedDom(raw, url) {
   for (const link of raw.navigation || []) {
     try {
       const u = new URL(link.href, requested);
-      if (u.origin === requested.origin && !isInfrastructureRoute(u.pathname) && !/\/(?:token|contract)\/[^/]+/.test(u.pathname)) signals.push(`导航：${link.text.slice(0, 80)} → ${u.pathname}`);
+      if (u.origin === requested.origin && !isInfrastructureRoute(u.pathname) && !/\/(?:token\/[^/]+|contract\/\d+)(?:\/|$)/.test(u.pathname)) signals.push(`导航：${link.text.slice(0, 80)} → ${u.pathname}`);
     } catch {}
   }
   const normalized = [...new Set(signals)].filter(s => !transientSignal(s)).sort();
   if (normalized.length < 5) throw Error('渲染结构信息不足，保留旧基线');
   return { url, signals: normalized, hash: signalHash(normalized), kind: type,
+    ...(raw.openMode?.templates?.length === 0 ? { templatesPending: true } : {}),
     ...(raw.stableCapture ? { stableCapture: true } : {}),
     ...(raw.filterUnverified?.length ? { filterUnverified: raw.filterUnverified } : {}),
     ...(raw.captureVersion === 2 ? { captureVersion: 2 } : {}),
@@ -537,8 +633,26 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
             data.signals = [...new Set([...data.signals, ...retained])].sort();
             data.hash = signalHash(data.signals);
           }
-          // Migrate only an observed valid page. A support widget appearing late
-          // is not a launch feature; don't emit a removal for old widget labels.
+          if (data.templatesPending && old?.signals) {
+            data.signals = [...new Set([...data.signals, ...old.signals.filter(s => s.startsWith('可选模板：'))])].sort();
+            data.hash = signalHash(data.signals);
+          }
+          if (old?.hash && !old.catalogueVersion && result.data.captureVersion === 2) {
+            // Backfill newly measured dimensions only. An unrelated live change
+            // or an unresolved control still goes through the normal comparison.
+            const backfill = data.signals.filter(s => /^(?:模板|可选模板|说明)：/.test(s));
+            if (backfill.length) {
+              const signals = [...new Set([...old.signals, ...backfill])].sort();
+              old = { ...old, signals, hash: signalHash(signals) };
+            }
+          }
+          if (old?.hash && !old.catalogueVersion && data.kind === 'campaign') {
+            const byTitle = new Map(data.signals.map(s => [s.replace(/^活动：【[^】]+】/, '活动：'), s]));
+            const signals = old.signals.map(s => byTitle.get(s) || s).sort();
+            old = { ...old, signals, hash: signalHash(signals) };
+          }
+          if (!data.templatesPending || old?.catalogueVersion) data.catalogueVersion = 1;
+          // Don't emit a removal for support widgets in old snapshots.
           if (old?.signals?.some(transientSignal)) {
             const signals = old.signals.filter(s => !transientSignal(s));
             old = { ...old, signals, hash: signalHash(signals) };
@@ -587,8 +701,10 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
               old = { ...old, signals, hash: signalHash(signals) };
             }
           }
+          if (data.kind === 'ranking' && publicDetail.test(old?.exampleToken)
+              && !state.pages[old.exampleToken]?.lastError) data.exampleToken = old.exampleToken;
           if (!old?.hash) {
-            if (!optionalUrls.includes(url)) initialized.push(data);
+            if (urls.includes(url)) initialized.push(data);
           } else if (old.hash !== data.hash) {
             const { added, removed } = confirmSignals(old, data, startedAt, evidenceFor(url));
             data.hash = signalHash(data.signals);
@@ -613,11 +729,35 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
           const { content, url } = formatRenderedChanges(changes);
           const template = changes.some(change => change.removed.length) ? 'orange' : 'green';
           notices.push({
-            ...notice('Four.meme 页面可见功能变更', `${content}\n更新时间：${formatBeijingTime(now())}`, template, url),
+            ...notice('Four.meme 页面可见功能变更', `${content}\n${cardTime(now())}`, template, url),
             cardOpts: { showDetailLink: false },
           });
         }
         const health = state.health;
+        const extra = [...optionalUrls, ...renderDetails(state.pages, optionalUrls)];
+        const failed = extra.filter(url => state.pages[url]?.lastError);
+        for (const url of extra) {
+          const page = state.pages[url];
+          if (page?.lastError) page.failureSince ??= startedAt;
+        }
+        health.optionalFailed = failed.length;
+        if (failed.length) {
+          health.optionalHealthySince = 0;
+          if (!health.optionalAlerted && failed.some(url => now() - state.pages[url].failureSince >= 60000)) {
+            health.optionalAlerted = true;
+            notices.push(notice('Four.meme 公开页面核验异常', [
+              cardStatus('warning', '保留旧基线 · 自动重试'),
+              ...failed.map(url => new URL(url).pathname + ' · ' + state.pages[url].lastError),
+              cardTime(now()),
+            ].join('\n'), 'yellow'));
+          }
+        } else if (health.optionalAlerted) {
+          health.optionalHealthySince ||= now();
+          if (now() - health.optionalHealthySince >= 30000) {
+            health.optionalAlerted = false;
+            notices.push(notice('Four.meme 公开页面核验恢复', cardStatus('healthy', '公开页面核验已恢复') + '\n' + cardTime(now()), 'green'));
+          }
+        }
         // A partial scan must not declare unvisited failed pages recovered.
         errors.length = 0;
         for (const url of urls) if (state.pages[url]?.lastError || !state.pages[url]?.hash) errors.push(`${new URL(url).pathname}：${state.pages[url]?.lastError || '等待首次采集'}`);
@@ -650,7 +790,7 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
   }
   return { poll, close: () => { closed = true; client.close(); }, summary: () => {
     const state = read();
-    const pages = [...urls, ...optionalUrls].map(url => {
+    const pages = [...urls, ...optionalUrls, ...renderDetails(state.pages, optionalUrls)].map(url => {
       const item = state.pages[url];
       return [url, { lastSuccessAt: item?.lastSuccessAt || 0, lastError: item?.lastError || '',
         initialized: !!item?.hash, ...(item?.filterUnverified?.length ? { filterUnverified: item.filterUnverified } : {}) }];
