@@ -3,6 +3,7 @@ import { fork, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { formatBeijingTime } from '../shared/display-format.cjs';
 import { cardStatus, cardTime } from './card-style.mjs';
+import { confirmSignals, isUtility, knownHomeControl } from './frontend-render-policy.mjs';
 
 export const RENDER_URLS = ['zh-TW', 'en'].flatMap(locale =>
   ['create-token', 'advanced', '4stock', ''].map(path => `https://four.meme/${locale}${path ? '/' + path : ''}`));
@@ -82,6 +83,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
           const finish = value => {
             observer.disconnect();
             clearTimeout(timer);
+            clearInterval(poll);
             resolve(value || null);
           };
           const check = () => {
@@ -90,9 +92,12 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
           };
           const observer = new MutationObserver(check);
           const timer = setTimeout(() => finish(probe()), Math.max(1, until - Date.now()));
+          // CSS transitions can reveal a panel without a further mutation.
+          const poll = setInterval(check, 100);
           observer.observe(button, { attributes: true, attributeFilter: ['aria-expanded', 'aria-controls'] });
           const portalRoot = document.getElementById('headlessui-portal-root');
-          if (portalRoot) observer.observe(portalRoot, { childList: true, subtree: true });
+          // The portal itself can be mounted after aria-expanded has changed.
+          observer.observe(portalRoot || document.body, { childList: true, subtree: true });
           button.click();
           check();
         });
@@ -119,13 +124,18 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
   }
   const stockSelector = stock && read('button[id^="headlessui-popover-button"]').find(el => el.hasAttribute('aria-expanded'));
   const buttons = read('button');
+  const toolbar = '.segmented.min-w-max,.icon-pill-group,[role="toolbar"],[role="tablist"]';
+  // Discover new actions in persistent controls only, never the token feed.
+  const toolbarControls = home ? read('button,[role="button"],[role="tab"],a[href]').filter(el =>
+    el.closest(toolbar + ',header,nav') && !el.closest('article,table,[role="row"],[role="listitem"],[data-token],a[href*="/token/"],[role="dialog"],[aria-current="page"]')
+  ).map(controlLabel) : [];
   return {
     url: location.href,
     mainText: main ? text(main).slice(0, 20000) : '',
     ...(advanced ? { advancedBoardReady } : {}),
     ...(advanced ? { columns } : {}),
     ...(stock ? { stockReady: !!stockSelector && !/(?:loading|載入|加载)/i.test(text(stockSelector)) && /[\p{L}\p{N}]/u.test(text(stockSelector)) } : {}),
-    ...(home ? { homeReady: read('.segmented.min-w-max,.icon-pill-group').length > 0, homeControls: buttons.map(controlLabel) } : {}),
+    ...(home ? { homeReady: read(toolbar).length > 0, homeControls: buttons.map(controlLabel), toolbarControls } : {}),
     headings: read(headings).map(text),
     tabs: read('[role="tab"]').map(text),
     labels: read('label,legend,p').map(text),
@@ -156,11 +166,6 @@ function stableLabel(value, allowNumbers = false) {
 
 const transientSignal = signal => /^按钮：(打開聊天|關閉聊天|打开聊天|关闭聊天|Open chat|Close chat)$/i.test(signal);
 const signalHash = signals => createHash('sha256').update(JSON.stringify(signals)).digest('hex');
-const HOME_SEARCH_BY_PATH = new Map([
-  ['/en', '页面控件：Search'],
-  ['/zh-TW', '页面控件：搜尋'],
-]);
-const HOME_SEARCH_STABLE_MS = 120_000;
 const detailSignal = /^(?:页面控件|栏目控件|筛选字段|筛选控件|模式结构|表单字段|面板字段)：/;
 const isColumnFilterSignal = (column, signal) => signal.startsWith(`筛选字段：${column} / `) || signal.startsWith(`筛选控件：${column} / `);
 const publicProfile = /^(?:contract|agentic|campaign|announcement|bridge)$/;
@@ -233,7 +238,7 @@ function formatRenderedChanges(changes) {
           rows.push(target ? `${value} · ${link(target, '详情')}` : value);
         }
       }
-      const status = removed ? `🔴 移除 ${list.length} · 两次确认` : `🟢 新增 ${list.length}`;
+      const status = removed ? `🔴 移除 ${list.length} · ${list.some(isUtility) ? '多次确认' : '两次确认'}` : `🟢 新增 ${list.length}`;
       return [`<font color="${removed ? 'red' : 'green'}">${status}</font>`,
         ...rows.map(row => typeof row === 'string' ? row : `${row.type} · ${row.names.join(' / ')}`)].join('\n');
     };
@@ -363,8 +368,14 @@ export function normalizeRenderedDom(raw, url) {
     addFields(signals, '面板字段：', raw.detailFields);
   }
   if (type === 'home') {
-    for (const label of raw.homeControls || raw.buttons || []) {
-      if (/^(?:搜尋|Search|篩選|Filters?|Refresh token list|Toggle sort direction|Grid layout|List layout|全部代幣|普通代幣|Tax 代幣|Open Four|All Tokens?|Normal Tokens?|Tax Tokens?|精選|Featured)$/i.test(label)) signals.push(`页面控件：${label}`);
+    const controls = raw.homeControls || raw.buttons || [];
+    const scoped = new Set(raw.toolbarControls ?? raw.homeControls ?? []);
+    for (const value of new Set([...controls, ...scoped])) {
+      const label = stableLabel(value, true);
+      if (/^(?:(?:previous|next|first|last) page|page\s*\d+|[上下]一[頁页]|第\s*\d+\s*[頁页]|首頁|尾頁)$/i.test(label)) continue;
+      if (!knownHomeControl(label) && (!scoped.has(value) || !label || label.length > 64
+        || !/\p{L}/u.test(label) || /[$%<>\[\]@]|\d[.,]\d|\b(?:BNB|USDT|USDC|Buy|Sell|Trade|Swap|Balance|Profile|Login|Sign in|Logout|Settings|Open chat|Close chat)\b|買入|賣出|交易|錢包|聊天|登入|登出/i.test(label))) continue;
+      signals.push(`页面控件：${/^search$/i.test(label) ? 'Search' : label}`);
     }
   }
   if (type === 'advanced') {
@@ -392,6 +403,7 @@ export function normalizeRenderedDom(raw, url) {
   const normalized = [...new Set(signals)].filter(s => !transientSignal(s)).sort();
   if (normalized.length < 5) throw Error('渲染结构信息不足，保留旧基线');
   return { url, signals: normalized, hash: signalHash(normalized), kind: type,
+    ...(raw.stableCapture ? { stableCapture: true } : {}),
     ...(raw.filterUnverified?.length ? { filterUnverified: raw.filterUnverified } : {}),
     ...(raw.captureVersion === 2 ? { captureVersion: 2 } : {}),
     ...(type === 'advanced' ? { advancedBoardVerified: true } : {}) };
@@ -422,17 +434,32 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
   }
   function start() {
     const env = Object.fromEntries(['PATH', 'Path', 'HOME', 'USER', 'TMP', 'TEMP', 'TMPDIR', 'SystemRoot', 'WINDIR', 'XDG_RUNTIME_DIR', 'FOURMEME_CHROMIUM_PATH'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
-    child = forkFn(workerFile, [], { env, execArgv: ['--max-old-space-size=128'], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+    child = forkFn(workerFile, [], { env, execArgv: ['--max-old-space-size=128'], stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true });
     const current = child;
+    // Keep only a coarse failure class. Never copy browser stderr to logs.
+    let failure = '';
+    child.stderr?.on('data', chunk => {
+      if (/heap out of memory|reached heap limit|allocation failed/i.test(chunk)) failure = 'heap-limit';
+      else if (!failure && /browser.*disconnected|target closed/i.test(chunk)) failure = 'browser-disconnected';
+    });
     child.on('message', msg => {
       if (child !== current) return;
       if (msg.type === 'browser') { browserPid = msg.pid; return; }
       if (msg.id !== pending?.id) return;
+      if (msg.type === 'progress' && pending) {
+        const mb = value => Math.round(value / 1048576);
+        pending.stage = `${new URL(msg.url).pathname} ${msg.phase} rss=${mb(msg.rss)}MB heap=${mb(msg.heapUsed)}MB`;
+        return;
+      }
       if (msg.type === 'page') { pending.results.push(msg.result); return; }
       finish(msg.error ? Error(msg.error) : null, msg.results);
     });
     child.on('error', error => finish(error));
-    child.on('exit', () => { if (child === current) { if (pending) finish(Error('渲染工作器退出')); else kill(); } });
+    child.on('exit', (code, signal) => {
+      if (child !== current) return;
+      if (pending) finish(Error(`渲染工作器退出 code=${code} signal=${signal} ${pending.stage || 'launch'} ${failure}`.trim()));
+      else kill();
+    });
   }
   return {
     scan(urls) {
@@ -448,7 +475,7 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
   };
 }
 
-export function createFrontendRenderMonitor({ store, client, now = Date.now, urls = RENDER_URLS, optionalUrls = [], stopped = () => false, wake = () => {}, log = () => {} }) {
+export function createFrontendRenderMonitor({ store, client, now = Date.now, urls = RENDER_URLS, optionalUrls = [], evidenceFor = () => null, stopped = () => false, wake = () => {}, log = () => {} }) {
   let running = false, closed = false, cursor = 0;
   const read = () => store.state._frontendRendered || { pages: {}, health: {} };
   const notice = (title, content, template = 'orange', url = 'https://four.meme') => ({ title, content, template, skipAi: true, moduleContext: 'Four.meme 前端渲染核验', url });
@@ -515,36 +542,22 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
               old = { ...old, signals, hash: signalHash(signals), candidateHash: undefined };
             }
           }
-          const searchSignal = HOME_SEARCH_BY_PATH.get(new URL(url).pathname.replace(/\/$/, ''));
-          let searchConfirmed = false;
-          if (old?.hash && searchSignal) {
-            const hadSearch = old.signals.includes(searchSignal);
-            const hasSearch = data.signals.includes(searchSignal);
-            if (hadSearch !== hasSearch) {
-              const previous = old.lastError ? null : old.homeSearchCandidate;
-              const candidate = previous?.visible === hasSearch
-                ? { ...previous, samples: previous.samples + 1 }
-                : { visible: hasSearch, since: startedAt, samples: 1 };
-              searchConfirmed = candidate.samples >= 3 && startedAt - candidate.since >= HOME_SEARCH_STABLE_MS;
-              if (!searchConfirmed) {
-                data.homeSearchCandidate = candidate;
-                data.signals = hadSearch ? [...data.signals, searchSignal].sort() : data.signals.filter(signal => signal !== searchSignal);
-                data.hash = signalHash(data.signals);
-              }
+          // The previous first-valid sampler missed the existing search bar
+          // on this verified build. Only backfill that known gap once.
+          if (old?.captureVersion === 2 && !old.stableCapture && data.stableCapture && data.kind === 'home'
+            && !old.homeSearchCandidate && store.state._frontendRenderSchedule?.pages[url]?.fingerprint?.startsWith('8069733ea7e04500')) {
+            const search = data.signals.find(s => /^页面控件：(Search|搜尋)$/.test(s));
+            if (search && !old.signals.includes(search)) {
+              const signals = [...old.signals, search].sort();
+              old = { ...old, signals, hash: signalHash(signals) };
             }
           }
           if (!old?.hash) {
             if (!optionalUrls.includes(url)) initialized.push(data);
           } else if (old.hash !== data.hash) {
-            const added = data.signals.filter(x => !old.signals.includes(x));
-            const removed = old.signals.filter(x => !data.signals.includes(x));
-            // Removal/partial rendering needs consecutive confirmation. Pure
-            // additions are useful immediately; failed scans reset candidates.
-            if (removed.some(signal => signal !== searchSignal || !searchConfirmed) && (old.candidateHash !== data.hash || old.lastError)) {
-              state.pages[url] = { ...old, candidateHash: data.hash, homeSearchCandidate: data.homeSearchCandidate ?? (searchConfirmed ? old.homeSearchCandidate : undefined),
-                lastAttemptAt: startedAt, lastSuccessAt: now(), lastError: '' }; continue;
-            }
-            changes.push({ url, added, removed, addedUrls: data.signalUrls, removedUrls: old.signalUrls });
+            const { added, removed } = confirmSignals(old, data, startedAt, evidenceFor(url));
+            data.hash = signalHash(data.signals);
+            if (added.length || removed.length) changes.push({ url, added, removed, addedUrls: data.signalUrls, removedUrls: old.signalUrls });
           }
           state.pages[url] = { ...data, lastAttemptAt: startedAt, lastSuccessAt: now(), lastError: '' };
         }

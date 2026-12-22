@@ -18,6 +18,7 @@ import { discoverCreators } from "./creator-discovery.mjs";
 import { withDeadline, withAbortSignal } from '../shared/request-deadline.mjs';
 import { createRenderClient, createFrontendRenderMonitor, pageContentQuality, isInfrastructureRoute, PUBLIC_RENDER_URLS } from './frontend-render.mjs';
 import { createRenderScheduler } from './frontend-render-scheduler.mjs';
+import { renderEvidence } from './frontend-render-policy.mjs';
 import { createFrontendGuard, frontendSignal, assertFrontendActive, frontendStage, frontendRequest } from './frontend-lifecycle.mjs';
 /**
  * Four.meme 全面监控脚本 v2 — 高频并行版
@@ -9802,6 +9803,9 @@ async function runFrontendCheck() {
     }
 
     // 在所有 diff 完成后更新快照
+    const evidence = renderEvidence(oldData, newData, Date.now());
+    if (evidence) newData.renderEvidence = evidence;
+    else if (oldData.renderEvidence?.at > Date.now() - 180000) newData.renderEvidence = oldData.renderEvidence;
     snapshot.frontendPages[key] = newData;
     snapshotDirty = true;
   }
@@ -10056,6 +10060,7 @@ const fourmemeAddressMonitor = createFourmemeAddressMonitor({
 const frontendRenderClient = createRenderClient();
 const frontendRenderer = createFrontendRenderMonitor({
   store: monitorStore, client: frontendRenderClient, stopped: () => monitorStopping, log,
+  evidenceFor: url => monitorStore.state.frontendPages?.[urlToKey(url)]?.renderEvidence,
   optionalUrls: PUBLIC_RENDER_URLS,
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端渲染 推送] ${error.message}`)); },
 });

@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { collectRenderedDom, normalizeRenderedDom, pageContentQuality, isInfrastructureRoute, createRenderClient, createFrontendRenderMonitor } from './frontend-render.mjs';
 import { createTransactionalOutbox } from '../shared/transactional-outbox.mjs';
 import { buildCardJson } from '../shared/feishu-client.mjs';
+import { stableCapture, renderEvidence } from './frontend-render-policy.mjs';
 
 const url = 'https://four.meme/zh-TW/create-token';
 const stock = 'https://four.meme/zh-TW/4stock';
@@ -165,7 +166,7 @@ test('英文首页 Search 短时增删静默，持续变化双向只报一次，
   const u = 'https://four.meme/en';
   const navigation = ['/4stock', '/contract', '/advanced', '/agentic'].map(p => ({ text: p, href: '/en' + p }));
   const data = (search, grid) => raw({ url: u, navigation, buttons: ['All Tokens'],
-    homeControls: ['All Tokens', ...(search ? ['Search'] : []), ...(grid ? ['Grid layout'] : [])] });
+    homeControls: ['All Tokens', ...(search ? ['Search'] : []), ...(grid ? ['Open Four'] : [])] });
   const h = harness(u, data(false, false));
   await h.monitor.poll();
   const scan = async (at, search, grid = true) => {
@@ -178,7 +179,7 @@ test('英文首页 Search 短时增删静默，持续变化双向只报一次，
   assert.equal(h.notices().length, 1);
   await scan(100_000, true);
   assert.equal(h.notices().length, 2);
-  assert.match(h.notices()[1].payload.content, /Grid layout/);
+  assert.match(h.notices()[1].payload.content, /Open Four/);
   assert.doesNotMatch(h.notices()[1].payload.content, /Search/);
   await scan(150_000, true);
   await scan(219_999, true);
@@ -202,7 +203,7 @@ test('繁中首页搜尋双向稳态确认，独立功能即时通知，失败�
   const u = 'https://four.meme/zh-TW';
   const navigation = ['/4stock', '/contract', '/advanced', '/agentic'].map(p => ({ text: p, href: '/zh-TW' + p }));
   const data = (search, grid = false) => raw({ url: u, navigation, buttons: ['All Tokens'],
-    homeControls: ['All Tokens', ...(search ? ['搜尋'] : []), ...(grid ? ['Grid layout'] : [])] });
+    homeControls: ['All Tokens', ...(search ? ['搜尋'] : []), ...(grid ? ['Open Four'] : [])] });
   const h = harness(u, data(false));
   await h.monitor.poll();
   const scan = async (at, sample, monitor = h.monitor) => {
@@ -211,7 +212,7 @@ test('繁中首页搜尋双向稳态确认，独立功能即时通知，失败�
   };
   await scan(5_000, data(true, true));
   assert.equal(h.notices().length, 2);
-  assert.match(h.notices()[1].payload.content, /Grid layout/);
+  assert.match(h.notices()[1].payload.content, /Open Four/);
   assert.doesNotMatch(h.notices()[1].payload.content, /搜尋/);
   await scan(65_000, data(true, true));
   await scan(109_000, data(false, true));
@@ -395,4 +396,121 @@ test('客户端整轮硬超时杀旧工作器，下一轮重建并隔离迟到IP
 test('整轮超时保留已收到页面，未完成目标显示失败', async () => {
   const h = harness(); h.client.scan = async () => { const e = Error('deadline'); e.results = [{ url, data: raw() }]; throw e; };
   await h.monitor.poll(); assert.equal(h.store.state._frontendRendered.health.completePages, 1);
+});
+
+const homeUrl = 'https://four.meme/en';
+const home = (labels = []) => raw({ url: homeUrl, buttons: ['All Tokens'], homeReady: true,
+  homeControls: ['All Tokens', ...labels],
+  navigation: ['4stock','contract','advanced','agentic'].map(p => ({ text: p, href: '/en/' + p })) });
+
+test('同页等待晚到控件，忽略行情，结构不稳按时放弃', async () => {
+  let time = 0;
+  const opts = { now: () => time, sleep: async ms => { time += ms; } };
+  const normalize = value => normalizeRenderedDom(value, homeUrl);
+  const result = await stableCapture(() => ({ ...home(time >= 1500 ? ['Search'] : []), mainText: 'Market ' + time }), normalize, opts);
+  assert.ok(result.homeControls.includes('Search'));
+  assert.equal(time, 2000);
+  time = 0;
+  await assert.rejects(stableCapture(() => home(time % 500 ? ['Filters'] : []), normalize, opts), /未稳定/);
+  assert.equal(time, 3000);
+  time = 0;
+  await assert.rejects(stableCapture(() => ({ ...home(), homeReady: false }), normalize, { ...opts, readyMs: 600 }), /工具栏/);
+});
+
+test('首页从固定工具栏发现新功能，过滤分页、钱包、交易及动态卡片', () => {
+  const { document } = parseHTML('<main><section role="toolbar"><button>Launchpad</button><button>Page 2</button><button>下一頁</button><button>第 1 頁</button><button>Connect Wallet</button><button>Buy</button><button>1.5 BNB</button></section><article><header><button>Dynamic Token</button></header></article></main>');
+  const sample = vm.runInNewContext('(' + collectRenderedDom.toString() + ')()', { document, location: { href: homeUrl } });
+  const data = normalizeRenderedDom({ ...sample, navigation: home().navigation }, homeUrl);
+  assert.deepEqual(data.signals.filter(x => x.startsWith('页面控件：')), ['页面控件：Launchpad']);
+});
+
+test('布局与筛选双向防抖，真实增删独立确认，忽略搜索大小写差异', async () => {
+  const h = harness(homeUrl, home(['Filters', 'Search','Normal Token']));
+  await h.monitor.poll();
+  const scan = async (time, labels) => {
+    h.time(time); h.result([{ url: homeUrl, data: home(['SEARCH', 'Open Four', ...labels]) }]);
+    await h.monitor.poll();
+  };
+  await scan(10000, ['Grid layout']);
+  assert.match(h.notices()[1].payload.content, /新增 1[\s\S]*Open Four/);
+  await scan(50000, []);
+  assert.match(h.notices()[2].payload.content, /移除 1[\s\S]*Normal Token/);
+  await scan(90000, ['Filters', 'Grid layout']);
+  await scan(160000, ['Filters']);
+  assert.equal(h.notices().length, 3);
+  await scan(170000, ['List layout']);
+  await scan(230000, ['List layout']);
+  await scan(290000, ['List layout']);
+  assert.equal(h.notices().length, 4);
+  assert.match(h.notices()[3].payload.content, /List layout[\s\S]*Filters/);
+  assert.doesNotMatch(h.notices()[3].payload.content, /SEARCH|Search/);
+});
+
+test('新入口独立复核，静态同名新路由、接口或文案加速，过期证据及单独资源变化无效', async () => {
+  const base = { pageRoutes: [], apiEndpoints: [], i18nHash: 'old', i18nStrings: {} };
+  for (const [patch, fast, age] of [
+    [{ pageRoutes: ['/en/launchpad'] }, true, 0],
+    [{ apiEndpoints: ['/api/launchpad/list'] }, true, 0],
+    [{ i18nHash: 'new', i18nStrings: { entry: 'Launchpad' } }, true, 0],
+    [{ pageRoutes: ['/en/launchpad'] }, false, 181000],
+    [{ assetContentHash: 'new' }, false, 0],
+    [{ pageRoutes: ['/en/launchpad-pro'] }, false, 0],
+  ]) {
+    const h = harness(homeUrl, home());
+    await h.monitor.poll();
+    const evidence = renderEvidence(base, { ...base, ...patch }, 1000);
+    const monitor = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [homeUrl], now: () => 1000 + age, evidenceFor: () => evidence });
+    h.result([{ url: homeUrl, data: home(['Launchpad']) }]);
+    await monitor.poll();
+    assert.equal(h.notices().length, fast ? 2 : 1);
+    assert.equal(!!h.store.state._frontendRendered.pages[homeUrl].needsConfirmation, !fast);
+    await monitor.poll(); await monitor.poll();
+    assert.equal(h.notices().length, 2);
+    assert.match(h.notices()[1].payload.content, /Launchpad/);
+  }
+});
+
+test('工作器异常携带退出信号、加载阶段及内存，后续仍可重建', async () => {
+  const child = new EventEmitter();
+  child.send = message => { child.message = message; };
+  child.kill = () => {};
+  const client = createRenderClient({ forkFn: () => child });
+  const work = client.scan([homeUrl]);
+  child.emit('message', { id: 1, type: 'progress', url: homeUrl, phase: 'details', rss: 10485760, heapUsed: 2097152 });
+  child.emit('exit', null, 'SIGABRT');
+  await assert.rejects(work, /SIGABRT.*details rss=10MB heap=2MB/);
+  client.close();
+});
+
+test('仅首次补齐已实测构建的搜索，新增业务与后续搜索移除仍推送', async () => {
+  const h = harness(homeUrl, { ...home(), captureVersion: 2 });
+  await h.monitor.poll();
+  await h.store.transaction(() => {
+    h.store.state._frontendRenderSchedule = { pages: { [homeUrl]: { fingerprint: '8069733ea7e04500' } } };
+  });
+  const scan = async (time, labels) => {
+    h.time(time); h.result([{ url: homeUrl, data: { ...home(labels), captureVersion: 2, stableCapture: true } }]);
+    await h.monitor.poll();
+  };
+  await scan(10000, ['Search', 'Open Four']);
+  assert.equal(h.notices().length, 2);
+  assert.match(h.notices()[1].payload.content, /Open Four/);
+  assert.doesNotMatch(h.notices()[1].payload.content, /Search/);
+  assert.ok(h.store.state._frontendRendered.pages[homeUrl].signals.includes('页面控件：Search'));
+  for (const time of [20000, 80000, 140000]) await scan(time, ['Open Four']);
+  assert.match(h.notices()[2].payload.content, /移除 1[\s\S]*Search/);
+});
+
+test('候选新入口失败后重新计数，跨重启复查，不重复推送', async () => {
+  const h = harness(homeUrl, home());
+  await h.monitor.poll();
+  const sample = [{ url: homeUrl, data: home(['Agent Treasury']) }];
+  h.result(sample); await h.monitor.poll();
+  h.result([{ url: homeUrl, error: 'offline' }]); await h.monitor.poll();
+  h.result(sample); await h.monitor.poll();
+  assert.equal(h.notices().length, 1);
+  const monitor = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [homeUrl] });
+  await monitor.poll(); await monitor.poll();
+  assert.equal(h.notices().length, 2);
+  assert.match(h.notices()[1].payload.content, /Agent Treasury/);
 });

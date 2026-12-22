@@ -63,7 +63,7 @@ export async function probeRenderSource(url, previous = {}, { fetchFn = fetch, t
 // All queue mutations are short serialized transactions, never spanning I/O.
 export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, probe = probeRenderSource,
   now = Date.now, fallbackMs = 60000, minGapMs = 1500, stopped = () => false, log = () => {}, wake = () => {},
-  staticFingerprint = () => '', optionalUrls = [], optionalFallbackUrls = [], autoRun = true }) {
+  staticFingerprint = () => '', optionalUrls = [], optionalFallbackUrls = [], secondaryFallbackMs = 300000, autoRun = true }) {
   const targets = [...new Set([...urls, ...optionalUrls])];
   // A successful static fetch may confirm the last known build once. On a
   // different build or representation, retain the independent source probe.
@@ -93,6 +93,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   }
   const core = new Set(urls);
   const periodic = new Set([...urls, ...optionalFallbackUrls]);
+  const auditDelay = url => periodic.has(url) ? fallbackMs : secondaryFallbackMs;
   let checking = false, running = false, closed = false, timer, writes = Promise.resolve();
   let lastCheckAt = 0, lastCheckDurationMs = 0, checkCount = 0, lastError = '', nextStartAt = 0;
   const recentChecks = [];
@@ -120,7 +121,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       }));
       for (const url of optionalUrls) {
         const staticHash = staticFingerprint(url);
-        if (staticHash) results.push({ url, staticHash });
+        results.push({ url, staticHash });
       }
       if (closed || stopped()) return false;
       await mutate(async state => {
@@ -133,11 +134,11 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
             : changedStatic;
           // Startup audit is staggered; retained DOM baselines are never reset.
           const nextAuditAt = old.nextAuditAt ?? (dom?.hash && core.has(url) ? start + urls.indexOf(url) * fallbackMs / urls.length : start);
-          const due = !dom?.hash || dom.candidateHash || dom.lastError || (periodic.has(url) && start >= nextAuditAt);
+          const due = !dom?.hash || dom.candidateHash || dom.needsConfirmation || dom.lastError || start >= nextAuditAt;
           const item = { ...old, ...(result || {}), staticHash: staticHash || old.staticHash || '', nextAuditAt, probeError: error || '', probeFailureAt: error ? old.probeFailureAt || start : 0 };
           if (sourceChanged || (due && !old.pending)) {
             item.revision = (old.revision || 0) + 1;
-            item.pending = true; item.reason = sourceChanged ? 'source-change' : dom?.candidateHash ? 'confirm-removal' : dom?.lastError ? 'retry' : 'audit';
+            item.pending = true; item.reason = sourceChanged ? 'source-change' : dom?.lastError ? 'retry' : dom?.candidateHash || dom?.needsConfirmation ? 'confirm-removal' : 'audit';
             item.queuedAt = old.pending ? old.queuedAt : start;
             item.detectedAt = sourceChanged ? start : old.detectedAt || 0;
             if (sourceChanged) item.retryAt = 0;
@@ -176,16 +177,20 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   }
   async function runNext() {
     if (running || closed || stopped() || now() < nextStartAt) return false;
-    const priority = p => p.reason === 'source-change' ? 0 : p.reason === 'confirm-removal' ? 1 : 2;
+    const priority = (url, p) => {
+      if (p.reason === 'source-change') return 0;
+      if (p.reason === 'confirm-removal') return 1;
+      return core.has(url) || now() - p.queuedAt >= fallbackMs ? 2 : 3;
+    };
     const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > now()))
-      .sort((a, b) => Number(core.has(b[0])) - Number(core.has(a[0])) || priority(a[1]) - priority(b[1]) || a[1].queuedAt - b[1].queuedAt);
+      .sort((a, b) => priority(...a) - priority(...b) || a[1].queuedAt - b[1].queuedAt);
     const job = available[0];
     if (!job) return false;
     const [url, request] = job;
     const otherLocale = url.replace(/\/(en|zh-TW)(?=\/|$)/, (_, locale) => locale === 'en' ? '/zh-TW' : '/en');
     // Collect a peer only when both change checks are already queued. Routine
     // audits of existing pages keep their previous independent cadence.
-    const peer = available.find(([target, item]) => target !== url && target === otherLocale
+    const peer = !url.endsWith('/advanced') && available.find(([target, item]) => target !== url && target === otherLocale
       && item.reason === request.reason && (item.reason !== 'audit' || !core.has(url)));
     const batch = peer ? [job, peer] : [job];
     running = true; const startedAt = now();
@@ -205,10 +210,10 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           }
           item.lastRenderAt = now(); item.lastQueueDelayMs = startedAt - scheduled.queuedAt;
           item.lastRenderDurationMs = now() - startedAt; item.lastError = '';
-          item.nextAuditAt = now() + fallbackMs;
+          item.nextAuditAt = now() + auditDelay(target);
           // An observation made during this render must survive its completion.
           if (item.revision === scheduled.revision) {
-            item.pending = !!dom.candidateHash; item.retryAt = 0;
+            item.pending = !!(dom.candidateHash || dom.needsConfirmation); item.retryAt = 0;
             if (item.pending) { item.reason = 'confirm-removal'; item.queuedAt = now(); }
           }
         }

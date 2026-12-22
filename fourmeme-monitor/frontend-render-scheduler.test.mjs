@@ -194,3 +194,26 @@ test('静态成功页只确认一次刚观察到的同版资源，过期、跳�
   assert.equal(calls, 5);
   scheduler.close();
 });
+
+test('补充页无静态数据仍可五分钟兜底，保留原有活动和核心周期', async () => {
+  const h = harness();
+  const u = 'https://four.meme/en/bridge';
+  const s = createRenderScheduler({ ...h.options, urls: [], optionalUrls: [u], staticFingerprint: () => '' });
+  await s.poll(); await s.runNext();
+  h.time(61000); await s.poll(); await s.runNext();
+  assert.deepEqual(h.calls, [[u]]);
+  h.time(301000); await s.poll(); await s.runNext();
+  assert.deepEqual(h.calls, [[u], [u]]);
+});
+
+test('新控件需复查时优先调度，确认后停止重复入队', async () => {
+  const h = harness(), u = urls[0];
+  const s = createRenderScheduler({ ...h.options, urls: [u] });
+  await h.store.transaction(() => { h.store.state._frontendRendered.pages[u].needsConfirmation = true; });
+  await s.poll(); await s.runNext(); await s.poll(); await s.runNext();
+  assert.deepEqual(h.calls, [[u]]);
+  h.time(5000);
+  await h.store.transaction(() => { h.store.state._frontendRendered.pages[u].needsConfirmation = true; });
+  await s.poll(); await s.runNext(); await s.poll(); await s.runNext();
+  assert.deepEqual(h.calls, [[u], [u]]);
+});

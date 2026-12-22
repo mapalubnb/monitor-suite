@@ -1,6 +1,7 @@
 import { chromium } from 'playwright-core';
 import { existsSync } from 'node:fs';
 import { setPriority } from 'node:os';
+import { stableCapture } from './frontend-render-policy.mjs';
 import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS } from './frontend-render.mjs';
 
 let server, browser, context, page, busy = false;
@@ -60,19 +61,21 @@ async function scan(urls, id) {
   const results = [], queue = [...urls];
   while (queue.length) {
     const url = queue.shift();
+    const stage = phase => {
+      const { rss, heapUsed } = process.memoryUsage();
+      process.send?.({ type: 'progress', id, url, phase, rss, heapUsed });
+    };
+    stage('navigate');
     if (!page || page.isClosed()) page = await context.newPage();
     try {
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
       if (!response?.ok()) throw Error(`页面HTTP ${response?.status() || 0}`);
-      const deadline = Date.now() + 10000;
-      let data, error;
-      do {
-        data = await page.evaluate(collectRenderedDom);
-        try { normalizeRenderedDom(data, url); error = null; break; } catch (e) { error = e; }
-        await new Promise(resolve => setTimeout(resolve, 200));
-      } while (Date.now() < deadline);
-      if (error) throw error;
-      await readInteractiveDetails(page, data, url, deadline);
+      stage('structure');
+      const data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url));
+      data.stableCapture = true;
+      stage('details');
+      await readInteractiveDetails(page, data, url, Date.now() + 5000);
+      stage('complete');
       results.push({ url, data });
     } catch (error) { results.push({ url, error: error.message.split('\n')[0].slice(0, 300) }); }
     finally {
