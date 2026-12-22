@@ -161,6 +161,43 @@ test('真实功能新增立即入队，删除需两次连续成功确认', async
   assert.match(h.notices()[2].payload.content, /新模式/);
 });
 
+test('英文首页 Search 短时增删静默，持续变化双向只报一次，不延迟其他新增', async () => {
+  const u = 'https://four.meme/en';
+  const navigation = ['/4stock', '/contract', '/advanced', '/agentic'].map(p => ({ text: p, href: '/en' + p }));
+  const data = (search, grid) => raw({ url: u, navigation, buttons: ['All Tokens'],
+    homeControls: ['All Tokens', ...(search ? ['Search'] : []), ...(grid ? ['Grid layout'] : [])] });
+  const h = harness(u, data(false, false));
+  await h.monitor.poll();
+  const scan = async (at, search, grid = true) => {
+    h.time(at); h.result([{ url: u, data: data(search, grid) }]); await h.monitor.poll();
+  };
+  // 线上相隔约 81 秒的新增和移除，两次缺失已满足旧版普通移除条件。
+  await scan(5_000, true, false);
+  await scan(45_000, false, false);
+  await scan(86_069, false, false);
+  assert.equal(h.notices().length, 1);
+  await scan(100_000, true);
+  assert.equal(h.notices().length, 2);
+  assert.match(h.notices()[1].payload.content, /Grid layout/);
+  assert.doesNotMatch(h.notices()[1].payload.content, /Search/);
+  await scan(150_000, true);
+  await scan(219_999, true);
+  assert.equal(h.notices().length, 2);
+  await scan(220_000, true);
+  await scan(260_000, false);
+  await scan(300_000, false);
+  await scan(340_000, true);
+  assert.equal(h.notices().length, 3);
+  assert.match(h.notices()[2].payload.content, /新增 1[\s\S]*页面控件：Search/);
+  await scan(400_000, false);
+  await scan(520_000, false);
+  assert.equal(h.notices().length, 3);
+  await scan(560_000, false);
+  await scan(600_000, false);
+  assert.equal(h.notices().length, 4);
+  assert.match(h.notices()[3].payload.content, /移除 1[\s\S]*页面控件：Search/);
+});
+
 test('繁中首页搜尋双向稳态确认，独立功能即时通知，失败中断且重启续接', async () => {
   const u = 'https://four.meme/zh-TW';
   const navigation = ['/4stock', '/contract', '/advanced', '/agentic'].map(p => ({ text: p, href: '/zh-TW' + p }));
