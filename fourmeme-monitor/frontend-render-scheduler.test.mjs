@@ -255,3 +255,19 @@ test('动态详情仅取同语言站内数字模板，目录撤下后不再执�
   assert.equal(await s.runNext(), false);
   assert.deepEqual(h.calls, [[catalog]]);
 });
+
+test('详情页到期重试不再等待五分钟，未到期时让位给其他巡检', async () => {
+  const h = harness(), catalog = 'https://four.meme/en/contract', detail = catalog + '/123';
+  const pages = h.store.state._frontendRendered.pages;
+  pages[catalog] = { hash: 'entry', signalUrls: { label: detail } };
+  const other = 'https://four.meme/en/announcement';
+  const s = createRenderScheduler({ ...h.options, urls: [], optionalUrls: [catalog, other] });
+  h.store.state._frontendRenderSchedule = { pages: {
+    [detail]: { pending: true, reason: 'retry', queuedAt: 1000, retryAt: 61000 },
+    [other]: { pending: true, reason: 'audit', queuedAt: 59000 }
+  } };
+  h.time(60000); await s.runNext();
+  h.store.state._frontendRenderSchedule.pages[other].pending = true;
+  h.time(61000); await s.runNext();
+  assert.deepEqual(h.calls, [[other], [detail]]);
+});

@@ -171,6 +171,14 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
       && !el.closest('[class*="ticker"]');
     return false;
   }).map(controlLabel) : [];
+  // These public profiles only consume list controls, tabs and template
+  // copy. Avoid walking live token feeds for unused form fields on each read.
+  if (ranking || token || details) return {
+    url: location.href, mainText: main ? text(main).slice(0, 20000) : '',
+    listControls, tabs: read('[role="tab"]').map(text),
+    ...(details ? { headings: read(headings).map(text), labels: read('label,legend,p').map(text) } : {}),
+    ...(ranking ? { exampleToken: read('a[href*="/token/"]').map(a => a.getAttribute('href')).find(href => /\/token\/0x[a-f\d]{40}$/i.test(href)) } : {}),
+  };
   const toolbar = '.segmented.min-w-max,.icon-pill-group,[role="toolbar"],[role="tablist"]';
   // Discover new actions in persistent controls only, never the token feed.
   const toolbarControls = home ? read('button,[role="button"],[role="tab"],a[href]').filter(el =>
@@ -179,8 +187,6 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
   return {
     url: location.href,
     mainText: main ? text(main).slice(0, 20000) : '',
-    ...(ranking || details || token ? { listControls } : {}),
-    ...(ranking ? { exampleToken: read('a[href*="/token/"]').map(a => a.getAttribute('href')).find(href => /\/token\/0x[a-f\d]{40}$/i.test(href)) } : {}),
     ...(layer === 'open-form' ? { templates: [...(main?.querySelectorAll('button') || [])].filter(visible).map(el => [...el.querySelectorAll('[title]')].map(x => x.getAttribute('title')))
       .filter(values => values.length >= 3).map(values => [values[0], values.at(-1)]) } : {}),
     ...(advanced ? { advancedBoardReady } : {}),

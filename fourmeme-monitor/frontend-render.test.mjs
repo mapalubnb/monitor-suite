@@ -625,3 +625,16 @@ test('开放表单异步列表空窗保留模板，新增模板独立推送', as
   h.result([{ url, data: page([first, ['New Mode', 'Agent Wallet']]) }]); await h.monitor.poll();
   assert.match(h.notices()[1].payload.content, /New Mode/);
 });
+
+test('代币页分阶段出现交易和气泡图，仍须连续三次一致，持续抖动拒绝覆盖', async () => {
+  let time = 0, stable = 0;
+  const options = { now: () => time, sleep: ms => { time += ms; }, settleMs: 7000 };
+  const result = await stableCapture(() => {
+    if (time >= 3500) stable++;
+    return { hash: time < 3500 ? String(time) : 'trade+chart' };
+  }, s => s, options);
+  assert.equal(result.hash, 'trade+chart');
+  assert.equal(stable, 3);
+  time = 0;
+  await assert.rejects(stableCapture(() => ({ hash: String(time) }), s => s, options), /未稳定/);
+});

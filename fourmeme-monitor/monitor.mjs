@@ -1,6 +1,6 @@
 import { recordHealth, runtimeHealth, sample as timingSample, progressHealth } from '../shared/runtime-health.mjs';
 import { formatBeijingTime, formatDisplayText } from "../shared/display-format.cjs";
-import { createRpcControl, rpcReadLane, RPC_BATCH_SIZE } from "../shared/rpc-control.mjs";
+import { createRpcControl, rpcReadLane, RPC_BATCH_SIZE, shareLiveBatches } from "../shared/rpc-control.mjs";
 import { readSnapshot, createSnapshotStore } from "../shared/snapshot-store.cjs";
 import { recoverLiveCursor } from "../shared/scan-recovery.mjs";
 import { createActorStateCoordinator } from './actor-state.mjs';
@@ -683,6 +683,7 @@ function scheduleRuntimeMetricsWrite() {
       memory: { rss: memory.rss, heapUsed: memory.heapUsed, heapTotal: memory.heapTotal },
       modules: modulesSummary,
       rpc: rpcControl.summary(),
+      reuse: { ...reuseMetrics },
       http: fourmemeHttp.snapshot(),
       github: githubMonitor.summary(),
       safe: fourmemeSafeMonitor.summary(),
@@ -866,16 +867,19 @@ function pruneFrontendSnapshot(data) {
     changed = true;
   }
 
+  let retained;
   for (const [key, page] of Object.entries(data.frontendPages)) {
     const canonical = page?.originalUrl ? canonicalFrontendUrl(page.originalUrl) : "";
     const configured = CONFIG.monitorUrls.includes(canonical) && isConfiguredFrontendUrl(canonical);
     if (!canonical || (!configured && !isDiscoverableFrontendUrl(canonical))) {
-      delete data.frontendPages[key];
+      retained ??= { ...data.frontendPages };
+      delete retained[key];
       if (data._frontendFailCounts) delete data._frontendFailCounts[key];
       changed = true;
     }
   }
 
+  if (retained) data.frontendPages = retained;
   return changed;
 }
 
@@ -1003,18 +1007,24 @@ function mergeExternalFrontendRouteState(data = snapshot) {
 let persistedFrontendPages;
 let lastWrittenSnapshotMtime = -1;
 const snapshotJsonCache = new Map();
-const cachedFields = new Set(["frontendPages", "_frontendAssetStore", "_frontendStaticIndex", "_globalI18nResourceWatch"]);
+const immutableFields = new Set(["frontendPages", "_frontendAssetStore", "_frontendStaticIndex",
+  "_frontendRendered", "_frontendRenderSchedule", "openFourTemplates", "contractFingerprints", "_globalI18nResourceWatch"]);
 function encodeSnapshotField(key, value) {
   const cached = snapshotJsonCache.get(key);
-  const json = cachedFields.has(key) && cached?.value === value ? cached.json : JSON.stringify(value);
-  if (cachedFields.has(key)) snapshotJsonCache.set(key, { value, json });
+  const json = immutableFields.has(key) && cached?.value === value ? cached.json : JSON.stringify(value);
+  if (immutableFields.has(key)) snapshotJsonCache.set(key, { value, json });
   return json;
 }
 let snapshotStore, snapshotStorePath;
 function getSnapshotStore() {
-  if (snapshotStorePath !== CONFIG.snapshotFile) { snapshotStorePath = CONFIG.snapshotFile; snapshotStore = createSnapshotStore(snapshotStorePath); }
+  if (snapshotStorePath !== CONFIG.snapshotFile) {
+    snapshotStorePath = CONFIG.snapshotFile;
+    // Smaller atomic manifest. Unchanged fields keep their content-addressed blobs.
+    snapshotStore = createSnapshotStore(snapshotStorePath, { threshold: 8192 });
+  }
   return snapshotStore;
 }
+let templateHeartbeat;
 function persistMonitorSnapshot(data) {
   if (data.frontendPages !== persistedFrontendPages) frontendSnapshotRevision++;
   const startedAt = Date.now();
@@ -1022,6 +1032,9 @@ function persistMonitorSnapshot(data) {
   data._schemaVersion = CURRENT_SCHEMA_VERSION;
   data._atomicNotifications = true;
   data.lastCheck = ts();
+  if (templateHeartbeat && templateHeartbeat > (data.openFourTemplatesLastPollAt || '')) {
+    data.openFourTemplatesLastPollAt = templateHeartbeat;
+  }
   getSnapshotStore().write(compactFrontendSnapshotForDisk(data), encodeSnapshotField);
   lastWrittenSnapshotMtime = statSync(CONFIG.snapshotFile).mtimeMs;
   persistedFrontendPages = data.frontendPages;
@@ -1568,11 +1581,14 @@ async function bscRpcBatch(calls, { strictIdentity = false } = {}) {
   if (calls.length === 0) return [];
   if (calls.length > RPC_BATCH_SIZE) {
     const results = [];
-    for (let i = 0; i < calls.length; i += RPC_BATCH_SIZE) results.push(...await bscRpcBatch(calls.slice(i, i + RPC_BATCH_SIZE)));
+    for (let i = 0; i < calls.length; i += RPC_BATCH_SIZE) {
+      if (i && rpcRequestPolicy(calls).history) await new Promise(resolve => setImmediate(resolve));
+      results.push(...await bscRpcBatch(calls.slice(i, i + RPC_BATCH_SIZE), { strictIdentity }));
+    }
     return results;
   }
   // 单条也走 batch 逻辑，保持统一的错误语义（失败返回 null 而非抛异常）
-  if (calls.length === 1) {
+  if (calls.length === 1 && !strictIdentity) {
     try {
       const result = await bscRpcCall(calls[0].method, calls[0].params);
       return [result];
@@ -2218,7 +2234,7 @@ function discoverFrontendUrlsFromPages(pages, knownUrls = []) {
   return discovered;
 }
 
-function extractTextContent(html, ranking = false) {
+function extractTextContent(html, ranking = false, parsed = null) {
   const raw = String(html || "");
   const fallback = () => stripHtmlTagsPreservingQuotedGt(raw
     .replace(/<!--[\s\S]*?-->/g, " ")
@@ -2229,7 +2245,7 @@ function extractTextContent(html, ranking = false) {
     .replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
   try {
-    const { document } = parseHTML(raw);
+    const { document } = parsed || parseHTML(raw);
     for (const node of document.querySelectorAll("script,style,noscript,template,svg,canvas")) {
       node.remove();
     }
@@ -2253,8 +2269,8 @@ function extractTextContent(html, ranking = false) {
       for (const child of node.childNodes || []) visit(child);
     };
     visit(root);
-    const parsed = texts.join(" ").replace(/\s+/g, " ").trim();
-    return parsed || fallback();
+    const content = texts.join(" ").replace(/\s+/g, " ").trim();
+    return content || fallback();
   } catch {
     return fallback();
   }
@@ -2293,12 +2309,12 @@ function stripHtmlTagsPreservingQuotedGt(input) {
   return out;
 }
 
-function extractHrefRoutesFromHtml(html) {
+function extractHrefRoutesFromHtml(html, parsed = null) {
   const routes = [];
   const raw = String(html || "");
   const maxLinks = readPositiveIntEnv("FOURMEME_FRONTEND_MAX_HREFS", 500);
   try {
-    const { document } = parseHTML(raw);
+    const { document } = parsed || parseHTML(raw);
     for (const a of document.querySelectorAll("a[href]")) {
       if (routes.length >= maxLinks) break;
       const href = a.getAttribute("href");
@@ -3311,6 +3327,8 @@ function findBalancedExpressionEnd(text, start, open = "(", close = ")") {
   return -1;
 }
 
+const reuseMetrics = { dictionaries: 0, routes: 0, documents: 0, rpcItems: 0 };
+const dictionaryCache = new Map();
 function parseI18nResourcesCandidate(rawCandidate, { logFailure = false, decode = false } = {}) {
   const original = String(rawCandidate || "");
   const variants = [decode ? decodeJsStringFragment(original) : original];
@@ -3330,6 +3348,12 @@ function parseI18nResourcesCandidate(rawCandidate, { logFailure = false, decode 
       continue;
     }
     const resourcesJson = unescaped.slice(objStart, objEnd);
+    // Exact JS payload, before normalization. Never hide changes to raw copy.
+    const cacheKey = md5(resourcesJson);
+    if (dictionaryCache.has(cacheKey)) {
+      reuseMetrics.dictionaries++;
+      return dictionaryCache.get(cacheKey);
+    }
     try {
       const sanitized = resourcesJson.replace(/[\x00-\x1f]/g, (ch) => {
         const map = {'\n': '\\n', '\r': '\\r', '\t': '\\t', '\b': '\\b', '\f': '\\f'};
@@ -3343,7 +3367,10 @@ function parseI18nResourcesCandidate(rawCandidate, { logFailure = false, decode 
         }
       }
       if (Object.keys(allStrings).length < 20) return null;
-      return { i18nStrings: allStrings, i18nHash: stableI18nHash(allStrings) };
+      const result = Object.freeze({ i18nStrings: Object.freeze(allStrings), i18nHash: stableI18nHash(allStrings) });
+      if (dictionaryCache.size >= 12) dictionaryCache.delete(dictionaryCache.keys().next().value);
+      dictionaryCache.set(cacheKey, result);
+      return result;
     } catch (err) {
       if (logFailure) logI18nParseFailure(err, resourcesJson);
       searchFrom = objEnd;
@@ -3780,8 +3807,7 @@ function registerGlobalI18nResourceWatch(state, group) {
 
 function i18nSearchIndex(strings, cache) {
   if (!cache.has(strings)) {
-    const text = strings.join("\n");
-    cache.set(strings, { text, lowerText: text.toLowerCase(), normalizedText: normalizeI18nSearchText(text) });
+    cache.set(strings, { lowerText: strings.join("\n").toLowerCase() });
   }
   return cache.get(strings);
 }
@@ -3800,14 +3826,18 @@ function globalI18nWatchKeywords(item = {}) {
 function routeMatchesGlobalI18nWatch(route, item) {
   const normalized = normalizeRouteString(route).toLowerCase();
   if (!normalized) return false;
-  return globalI18nWatchKeywords(item).namespaces.some(ns => ns && normalized.includes(ns.toLowerCase()));
+  const namespaces = item.namespaces?.length ? item.namespaces : [item.primaryNamespace];
+  return namespaces.some(ns => ns && normalized.includes(ns.toLowerCase()));
 }
 
 function assetStringsMatchGlobalI18nWatch(strings = [], item, cache = new Map()) {
-  const { text, lowerText, normalizedText } = i18nSearchIndex(strings, cache);
-  if (!text) return null;
+  const index = i18nSearchIndex(strings, cache);
+  const { lowerText } = index;
+  if (!lowerText) return null;
   const { namespaces, keys, sampleValues } = globalI18nWatchKeywords(item);
   const namespaceHits = namespaces.filter(ns => ns && lowerText.includes(ns.toLowerCase()));
+  if (!namespaceHits.length) return null;
+  const normalizedText = index.normalizedText ??= normalizeI18nSearchText(lowerText);
   const keyHits = keys.filter(key => lowerText.includes(String(key).toLowerCase())).slice(0, 5);
   const valueHits = sampleValues.filter(value => normalizedText.includes(normalizeI18nSearchText(value))).slice(0, 5);
   if (namespaceHits.length > 0 && (keyHits.length > 0 || valueHits.length > 0)) {
@@ -4327,8 +4357,11 @@ function* globalI18nStaticSteps(item, state = snapshot, cache = new Map()) {
   for (const asset of Object.values(index.assets)) {
     yield;
     const strings = asset.strings || [];
-    const { text, lowerText, normalizedText } = i18nSearchIndex(strings, cache);
+    const search = i18nSearchIndex(strings, cache);
+    const { lowerText } = search;
     const keyHits = keys.filter(key => lowerText.includes(String(key).toLowerCase())).slice(0, 5);
+    if (!keyHits.length) continue;
+    const normalizedText = search.normalizedText ??= normalizeI18nSearchText(lowerText);
     const valueHits = sampleValues.filter(value => normalizedText.includes(normalizeI18nSearchText(value))).slice(0, 5);
     const routeHits = (asset.routes || []).filter(route => routeMatchesGlobalI18nWatch(route, item)).slice(0, 5);
     const pathHit = namespaces.some(ns => ns && asset.path.toLowerCase().includes(ns.toLowerCase()));
@@ -4492,7 +4525,8 @@ function groupActivityRouteNotifications(notifications) {
 
 /* ── 路由/端点发现 ── */
 
-function extractRouteSignals(html, assetContents, nextData) {
+const assetRouteCache = new Map();
+function extractRouteSignals(html, assetContents, nextData, hrefs) {
   const pageRoutes = new Set();
   const apiEndpoints = new Set();
 
@@ -4511,7 +4545,7 @@ function extractRouteSignals(html, assetContents, nextData) {
   }
 
   // 2. 从 HTML 中提取内部链接（排除静态资源路径）
-  for (const href of extractHrefRoutesFromHtml(html)) {
+  for (const href of hrefs ?? extractHrefRoutesFromHtml(html)) {
     const path = normalizeRouteString(href).split("?")[0];
     if (isTrackableRouteString(path)) {
       pageRoutes.add(path);
@@ -4522,20 +4556,36 @@ function extractRouteSignals(html, assetContents, nextData) {
   if (assetContents) {
     for (const [, data] of Object.entries(assetContents)) {
       if (!data.strings) continue;
-      for (const s of data.strings) {
-        const normalized = normalizeRouteString(s);
-        if (!normalized) continue;
-        // API 端点: /api/xxx, /meme-api/xxx, /mapi/xxx, /v1/xxx, /blog/v1/xxx
-        if (isApiOrEndpointRoute(normalized) && normalized.length < 220) {
-          apiEndpoints.add(normalized);
-          continue;
-        }
-        // Next.js 页面路由: /xxx or /xxx/[param]
-        if (/^\/[a-zA-Z][\w-]*(\/[\w[\]-]*)*$/.test(normalized) && normalized.length < 100 && isTrackableRouteString(normalized)) {
-          pageRoutes.add(normalized);
+      let signals = data.contentHash && assetRouteCache.get(data.contentHash);
+      if (signals) reuseMetrics.routes++;
+      else {
+        signals = extractAssetRoutes(data.strings);
+        if (data.contentHash) {
+          if (assetRouteCache.size >= 384) assetRouteCache.delete(assetRouteCache.keys().next().value);
+          assetRouteCache.set(data.contentHash, signals);
         }
       }
+      for (const route of signals.routes) pageRoutes.add(route);
+      for (const endpoint of signals.endpoints) apiEndpoints.add(endpoint);
     }
+  }
+
+  function extractAssetRoutes(strings) {
+    const pageRoutes = new Set(), apiEndpoints = new Set();
+    for (const s of strings) {
+      const normalized = normalizeRouteString(s);
+      if (!normalized) continue;
+      // API 端点: /api/xxx, /meme-api/xxx, /mapi/xxx, /v1/xxx, /blog/v1/xxx
+      if (isApiOrEndpointRoute(normalized) && normalized.length < 220) {
+        apiEndpoints.add(normalized);
+        continue;
+      }
+      // Next.js 页面路由: /xxx or /xxx/[param]
+      if (/^\/[a-zA-Z][\w-]*(\/[\w[\]-]*)*$/.test(normalized) && normalized.length < 100 && isTrackableRouteString(normalized)) {
+        pageRoutes.add(normalized);
+      }
+    }
+    return { routes: pageRoutes, endpoints: apiEndpoints };
   }
 
   const routes = [...pageRoutes].sort();
@@ -4696,7 +4746,8 @@ function buildGlobalFrontendRouteNotification(change = {}) {
  * 从 HTML 中提取所有可离线分析的特征（资源文件列表、文案、nextData 等）。
  * 类似 Flap 的 extractPageFeatures()。
  */
-function extractPageFeatures(html, url) {
+const documentCache = new Map();
+function extractPageFeatures(html, url, htmlHash = md5(html)) {
   const baseUrl = new URL(url).origin;
   const features = {
     assetFiles: [],   // 排序后的资源路径列表（不含 query）
@@ -4707,7 +4758,7 @@ function extractPageFeatures(html, url) {
     nextData: null,
     nextDataHash: null,
     html,             // 保留原始 HTML 供路由提取等用
-    htmlHash: md5(html),
+    htmlHash,
   };
 
   // __NEXT_DATA__
@@ -4732,7 +4783,26 @@ function extractPageFeatures(html, url) {
   // 页面文案
   const ranking = /\/ranking\/?$/.test(new URL(url).pathname);
   if (ranking) features.rankingTextVersion = 1;
-  features.textContent = extractTextContent(html, ranking);
+  // Only the text/link pass ignores inert Next flight script bodies. The
+  // original response still feeds asset, i18n, probe and Next data checks.
+  const markup = html.replace(/(<script(?:\s[^<>]*)?>)self\.__next_f\.push\([^<]*?\)(<\/script>)/gi, '$1$2');
+  const key = md5(markup);
+  const cached = documentCache.get(url);
+  if (cached?.key === key) {
+    reuseMetrics.documents++;
+    features.hrefs = [...cached.hrefs];
+    features.textContent = cached.text;
+  } else {
+    let parsed;
+    try { parsed = parseHTML(html); } catch { /* Both extractors have independent fallbacks. */ }
+    // Collect links before removing hidden elements and market rows.
+    features.hrefs = extractHrefRoutesFromHtml(html, parsed);
+    features.textContent = extractTextContent(html, ranking, parsed);
+    if (parsed && features.textContent.length <= 65536) {
+      if (documentCache.size >= 64) documentCache.delete(documentCache.keys().next().value);
+      documentCache.set(url, { key, hrefs: [...features.hrefs], text: features.textContent });
+    }
+  }
   features.contentHash = md5(features.textContent);
 
   return features;
@@ -4914,7 +4984,7 @@ async function fetchFrontendData(url, oldFeatures = null, assetCache = null) {
     }
 
     // 第一层：纯解析
-    features = extractPageFeatures(html, url);
+    features = extractPageFeatures(html, url, htmlHash);
     features.htmlEtag = res.headers.get("etag") || "";
     features.htmlLastModified = res.headers.get("last-modified") || "";
     features.fetchMeta = { status: res.status, durationMs: Date.now() - startedAt };
@@ -5010,7 +5080,8 @@ async function fetchFrontendData(url, oldFeatures = null, assetCache = null) {
   }
 
   // 提取路由/端点（利用 HTML + nextData，assetContents 为可选增强）
-  const routeSignals = extractRouteSignals(features.html, features.assetContents, features.nextData);
+  const routeSignals = extractRouteSignals(features.html, features.assetContents, features.nextData, features.hrefs);
+  delete features.hrefs;
   features.pageRoutes = routeSignals.routes;
   features.apiEndpoints = routeSignals.endpoints;
   features.routes = routeSignals.combined;
@@ -6704,8 +6775,9 @@ async function runOpenFourTemplateCheck() {
   const changes = diffOpenFourTemplates(snapshot.openFourTemplates, templates);
   const hasChanges = changes.added.length > 0 || changes.statusChanged.length > 0;
   const snapshotChanged = !jsonEqual(snapshot.openFourTemplates, templates);
-  snapshot.openFourTemplates = templates;
-  snapshot.openFourTemplatesLastPollAt = new Date().toISOString();
+  if (snapshotChanged) snapshot.openFourTemplates = templates;
+  if (snapshotChanged || hasChanges) snapshot.openFourTemplatesLastPollAt = new Date().toISOString();
+  else templateHeartbeat = new Date().toISOString(); // piggyback on the next atomic commit
 
   if (hasChanges) {
     const count = changes.added.length + changes.statusChanged.length;
@@ -8242,6 +8314,43 @@ function validateActorBlocks(calls, blocks) {
   });
 }
 
+// Only validated, unpinned live block bodies can overlap. Every consumer
+// still validates chain continuity and reads its own final boundary.
+function createLiveBlockReader(onReuse = () => {}) {
+  const join = shareLiveBatches(async (calls, options) => {
+    options.fresh = calls.length;
+    // An already pending middle height can split the fresh subset. Keep
+    // the native validator's contiguous-range contract on each transport.
+    const blocks = [];
+    for (let first = 0; first < calls.length;) {
+      let end = first + 1;
+      while (end < calls.length && BigInt(calls[end].params[0]) === BigInt(calls[end - 1].params[0]) + 1n) end++;
+      const group = calls.slice(first, end);
+      const rows = await options.read(group);
+      validateActorBlocks(group, rows);
+      blocks.push(...rows);
+      first = end;
+    }
+    return blocks;
+  });
+  return async (calls, read, history = false) => {
+    if (history || !calls.length || !calls.every(c => c.method === 'eth_getBlockByNumber'
+        && c.params?.[1] === true && /^0x[\da-f]+$/i.test(c.params[0]))) return read(calls);
+    const blocks = [];
+    for (let i = 0; i < calls.length; i += RPC_BATCH_SIZE) {
+      const chunk = calls.slice(i, i + RPC_BATCH_SIZE);
+      const options = { read, requireAllResults: true, fresh: 0 };
+      const rows = await join(chunk, options);
+      validateActorBlocks(chunk, rows);
+      onReuse(chunk.length - options.fresh);
+      blocks.push(...rows);
+    }
+    validateActorBlocks(calls, blocks);
+    return blocks;
+  };
+}
+const readLiveBlocks = createLiveBlockReader(n => { reuseMetrics.rpcItems += n; });
+
 async function fetchActorBlockActions(fromBlock, toBlock, context, state, rpcBatchFn = bscRpcBatch) {
   const blockCalls = [];
   for (let n = fromBlock; n <= toBlock; n++) {
@@ -8251,10 +8360,14 @@ async function fetchActorBlockActions(fromBlock, toBlock, context, state, rpcBat
     .filter(([, actor]) => isCreatorActionActor(actor))
     .map(([address]) => normalizeAddress(address))
     .filter(Boolean);
-  const blocks = rpcBatchFn === bscRpcBatch
-    ? await fetchValidatedActorBlocks(blockCalls, actorAddresses)
-    : await rpcBatchFn(blockCalls);
-  if (actorAddresses.length || rpcBatchFn !== bscRpcBatch) validateActorBlocks(blockCalls, blocks);
+  let blocks = [];
+  if (rpcBatchFn !== bscRpcBatch) {
+    blocks = await rpcBatchFn(blockCalls);
+    validateActorBlocks(blockCalls, blocks);
+  } else if (actorAddresses.length) {
+    blocks = await readLiveBlocks(blockCalls, calls => fetchValidatedActorBlocks(calls, actorAddresses),
+      rpcRequestPolicy(blockCalls).history);
+  }
   if (state.lastBlockHash && blocks[0] && blocks[0].parentHash !== state.lastBlockHash) throw new Error("创建者批次与游标分叉不一致");
   const seen = new Set(state.seenTxs || []);
   const actions = [];
@@ -8884,9 +8997,11 @@ function startActorBlockFeed(actorRunner) {
 /* ── 全局状态 ── */
 const monitorStore = createTransactionalOutbox({
   initial: loadSnapshot() || {},
-  immutableFields: new Set(['_frontendStaticIndex']),
+  immutableFields,
   persist: persistMonitorSnapshot,
   deliver: async (payload, deliveryOptions) => {
+    const entry = monitorStore.state._notificationOutbox?.find(item => item.id === deliveryOptions.deliveryId);
+    const started = Date.now();
     const send = (p, options) => deliverNotification({ ...p, cardOpts: { ...p.cardOpts, ...options } });
     const id = payload.fourmemeAddress?.safeExecution || payload.fourmemeSafe?.changes?.length === 1
       ? await deliverSafeExecutionCard({ store: monitorStore, payload, options: deliveryOptions, send, log,
@@ -8894,6 +9009,11 @@ const monitorStore = createTransactionalOutbox({
         edit: (messageId, p) => patchCardViaApi(messageId, p.title, notificationUrlLine(p.url, p.cardOpts) + p.content, p.template, p.diffFilePath, p.cardOpts),
       })
       : await send(payload, deliveryOptions);
+    if (id && entry) {
+      const channel = /前端/.test(payload.moduleContext || '') ? 'frontend' : payload.github ? 'github'
+        : payload.fourmemeAddress ? 'addresses' : payload.fourmemeSafe ? 'safe' : 'other';
+      log(`[投递计时] ${channel} 入队至回执 ${Date.now() - entry.createdAt}ms，本次发送 ${Date.now() - started}ms，已重试 ${entry.attempts} 次`);
+    }
     if (id && payload.github) {
       githubMonitor.recordDelivery(payload);
       log(`[GitHub 送达] ${payload.github.repo} ${payload.github.kind}｜发现至送达 ${Date.now() - payload.github.detectedAt}ms`);
@@ -9046,9 +9166,11 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
       return;
     }
     running = true;
+    let consecutive = 0;
     try {
       do {
         pending = false;
+        consecutive++;
         const metricSample = { moduleName: name, durationMs: 0, requestCount: 0, backoffCount: 0, errorCount: 0 };
         const startedAt = Date.now();
         try {
@@ -9140,6 +9262,9 @@ function createModuleRunner(name, fn, intervalMs, transactional = true, options 
           // A first pass is complete even if WSS has already queued another pass.
           resolveFirstRun(firstRunStatus);
         }
+        // Coalesce queued ticks and WSS wakes while giving pending I/O and
+        // notification callbacks a turn before a saturated runner repeats.
+        if (pending && consecutive > 1 && !monitorStopping) await new Promise(resolve => setImmediate(resolve));
       } while (pending && !monitorStopping);
     } finally {
       running = false;
@@ -9203,6 +9328,7 @@ async function runFrontendCheck() {
   frontendMetrics.lastRunAt = Date.now();
   const prunedBeforeRun = pruneFrontendSnapshot(snapshot);
   const oldPages = snapshot.frontendPages || {};
+  const updatedPages = { ...oldPages };
   const { pages: newPages, failedUrls, failedDetails = [], discoveryHistoryChanged = false, pendingRoutePages = [] } = await fetchFrontendDataWithDiscovery(oldPages);
   frontendStage('compare');
   frontendMetrics.success = Object.keys(newPages).length;
@@ -9338,7 +9464,7 @@ async function runFrontendCheck() {
         ...(snapshot._frontendGlobalRoutes || []),
         ...sanitizeRouteListForDiff(newData.routes || []),
       ])].sort();
-      snapshot.frontendPages[key] = newData;
+      updatedPages[key] = newData;
       snapshotDirty = true;
       continue;
     }
@@ -9350,7 +9476,7 @@ async function runFrontendCheck() {
       const stableRuns = (snapshot._frontendWarmup[key].stableRuns || 0) + 1;
       if (stableRuns < readPositiveIntEnv("FOURMEME_FRONTEND_WARMUP_STABLE_RUNS", 1)) {
         snapshot._frontendWarmup[key] = { ...snapshot._frontendWarmup[key], stableRuns };
-        snapshot.frontendPages[key] = newData;
+        updatedPages[key] = newData;
         snapshotDirty = true;
         continue;
       }
@@ -9549,12 +9675,16 @@ async function runFrontendCheck() {
     const evidence = renderEvidence(oldData, newData, Date.now());
     if (evidence) newData.renderEvidence = evidence;
     else if (oldData.renderEvidence?.at > Date.now() - 180000) newData.renderEvidence = oldData.renderEvidence;
-    snapshot.frontendPages[key] = newData;
+    updatedPages[key] = newData;
     snapshotDirty = true;
   }
+  if (Object.keys(newPages).length) snapshot.frontendPages = updatedPages;
 
+  // Watch updates replace nested evidence arrays. Copy just the records,
+  // keeping historical change payloads frozen and shared until publication.
+  const watchDraft = { _globalI18nResourceWatch: { ...snapshot._globalI18nResourceWatch } };
   for (const group of globalI18nResourceGroups.values()) {
-    const { item } = registerGlobalI18nResourceWatch(snapshot, group);
+    const { item } = registerGlobalI18nResourceWatch(watchDraft, group);
     if (item) snapshotDirty = true;
     if (item && !item.resourceNotifiedAt) {
       item.resourceNotifiedAt = Date.now();
@@ -9582,9 +9712,17 @@ async function runFrontendCheck() {
     snapshot._frontendStaticIndex = indexDraft._frontendStaticIndex;
     snapshotDirty = true;
   }
-  const globalI18nConfirm = Date.now() - (snapshot._globalI18nConfirmAt || 0) >= 30_000
-    ? await confirmGlobalI18nResourceWatchesAsync(snapshot, confirmationPages, { maxItems: 4 })
-    : { notifications: [], changed: false };
+  let globalI18nConfirm = { notifications: [], changed: false };
+  if (Date.now() - (snapshot._globalI18nConfirmAt || 0) >= 30_000) {
+    for (const [key, item] of Object.entries(watchDraft._globalI18nResourceWatch)) {
+      if (item && item.status !== 'reverted') watchDraft._globalI18nResourceWatch[key] = { ...item };
+    }
+    watchDraft._globalI18nWatchCursor = snapshot._globalI18nWatchCursor;
+    watchDraft._frontendStaticIndex = snapshot._frontendStaticIndex;
+    globalI18nConfirm = await confirmGlobalI18nResourceWatchesAsync(watchDraft, confirmationPages, { maxItems: 4 });
+    snapshot._globalI18nWatchCursor = watchDraft._globalI18nWatchCursor;
+  }
+  if (globalI18nResourceGroups.size || globalI18nConfirm.changed) snapshot._globalI18nResourceWatch = watchDraft._globalI18nResourceWatch;
   if (globalI18nConfirm.changed) snapshot._globalI18nConfirmAt = Date.now();
   if (globalI18nConfirm.changed) snapshotDirty = true;
   if (globalI18nConfirm.notifications.length > 0) {
@@ -9788,13 +9926,16 @@ const fourmemeAddressMonitor = createFourmemeAddressMonitor({
   verifyBoundary: height => bscRpcCall('eth_getBlockByNumber', [blockTag(height), false]),
   keeperTransferPrices: IS_TEST_MODE ? undefined : createKeeperTransferPrices(),
   mergeSafeExecutions: fourmemeSafeConfig.enabled && fourmemeSafeConfig.apiKeys.length > 0,
-  rpcFactory: round => createAddressRoundRpc({ signal: round.signal, id: round.startedAt, batchSize: RPC_BATCH_SIZE,
-    control: rpcControl, history: Boolean(round.history), receiptsMode: round.receiptsMode,
-    blockPool: rpcPoolFor([{ method: 'eth_getBlockByNumber', params: ['latest', true] }]),
-    pool: round.receiptsMode ? rpcPoolFor([{method:'eth_getBlockByNumber'}])
-      : rpcPoolFor([{ method: 'eth_getLogs', params: [{}] }]), request: requestBscRpcPayload,
-    makePool: urls => createRpcEndpointPool(urls, { isBackedOff: url => Boolean(currentBackoffState(getDomain(url))) || Boolean(rpcControl.cooldown(url)) }),
-  }),
+  rpcFactory: round => {
+    const read = createAddressRoundRpc({ signal: round.signal, id: round.startedAt, batchSize: RPC_BATCH_SIZE,
+      control: rpcControl, history: Boolean(round.history), receiptsMode: round.receiptsMode,
+      blockPool: rpcPoolFor([{ method: 'eth_getBlockByNumber', params: ['latest', true] }]),
+      pool: round.receiptsMode ? rpcPoolFor([{method:'eth_getBlockByNumber'}])
+        : rpcPoolFor([{ method: 'eth_getLogs', params: [{}] }]), request: requestBscRpcPayload,
+      makePool: urls => createRpcEndpointPool(urls, { isBackedOff: url => Boolean(currentBackoffState(getDomain(url))) || Boolean(rpcControl.cooldown(url)) }),
+    });
+    return calls => readLiveBlocks(calls, read, round.history);
+  },
   stopped: () => monitorStopping,
   actorCovered: () => CONFIG.actorMonitor.enabled ? Object.keys(snapshot.chainActorMonitor?.realtime?.actors || {}).filter(a => snapshot.chainActorMonitor.realtime.actors[a]?.roles?.includes('creator')) : [],
   feed: () => ({ connected: actorBlockFeedState.connected, lastHeadAt: actorBlockFeedState.lastHeadAt, latestHeadBlock: Math.max(actorBlockFeedState.latestHeadBlock, actorBlockFeedState.httpHead || 0), mode: actorBlockFeedMode() }),
@@ -9807,14 +9948,39 @@ const frontendRenderer = createFrontendRenderMonitor({
   optionalUrls: PUBLIC_RENDER_URLS,
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端渲染 推送] ${error.message}`)); },
 });
+const detailDictionaries = new WeakMap();
+function renderStaticFingerprint(page, target = '', catalogue = {}) {
+  if (!page) return '';
+  const id = target.match(/\/(?:contract|token)\/(\d+|0x[a-f0-9]{40})$/i)?.[1];
+  if (!id) return md5(JSON.stringify([page.assetContentHash, page.i18nHash, page.contentHash]));
+  // Still audit every detail on builds. Catalogue text and global dictionary
+  // changes stay on their source page; route only matching evidence to details.
+  const strings = page.i18nStrings || {};
+  let groups = detailDictionaries.get(strings);
+  if (!groups) {
+    groups = new Map();
+    for (const key of Object.keys(strings).sort()) {
+      const ids = key.match(/0x[a-f0-9]{40}|\d+/gi) || [];
+      if (/(?:^|[._-])(?:token|trade|swap|buy|sell|chart|order|comment)/i.test(key)) ids.push('token');
+      for (const part of new Set(ids)) {
+        if (!groups.has(part)) groups.set(part, []);
+        groups.get(part).push([key, strings[key]]);
+      }
+    }
+    if (Object.isFrozen(strings)) detailDictionaries.set(strings, groups);
+  }
+  const labels = Object.keys(catalogue.signalUrls || {}).filter(label => catalogue.signalUrls[label] === target).sort();
+  return md5(JSON.stringify([page.assetHash, page.assetContentHash, labels, groups.get(id),
+    target.includes('/token/') ? groups.get('token') : null]));
+}
 const frontendRenderMonitor = createRenderScheduler({
   store: monitorStore, renderer: frontendRenderer, stopped: () => monitorStopping, log,
   optionalUrls: PUBLIC_RENDER_URLS,
   optionalFallbackUrls: PUBLIC_RENDER_URLS.filter(url => /\/(?:contract|campaign|announcement)$/.test(url)),
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端轻量 推送] ${error.message}`)); },
-  staticFingerprint: url => {
+  staticFingerprint: (url, target) => {
     const p = monitorStore.state.frontendPages?.[urlToKey(url)];
-    return p ? md5(JSON.stringify([p.assetContentHash, p.i18nHash, p.contentHash])) : '';
+    return renderStaticFingerprint(p, target, monitorStore.state._frontendRendered?.pages?.[url]);
   },
 });
 const modules = [
@@ -9904,6 +10070,16 @@ async function startAllModules() {
 
 }
 
+// Offset periodic work within each second. WSS wakes, startup scans,
+// configured jitter and subsequent due times are independent of this phase.
+function modulePhase(name, intervalMs, random = Math.random) {
+  const slots = ['actor', 'addresses', 'pool', 'contract', 'github', 'onchain',
+    'openfourTemplates', 'frontendRender', 'frontend', 'safe'];
+  const slot = slots.indexOf(name);
+  return slot < 0 ? random() * Math.min(intervalMs, 2000)
+    : (slot + random() / 2) * Math.min(intervalMs, 1000) / slots.length;
+}
+
 function startModuleTimers() {
   // This timer does not depend on any scan Promise completing.
   global.__frontendHealthTimer = setInterval(() => {
@@ -9912,7 +10088,7 @@ function startModuleTimers() {
   // 启动各模块独立定时器（递归 setTimeout 实现 per-tick 抖动）
   const moduleTimers = []; // 存储定时器 ID，供优雅退出时清理
   for (const m of modules) {
-    const initialDelay = Math.random() * Math.min(m.intervalMs, 2_000);
+    const initialDelay = modulePhase(m.name, m.intervalMs);
     let nextDueAt = Date.now() + m.intervalMs + initialDelay;
     function upsertModuleTimer(timerId) {
       const idx = moduleTimers.findIndex(t => t.name === m.name);
@@ -10053,6 +10229,7 @@ export const __testables = {
   extractI18nFromStreamingHtml,
   shouldLogI18nExtraction,
   extractRouteSignals,
+  renderStaticFingerprint,
   diffI18nStrings,
   partitionI18nChangesByPageVisibility,
   i18nChangeSignature,
@@ -10119,6 +10296,7 @@ export const __testables = {
   bscRpcBatch,
   normalizeBscRpcBatchResults,
   fetchValidatedActorBlocks,
+  createLiveBlockReader,
   rpcRequestPolicy,
   deferActorHistory,
   rpcLaneUrls,
@@ -10147,6 +10325,7 @@ export const __testables = {
   summarizeModuleMetrics,
   createHostLimiter,
   calculateNextModuleDueAt,
+  modulePhase,
   fetchActorBlockActions,
   diffApiStructures,
   extractStructure,

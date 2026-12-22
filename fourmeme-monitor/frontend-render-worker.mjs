@@ -87,7 +87,9 @@ async function scan(urls, id) {
           await new Promise(resolve => setTimeout(resolve, 200));
         }
       } else {
-        data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url));
+        // Token tabs hydrate before the trade panel and bubble chart.
+        data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url),
+          { settleMs: url.includes('/token/') ? 7000 : 3000 });
       }
       data.stableCapture = true;
       stage('details');

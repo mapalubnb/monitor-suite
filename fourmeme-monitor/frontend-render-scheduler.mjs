@@ -101,8 +101,9 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   const mutate = fn => {
     const work = writes.then(() => store.transaction(async () => {
       if (closed || stopped()) return;
-      const state = structuredClone(read()); state.pages ||= {}; await fn(state);
-      store.state._frontendRenderSchedule = state;
+      const before = read();
+      const state = structuredClone(before); state.pages ||= {}; await fn(state);
+      if (JSON.stringify(before) !== JSON.stringify(state)) store.state._frontendRenderSchedule = state;
     }));
     writes = work.catch(() => {}); return work;
   };
@@ -126,7 +127,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
         // Template pages share the catalogue build, token pages the ranking
         // entry point. Trigger their audit on deployment without another GET.
         const source = publicDetail.test(url) ? url.replace(/\/contract\/\d+$/, '/contract').replace(/\/token\/0x[\da-f]+$/i, '/ranking') : url;
-        const staticHash = staticFingerprint(source);
+        const staticHash = staticFingerprint(source, url);
         results.push({ url, staticHash });
       }
       if (closed || stopped()) return false;
@@ -186,7 +187,8 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     const priority = (url, p) => {
       if (p.reason === 'source-change') return publicDetail.test(url) ? 2 : 0;
       if (p.reason === 'confirm-removal') return 1;
-      if (publicDetail.test(url)) return now() - p.queuedAt >= secondaryFallbackMs ? 2 : 4;
+      if (p.reason === 'retry' || now() - p.queuedAt >= fallbackMs) return 2;
+      if (publicDetail.test(url)) return 4;
       return core.has(url) || now() - p.queuedAt >= fallbackMs ? 2 : 3;
     };
     const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > now()))

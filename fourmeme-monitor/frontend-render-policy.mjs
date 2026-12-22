@@ -1,7 +1,7 @@
 // Only compare normalized functional signals. Reuse the current document and
 // skip the middle of the initial settle period to keep Chromium work bounded.
 export async function stableCapture(read, normalize, { now = Date.now,
-  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), readyMs = 10000 } = {}) {
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), readyMs = 10000, settleMs = 3000 } = {}) {
   const deadline = now() + readyMs;
   let first, previous, streak = 0, error, changed = false;
   for (;;) {
@@ -15,7 +15,7 @@ export async function stableCapture(read, normalize, { now = Date.now,
       if (previous != null && normalized.hash !== previous) changed = true;
       streak = normalized.hash === previous ? streak + 1 : 1;
       previous = normalized.hash;
-      if (at - first >= 1500 && streak >= 3 && (!changed || at - first <= 3000)) return data;
+      if (at - first >= 1500 && streak >= 3 && (!changed || at - first <= settleMs)) return data;
     } else {
       if (first != null) changed = true;
       streak = 0;
@@ -23,7 +23,7 @@ export async function stableCapture(read, normalize, { now = Date.now,
     }
     // Slow IPC on a loaded host is not itself evidence of DOM churn.
     // Still require three consistent observations within the job deadline.
-    if (first != null && at - first >= (changed ? 3000 : 10000)) throw Error('页面功能结构未稳定，保留旧基线');
+    if (first != null && at - first >= (changed ? settleMs : 10000)) throw Error('页面功能结构未稳定，保留旧基线');
     if (first == null && at >= deadline) throw error;
     await sleep(first == null ? 200 : Math.max(250, first + 1000 - at));
   }

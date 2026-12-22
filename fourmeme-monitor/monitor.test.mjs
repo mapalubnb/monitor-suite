@@ -2677,3 +2677,101 @@ test('排行榜流式双布局排除行情，保留同页新入口及规则文�
   assert.notEqual(a.contentHash, __testables.extractPageFeatures(sample(77, 'New Ranking'), url).contentHash);
   assert.match(__testables.extractPageFeatures(sample(77, 'Rank'), 'https://four.meme/en/contract').textContent, /SKYAI/);
 });
+
+test('复用飞行数据以外的相同文档，独立检查新字典、文案、链接和同名脚本', () => {
+  const t = __testables, url = 'https://four.meme/en';
+  const document = (value, link = 'alpha') => {
+    const common = Object.fromEntries(Array.from({ length: 25 }, (_, i) => ['key' + i, value]));
+    return '<html><body><a href="/' + link + '">' + link + '</a><script>self.__next_f.push(' +
+      JSON.stringify([1, JSON.stringify({ resources: { common } })]) + ')</script></body></html>';
+  };
+  const a = t.extractPageFeatures(document('old'), url);
+  const b = t.extractPageFeatures(document('new'), url);
+  assert.equal(a.contentHash, b.contentHash);
+  assert.notEqual(a.htmlHash, b.htmlHash);
+  assert.notEqual(t.extractI18nFromStreamingHtml(a.html).i18nHash, t.extractI18nFromStreamingHtml(b.html).i18nHash);
+  assert.equal(t.extractI18nFromStreamingHtml(b.html).i18nStrings['common.key0'], 'new');
+  b.hrefs.push('invalid');
+  assert.deepEqual(t.extractPageFeatures(document('new'), url).hrefs, ['/alpha']);
+  const c = t.extractPageFeatures(document('new', 'beta'), url);
+  assert.notEqual(b.contentHash, c.contentHash);
+  const scan = id => t.extractRouteSignals(c.html, { 'file.js': { contentHash: 'test-' + id, strings: ['/api/' + id] } }, null, c.hrefs);
+  assert.deepEqual(scan('a').endpoints, ['/api/a']);
+  assert.deepEqual(scan('a'), scan('a'));
+  assert.deepEqual(scan('b').endpoints, ['/api/b']);
+});
+
+test('详情依赖模板 ID、目录证据及部署，同页其他模板变化仍由静态通道检测', () => {
+  const fp = __testables.renderStaticFingerprint;
+  const a = 'https://four.meme/en/contract/123', b = 'https://four.meme/en/contract/1234';
+  const page = { assetContentHash: 'js', contentHash: 'base', i18nHash: 'v1',
+    i18nStrings: Object.freeze({ 'common.ui_mechanism.1234.name': 'old' }) };
+  const next = { ...page, i18nHash: 'v2', i18nStrings: { 'common.ui_mechanism.1234.name': 'new' } };
+  assert.notEqual(fp(page), fp(next));
+  assert.equal(fp(page, a), fp(next, a));
+  assert.notEqual(fp(page, b), fp(next, b));
+  assert.notEqual(fp(page, a), fp(next, a, { signalUrls: { newLabel: a } }));
+  assert.notEqual(fp(page, a), fp({ ...next, assetContentHash: 'js2' }, a));
+  const token = 'https://four.meme/en/token/0x' + 'a'.repeat(40);
+  assert.notEqual(fp(page, token), fp({ ...page, i18nStrings: { 'trade.buy': 'Buy' } }, token));
+});
+
+test('页面事务按引用共享旧基线，失败回滚，缓存与分片重读保留缺口及去重', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'fm-perf-')), config = __testables.CONFIG, old = config.snapshotFile;
+  t.after(() => { config.snapshotFile = old; __testables.setSnapshotForTests({}); rmSync(dir, { recursive: true, force: true }); });
+  config.snapshotFile = join(dir, 'snapshot.json');
+  const originalUrl = 'https://four.meme/en', key = __testables.urlToKey(originalUrl);
+  const state = __testables.setSnapshotForTests({ frontendPages: { [key]: { originalUrl, textContent: 'old'.repeat(4000) } },
+    testHistory: { gaps: [3], dedupe: ['old'] } });
+  await __testables.saveSnapshot();
+  const before = state.frontendPages;
+  assert.throws(() => { before[key].textContent = 'bad'; }, TypeError);
+  let same;
+  const run = fail => __testables.createModuleRunner('sample', async () => {
+    same = before === state.frontendPages;
+    state.frontendPages = { ...before, [key]: { ...before[key], textContent: 'new'.repeat(4000) } };
+    await __testables.enqueueNotification({ title: 'update', content: 'test', skipAi: true });
+    if (fail) throw Error('rollback');
+  }, 5000).run();
+  await run(true);
+  assert.ok(same);
+  assert.equal(state.frontendPages, before);
+  assert.equal(__testables.loadSnapshot().frontendPages[key].textContent, 'old'.repeat(4000));
+  await run(false);
+  const disk = __testables.loadSnapshot();
+  assert.equal(disk.frontendPages[key].textContent, 'new'.repeat(4000));
+  assert.equal(disk._notificationOutbox.length, 1);
+  assert.deepEqual(disk.testHistory, { gaps: [3], dedupe: ['old'] });
+});
+
+test('仅共享同高度实时完整区块，补扫和头部核验独立，重组及失败不缓存', async () => {
+  const heights = [], hash = n => '0x' + n.toString(16).padStart(64, '0');
+  let reused = 0;
+  const join = __testables.createLiveBlockReader(n => { reused += n; });
+  const calls = (...ns) => ns.map(n => ({ method: 'eth_getBlockByNumber', params: ['0x' + n.toString(16), true] }));
+  const read = async group => group.map(({ params: [number] }) => {
+    const n = Number(number); heights.push(n);
+    return { number, hash: hash(n), parentHash: hash(n - 1), transactions: [] };
+  });
+  const [, rows] = await Promise.all([join(calls(2), read), join(calls(1, 2, 3), read), join(calls(2), read, true),
+    join([{ method: 'eth_getBlockByNumber', params: ['0x2', false] }], read)]);
+  assert.deepEqual(rows.map(x => x.number), ['0x1', '0x2', '0x3']);
+  assert.equal(heights.length, 5);
+  assert.equal(reused, 1);
+  await assert.rejects(join(calls(2), async () => [null]), /不完整/);
+  await join(calls(2), read);
+  assert.equal(heights.length, 6);
+  const fork = async group => (await read(group)).map(b => ({ ...b, parentHash: hash(7) }));
+  const result = await Promise.allSettled([join(calls(3), fork), join(calls(2, 3), read)]);
+  assert.match(result[1].reason.message, /分叉/);
+});
+
+test('高频定时器错峰启动，保留后续固定周期', () => {
+  const names = ['actor', 'addresses', 'pool', 'contract', 'github', 'onchain', 'openfourTemplates', 'frontendRender', 'frontend', 'safe'];
+  const offsets = names.map(name => __testables.modulePhase(name, 1000, () => 0.5));
+  assert.equal(new Set(offsets).size, names.length);
+  for (const offset of offsets) {
+    assert.ok(offset >= 0 && offset < 1000);
+    assert.equal(__testables.calculateNextModuleDueAt(offset, 1000, 0), offset + 1000);
+  }
+});

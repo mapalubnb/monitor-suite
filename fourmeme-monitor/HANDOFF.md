@@ -1,5 +1,12 @@
 # Four.meme 监控交接
 
+## 2026/12/22 发布记录（Four.meme 1.5.70，Suite 1.16.12）
+
+- monitor.mjs 复用 HTML、字典、JS 路由和证据索引，前端页面和翻译观察记录按变更替换。Four.meme 的快照分片阈值调为 8 KiB，仍经原清单原子提交游标、缺口、去重和通知。无变化的模板心跳随下次提交落盘。实时完整区块仅合并在途交集，保留历史独立读取、父哈希与边界复核。分散定时器启动，连续忙碌时给 I/O 回调让出执行机会。记录入队到发送回执的耗时。
+- frontend-render、frontend-render-worker、frontend-render-policy 和 frontend-render-scheduler 模块按模板、代币及目录证据触发详情，部署和周期复查保留。对到期重试和久候页面提权。代币页异步控件变化允许 7 秒稳定窗口，仍需连续三次一致。首次切换指纹可能增加一轮核验。上游 429 和动态页面仍可能影响排队。
+- monitor、frontend-render 及调度测试覆盖缓存失效、跨重启分片、事务回滚、区块交集和分叉、稳定性与重试。匿名 Chrome 静态 26/26，与单独提取的文案及链接一致，渲染两轮各 44/44，第二轮信号无漂移。版本和说明同步两份 package.json、README.md 与项目状态。
+- 不改配置、推送规则、AI 关闭状态或其他服务。仅更新已推送的 main，备份状态后重启 fourmeme-monitor。回退需保留最新快照和分片，不能用旧快照覆盖新的投递进度。
+
 ## 2026/12/22 生产验收（Four.meme 1.5.69，Suite 1.16.11）
 
 - GitHub main 分别核对 183ba35 和 c356dae 后服务器快进，18:56:14、18:59:10 各仅重启 fourmeme-monitor。回滚源代码、配置、快照与分片位于 /root/monitor-suite-backups/ 下的 fourmeme-render-1.5.68-183ba35 和 fourmeme-render-1.5.69-c356dae。两份环境配置一致，16 个模块间隔一致，保留原审批、去重、历史和运行状态。Flap、CAS20 和飞书机器人 PID 未变。
