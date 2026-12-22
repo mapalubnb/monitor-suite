@@ -525,3 +525,26 @@ test('慢采样至少比较三次，耗时和控件变化分别处理', async ()
     return home(rounds % 2 ? ['Filters'] : []);
   }, s => normalizeRenderedDom(s, homeUrl), opts), /未稳定/);
 });
+
+test('活动页拒绝只有状态的占位快照，同一活动补齐标题不刷屏，新 ID 和真实改名保留', async () => {
+  const u = 'https://four.meme/en/campaign';
+  const page = (title, more = []) => raw({ url: u, buttons: ['Credits', 'Project List'],
+    links: [{ href: '/competition/123', text: title }, ...more] });
+  assert.throws(() => normalizeRenderedDom(page('ENDED'), u), /活动标题未就绪/);
+  assert.throws(() => normalizeRenderedDom(page('已結束'), u), /活动标题未就绪/);
+  const h = harness(u, page('LIVE Title', [{ href: '/presale/456', text: 'New Presale' }]));
+  await h.store.transaction(() => {
+    h.store.state._frontendRendered = { pages: { [u]: { kind: 'campaign', url: u, hash: 'prior', signals: ['活动：· /competition/123'] } } };
+  });
+  await h.monitor.poll();
+  assert.equal(h.notices().length, 1);
+  assert.match(h.notices()[0].payload.content, /新增 1[\s\S]*New Presale/);
+  assert.doesNotMatch(h.notices()[0].payload.content, /Title|Credits/);
+  h.result([{ url: u, data: page('ENDED') }]);
+  await h.monitor.poll();
+  assert.equal(h.notices().length, 1);
+  h.result([{ url: u, data: page('ENDED Changed', [{ href: '/presale/456', text: 'New Presale' }]) }]);
+  await h.monitor.poll(); await h.monitor.poll();
+  assert.equal(h.notices().length, 2);
+  assert.match(h.notices()[1].payload.content, /Changed[\s\S]*Title/);
+});

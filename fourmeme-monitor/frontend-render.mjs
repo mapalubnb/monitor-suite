@@ -306,6 +306,7 @@ function publicPageSignals(raw, url, kind) {
     }
   }
   if (kind === 'campaign') {
+    let waitingForTitle = false;
     for (const label of raw.buttons || []) {
       if (/^(?:Project List|Credits|項目列表|積分)$/i.test(label)) add('选项卡', label);
     }
@@ -318,11 +319,15 @@ function publicPageSignals(raw, url, kind) {
         // Campaign cards link to the language-neutral route, then the site
         // resolves it to the active locale. Retain the event ID across locales.
         const title = link.text.replace(/^(?:ENDED|LIVE|UPCOMING|已[結结]束|進行中|即[將将][開开]始)\s*/i, '');
+        // A status badge can arrive before the title and the tab strip.
+        // Never commit an anonymous link as a named event or mass deletion.
+        if (!title.trim()) { waitingForTitle = true; continue; }
         const locale = u.pathname.match(/^\/(en|zh-TW)\//)?.[1] || url.pathname.split('/')[1];
         const target = object ? `${url.origin}/${locale}/${object[1]}` : '';
         add('活动', `${title} · ${object ? '/' + object[1] : u.origin + u.pathname}`, target);
       } catch {}
     }
+    if (waitingForTitle) throw Error('活动标题未就绪，保留旧基线');
   }
   if (kind === 'announcement') for (const article of raw.articles || []) add('公告', article);
   const content = kind === 'campaign' ? signals.some(s => s.startsWith('活动：')) : signals.length > 0;
@@ -559,6 +564,18 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
               const signals = [...new Set([...old.signals, ...backfill])].sort();
               old = { ...old, signals, hash: signalHash(signals), candidateHash: undefined };
             }
+          }
+          if (old?.hash && data.kind === 'campaign' && old.signals.some(s => s.startsWith('活动：· '))) {
+            // Migrate pre-stability snapshots by event ID / external URL.
+            // A genuinely new event and later edits remain comparable.
+            const names = new Map(data.signals.filter(s => s.startsWith('活动：'))
+              .map(s => [s.split(' · ').at(-1), s]));
+            const signals = old.signals.map(s => s.startsWith('活动：· ') ? names.get(s.slice('活动：· '.length)) || s : s);
+            if (old.signals.every(s => s.startsWith('活动：· '))) {
+              signals.push(...data.signals.filter(s => s.startsWith('选项卡：')));
+            }
+            const merged = [...new Set(signals)].sort();
+            old = { ...old, signals: merged, hash: signalHash(merged) };
           }
           // The previous first-valid sampler missed the existing search bar
           // on this verified build. Only backfill that known gap once.
