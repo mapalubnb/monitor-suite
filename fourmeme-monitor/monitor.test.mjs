@@ -2808,3 +2808,16 @@ test('只更新抓取元数据时复用页面分片，重启还原最新校验�
   await __testables.saveSnapshot();
   assert.notEqual(digest(), first);
 });
+
+test('排行榜专属指纹区分未知翻译、部署和页面变化，详情与静态通道仍保留原始差异', () => {
+  const { renderRouteFingerprint: route, renderStaticFingerprint: raw } = __testables;
+  const url = 'https://four.meme/en/ranking', catalog = 'https://four.meme/en/contract';
+  const a = { assetHash: 'build1', contentHash: 'page', i18nHash: 'a', i18nStrings: { 'ranking.more': 'More' } };
+  const b = { ...a, i18nHash: 'b', i18nStrings: { ...a.i18nStrings, 'agent.legalNoticeContent': 'Terms', 'common.ui_mechanism.123.purchaseGuide': 'New' } };
+  assert.equal(route(a, url), route(b, url));
+  assert.notEqual(raw(a), raw(b));
+  assert.notEqual(route(a, catalog), route(b, catalog));
+  assert.notEqual(route(a, url), route({ ...a, assetHash: 'build2' }, url));
+  assert.notEqual(route(a, url), route({ ...a, i18nStrings: { 'unknown.launch': 'New' } }, url));
+  assert.equal(route(a, 'https://four.meme/en'), '');
+});

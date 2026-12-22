@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { advancedNode } from './frontend-render-node.mjs';
+import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { parseHTML } from 'linkedom';
 import vm from 'node:vm';
@@ -637,4 +639,24 @@ test('代币页分阶段出现交易和气泡图，仍须连续三次一致，�
   assert.equal(stable, 3);
   time = 0;
   await assert.rejects(stableCapture(() => ({ hash: String(time) }), s => s, options), /未稳定/);
+});
+
+test('独立渲染节点只处理匿名 Advanced，拒绝错版结果，断开冷却后可恢复', async () => {
+  const u = 'https://four.meme/en/advanced';
+  let now = 2000, proc;
+  const node = advancedNode('render-host', { now: () => now, spawnFn: () => {
+    proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} });
+    return proc;
+  } });
+  assert.throws(() => advancedNode('-flag'));
+  await assert.rejects(node.scan([homeUrl]), /无效/);
+  const first = node.scan([u]);
+  proc.stdout.write(JSON.stringify({ protocol: 1, id: 10, result: { url: u, data: {} } }) + '\n');
+  await assert.rejects(first, /中断/); assert.equal(node.ready(), false);
+  now += 120001; assert.equal(node.ready(), true);
+  const second = node.scan([u]);
+  proc.stdout.write(JSON.stringify({ protocol: 1, id: 2, result: { url: u, data: {}, observedAt: 999999 } }) + '\n');
+  assert.equal((await second)[0].observedAt, now);
+  const third = node.scan([u]); proc.emit('exit');
+  await assert.rejects(third, /中断/); node.close();
 });

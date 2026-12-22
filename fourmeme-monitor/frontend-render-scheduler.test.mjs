@@ -301,3 +301,84 @@ test('模板变更优先于久候巡检，合并后从首次变更计时，连�
   assert.deepEqual(h.calls.at(-1), [detail]);
   assert.equal(s.summary().pages[detail].pending, false);
 });
+
+test('仅合并已在同一功能基线核验过的无关字典版本，保留新版本、未知键和原巡检', async () => {
+  const h = harness(), url = urls[0];
+  let route = 'a';
+  const s = createRenderScheduler({ ...h.options, urls: [url], routeFingerprint: () => route });
+  const run = async hash => { h.static(hash); await s.poll(); return s.runNext(); };
+  assert.equal(await run('v1'), true);
+  assert.equal(await run('v2'), true);
+  assert.equal(await run('v1'), false);
+  assert.equal(s.summary().renderTotals.verifiedRepeats, 1);
+  route = 'new-key';
+  assert.equal(await run('v2'), true);
+  assert.equal(await run('v1'), true);
+  h.hash('build2');
+  assert.equal(await run('v2'), true);
+  h.time(61000);
+  assert.equal(await run('v2'), true);
+  assert.deepEqual(h.store.state.history, { gaps: [1], dedupe: ['old'] });
+});
+
+test('工具控件候选仅在原周期到期提权，重启和其他页面积压不改变采样次数', async () => {
+  const h = harness(), [url, other] = urls;
+  const pages = h.store.state._frontendRendered.pages;
+  pages[url].signalCandidates = [{ since: 1000, samples: 1, signal: '页面控件：Search', visible: true }];
+  h.store.state._frontendRenderSchedule = { pages: {
+    [url]: { nextAuditAt: 61000 }, [other]: { reason: 'audit', pending: true, queuedAt: 2000 }
+  } };
+  h.time(60000); await h.scheduler.poll();
+  assert.equal(!!h.scheduler.summary().pages[url].pending, false);
+  const s = createRenderScheduler(h.options);
+  h.time(61000); await s.poll();
+  assert.equal(s.summary().pages[url].reason, 'confirm-signal');
+  await s.runNext();
+  assert.deepEqual(h.calls, [[url]]);
+  assert.equal(s.summary().pages[url].nextAuditAt, 121000);
+});
+
+test('独立 Advanced 通道不会堵塞普通任务，离线后同一目标只能由本机一次接管', async () => {
+  const h = harness(), u = 'https://four.meme/en/advanced', normal = urls[0];
+  let release, ready = true;
+  const advancedClient = { ready: () => ready, close() {} };
+  const renderer = { ...h.renderer, async poll(targets, lane) {
+    if (lane) { await new Promise(resolve => release = resolve); throw Error('offline'); }
+    return h.renderer.poll(targets);
+  } };
+  const s = createRenderScheduler({ ...h.options, urls: [normal, u], advancedClient, renderer });
+  await s.poll();
+  const task = s.runNext(1);
+  ready = false;
+  await s.runNext(); assert.equal(await s.runNext(), false);
+  release(); await task;
+  assert.equal(await s.runNext(), false);
+  h.time(11000); await s.runNext();
+  assert.deepEqual(h.calls, [[normal], [u]]);
+  assert.equal(s.summary().pages[u].pending, false);
+  s.close();
+});
+
+test('串行通道仅抵扣实际稳定等待，保留启动间隔及失败冷却', async () => {
+  const h = harness();
+  const s = createRenderScheduler({ ...h.options, overlapSettle: true, minGapMs: 1500 });
+  await s.poll(); await s.runNext(); h.hash('b'); await s.poll();
+  h.time(2400); assert.equal(await s.runNext(), false);
+  h.time(2500); h.failure('timeout'); await s.runNext();
+  h.time(3999); assert.equal(await s.runNext(), false);
+  h.time(4000); h.failure(''); assert.equal(await s.runNext(), true);
+});
+
+test('候选到期无需等待下一次轻量探测，关闭后不再重复调度', async t => {
+  const h = harness(), u = urls[0], at = Date.now();
+  h.store.state._frontendRendered.pages[u].signalCandidates = [{ signal: '页面控件：Search', since: at, samples: 1 }];
+  h.store.state._frontendRenderSchedule = { pages: { [u]: { nextAuditAt: at + 50 } } };
+  const s = createRenderScheduler({ ...h.options, urls: [u], autoRun: true, now: Date.now });
+  t.after(() => s.close());
+  await s.poll();
+  const limit = at + 2000;
+  while (!h.calls.length && Date.now() < limit) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(h.calls, [[u]]);
+  assert.equal(s.summary().pages[u].lastCompletedReason, 'confirm-signal');
+  assert.ok(s.summary().pages[u].lastRenderAt >= at + 50);
+});

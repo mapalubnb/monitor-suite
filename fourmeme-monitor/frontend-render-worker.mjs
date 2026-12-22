@@ -1,14 +1,47 @@
 import { chromium } from 'playwright-core';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { stableCapture } from './frontend-render-policy.mjs';
 import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS, publicDetail } from './frontend-render.mjs';
 
 let server, browser, context, page, busy = false;
+let health = {}, pressure = 0, lastHealth = 0, lastRecycle = 0, recycle = '';
+function pssKiB(pid) {
+  if (process.platform !== 'linux') return 0;
+  const root = '/proc/' + pid;
+  try {
+    const own = Number(readFileSync(root + '/smaps_rollup', 'utf8').match(/^Pss:\s+(\d+)/m)?.[1]) || 0;
+    const children = readFileSync(root + '/task/' + pid + '/children', 'utf8').match(/\d+/g) || [];
+    return children.reduce((sum, id) => sum + pssKiB(id), own);
+  } catch { return 0; } // Short-lived utility process.
+}
+async function inspectIdle() {
+  if (Date.now() - lastHealth < 30000 || !page || page.isClosed()) return;
+  lastHealth = Date.now();
+  const session = await context.newCDPSession(page);
+  try {
+    const { documents, nodes } = await session.send('Memory.getDOMCounters');
+    const { usedSize } = await session.send('Runtime.getHeapUsage');
+    const pssMiB = Math.round(pssKiB(server.process().pid) / 1024);
+    const heapMiB = Math.round(usedSize / 1048576);
+    pressure = pssMiB > 800 || heapMiB > 160 || documents > 32 || nodes > 100000 ? pressure + 1 : 0;
+    health = { pssMiB, heapMiB, documents, nodes, at: lastHealth, lastRecycle };
+    if (pressure >= 3 && lastHealth - lastRecycle > 300000) recycle = pssMiB > 1000 ? 'browser' : 'context';
+  } finally { await session.detach().catch(() => {}); }
+}
+const newContext = () => browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
 // Lower priority only for this worker and its subsequently spawned browser.
 try { setPriority(0, 5); } catch {}
 async function launch() {
-  if (browser?.isConnected()) return;
+  if (recycle && browser?.isConnected()) {
+    const full = recycle === 'browser';
+    recycle = ''; pressure = 0; lastRecycle = Date.now();
+    if (full) await server.close();
+    else await context.close();
+    page = context = undefined;
+    if (full) server = browser = undefined;
+  }
+  if (browser?.isConnected()) { context ||= await newContext(); return; }
   const executablePath = process.env.FOURMEME_CHROMIUM_PATH || ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'].find(existsSync);
   // A disconnected browser can leave a live server and stale page objects.
   if (server) await server.close().catch(() => {});
@@ -19,10 +52,10 @@ async function launch() {
     args: ['--disable-dev-shm-usage', '--disable-gpu-compositing', '--blink-settings=imagesEnabled=false'], });
   process.send?.({ type: 'browser', pid: server.process().pid });
   browser = await chromium.connect(server.wsEndpoint(), { timeout: 5000 });
-  context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
+  context = await newContext();
 }
 
-async function readInteractiveDetails(page, data, url, deadline) {
+async function readInteractiveDetails(page, data, url, deadline, timing) {
   const timeLeft = () => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('公开控件核验超过页面时限');
@@ -46,11 +79,13 @@ async function readInteractiveDetails(page, data, url, deadline) {
   if (/\/advanced$/.test(url)) {
     // Additional popup checks have their own small budget. The original
     // navigation, page readiness and client-wide deadline still apply.
-    const result = await page.evaluate(collectRenderedDom, { layer: 'advanced-filters', panelSelector: ADVANCED_PANEL, timeoutMs: 10000 });
+    const result = await page.evaluate(collectRenderedDom, { layer: 'advanced-filters', panelSelector: ADVANCED_PANEL,
+      timeoutMs: Math.min(10000, timeLeft().timeout) });
     const labels = data.columns.map(column => column.label).join('\n');
     if (labels !== result.labelsAfter.join('\n') || labels !== result.columns.map(column => column.label).join('\n')) {
       throw Error('Advanced 市场栏目仍在加载');
     }
+    timing.filters = result.filterDurations;
     data.columns = result.columns;
     data.filterUnverified = result.columns.filter(column => !column.filter && column.controls.some(name => ADVANCED_FILTER.test(name)))
       .map(column => column.label);
@@ -67,13 +102,18 @@ async function scan(urls, id) {
   const results = [], queue = [...urls];
   while (queue.length) {
     const url = queue.shift();
+    const timing = { idle: health };
+    let previous, last = Date.now();
     const stage = phase => {
+      const at = Date.now();
+      if (previous) timing[previous] = at - last;
+      previous = phase; last = at;
       const { rss, heapUsed } = process.memoryUsage();
       process.send?.({ type: 'progress', id, url, phase, rss, heapUsed });
     };
     stage('navigate');
-    if (!page || page.isClosed()) page = await context.newPage();
     try {
+      if (!page || page.isClosed()) page = await context.newPage();
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
       if (!response?.ok()) throw Error(`页面HTTP ${response?.status() || 0}`);
       stage('structure');
@@ -95,15 +135,22 @@ async function scan(urls, id) {
       }
       data.stableCapture = true;
       stage('details');
-      await readInteractiveDetails(page, data, url, Date.now() + 5000);
+      await readInteractiveDetails(page, data, url, Date.now() + (url.endsWith('/advanced') ? 10000 : 5000), timing);
       stage('complete');
-      results.push({ url, data });
-    } catch (error) { results.push({ url, error: error.message.split('\n')[0].slice(0, 300) }); }
+      results.push({ url, data, timing, observedAt: Date.now() });
+    } catch (error) {
+      timing[previous] = Date.now() - last;
+      timing.failure = /页面HTTP/.test(error.message) ? 'http' : previous;
+      results.push({ url, timing, error: error.message.split('\n')[0].slice(0, 300) });
+    }
     finally {
       const result = results.find(r => r.url === url);
       if (result) process.send?.({ id, type: 'page', result });
       // Stop market timers/WebSockets between jobs without discarding HTTP cache.
-      await page.goto('about:blank', { timeout: 2000 }).catch(async () => { await page.close().catch(() => {}); });
+      if (page && !page.isClosed()) {
+        await page.goto('about:blank', { timeout: 2000 }).catch(async () => { await page.close().catch(() => {}); });
+        await inspectIdle().catch(() => {});
+      }
     }
   }
   return results;

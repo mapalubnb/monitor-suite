@@ -8,7 +8,7 @@ fm-status、fl-status 展示本地等待与暂拒、进程 CPU、调度及耗时
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.16.15、Four.meme 1.5.72、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.16.16、Four.meme 1.5.73、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -16,6 +16,10 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以�
 ## 监控功能
 
 ### Four.meme
+
+1.5.73 在原巡检到期时优先复查待确认控件，工具控件仍需三次一致且跨度至少 120 秒。排行榜和模板目录仅复用同构建、同页面、同 DOM 已核验的无关翻译版本，保留完整静态差异、未知字段和定期渲染。单机串行，成功采样的稳定等待计入启动间隔，失败保留冷却。运行指标 `frontend.rendered` 的 renderTotals 统计合并、核验和失败数，各页 timing 记录导航、结构、交互与最近空闲内存采样。持续高压时在两批任务之间重建上下文或浏览器。
+
+可选独立 Advanced 节点默认关闭。先在可信同网络出口的专用 SSH 账号主目录安装同版本 `monitor-suite`、Node、依赖和 Chromium，无需复制 .env、快照或业务密钥。配置已验证主机密钥的 SSH 别名，建议限制为固定命令 `node monitor-suite/fourmeme-monitor/frontend-render-node.mjs`，禁用端口转发。主监控配置 `FOURMEME_ADVANCED_SSH_HOST` 为该别名并重启 Four.meme 后启用。仅传递公开 Advanced 目标和匿名 DOM，独立节点不写状态、不推送。断线后 120 秒内由本机按原重试策略接管，移除变量并重启即可退回单机。
 
 1.5.72 复用静态页面解析结果，请求元数据和页面基线分片原子保存。按模板和代币相关证据优先核验变更，连续三批变更后给逾期巡检或到期重试留位。前端部署和定期复查仍覆盖全部目标。实时创建者和地址监控合并正在读取的同高度完整区块，历史补扫、分叉核验及通知状态仍独立。运行指标的 `reuse` 记录本次启动后的复用次数。
 

@@ -63,11 +63,25 @@ export async function probeRenderSource(url, previous = {}, { fetchFn = fetch, t
 // All queue mutations are short serialized transactions, never spanning I/O.
 export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, probe = probeRenderSource,
   now = Date.now, fallbackMs = 60000, minGapMs = 1500, stopped = () => false, log = () => {}, wake = () => {},
-  staticFingerprint = () => '', optionalUrls = [], optionalFallbackUrls = [], secondaryFallbackMs = 300000, autoRun = true }) {
+  staticFingerprint = () => '', routeFingerprint = () => '', overlapSettle = false, advancedClient, optionalUrls = [], optionalFallbackUrls = [], secondaryFallbackMs = 300000, autoRun = true }) {
   const activeTargets = () => [...new Set([...urls, ...optionalUrls, ...renderDetails(store.state._frontendRendered?.pages, optionalUrls)])];
   // A successful static fetch may confirm the last known build once. On a
   // different build or representation, retain the independent source probe.
   const confirmations = new Map();
+  // Learn only successfully verified dictionary variants. Never infer equality
+  // from an in-flight check, a partial capture, or an earlier deployment.
+  const verified = new Map();
+  const totals = { merged: 0, verifiedRepeats: 0, completed: 0, failures: 0 };
+  function remember(url, item, dom) {
+    if (!item.routeHash || !item.staticHash || dom.signalCandidates?.length || dom.needsConfirmation
+        || dom.filterUnverified?.length || dom.templatesPending || dom.lastError) return verified.delete(url);
+    const key = [item.routeHash, item.fingerprint, dom.hash].join(':');
+    const cache = verified.get(url);
+    const variants = cache?.key === key ? cache.variants : new Map();
+    variants.set(item.staticHash, now());
+    if (variants.size > 4) variants.delete(variants.keys().next().value);
+    verified.set(url, { key, variants });
+  }
   function confirmSource(url, html, response) {
     if (!core.has(url)) return;
     confirmations.delete(url);
@@ -94,10 +108,12 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   const core = new Set(urls);
   const periodic = new Set([...urls, ...optionalFallbackUrls]);
   const auditDelay = url => periodic.has(url) ? fallbackMs : secondaryFallbackMs;
-  let checking = false, running = false, closed = false, timer, writes = Promise.resolve();
-  let lastCheckAt = 0, lastCheckDurationMs = 0, checkCount = 0, lastError = '', nextStartAt = 0;
+  let checking = false, closed = false, writes = Promise.resolve();
+  let lastCheckAt = 0, lastCheckDurationMs = 0, checkCount = 0, lastError = '';
   const recentChecks = [];
-  let consecutiveChanges = 0;
+  const lanes = Array.from({ length: advancedClient ? 2 : 1 },
+    () => ({ active: new Set(), nextStartAt: 0, consecutiveChanges: 0 }));
+  const laneFor = url => advancedClient?.ready() && url.endsWith('/advanced') ? 1 : 0;
   const read = () => store.state._frontendRenderSchedule || { pages: {} };
   const mutate = fn => {
     const work = writes.then(() => store.transaction(async () => {
@@ -108,10 +124,41 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     }));
     writes = work.catch(() => {}); return work;
   };
+  let confirmTimer;
+  const waitingForSample = dom => !dom?.lastError && !!dom?.signalCandidates?.length;
+  // Wake on the existing page deadline, even when a source probe is slow.
+  // No extra observation between polls and no tight loop for utility signals.
+  function armConfirmation() {
+    clearTimeout(confirmTimer);
+    if (!autoRun || closed || stopped()) return;
+    const due = activeTargets().flatMap(url => {
+      const p = read().pages[url];
+      return !p?.pending && p?.nextAuditAt && waitingForSample(store.state._frontendRendered?.pages[url])
+        ? [p.nextAuditAt] : [];
+    });
+    if (!due.length) return;
+    confirmTimer = setTimeout(() => {
+      void mutate(state => {
+        for (const url of activeTargets()) {
+          const p = state.pages[url];
+          if (!p || p.pending || !(p.nextAuditAt <= now()) || !waitingForSample(store.state._frontendRendered?.pages[url])) continue;
+          p.pending = true; p.reason = 'confirm-signal'; p.queuedAt = p.nextAuditAt;
+          p.revision = (p.revision || 0) + 1;
+        }
+      }).then(() => { arm(); armConfirmation(); }, error => log('[前端确认调度] ' + error.message));
+    }, Math.min(2147483647, Math.max(0, Math.min(...due) - now())));
+    confirmTimer.unref?.();
+  }
   const arm = () => {
-    if (!autoRun || closed || stopped() || timer || running) return;
-    timer = setTimeout(() => { timer = null; void runNext().catch(e => { lastError = e.message; log(`[前端渲染队列] ${e.message}`); }); }, Math.max(0, nextStartAt - now()));
-    timer.unref?.();
+    if (!autoRun || closed || stopped()) return;
+    lanes.forEach((lane, index) => {
+      if (lane.timer || lane.active.size) return;
+      lane.timer = setTimeout(() => {
+        lane.timer = null;
+        void runNext(index).catch(e => { lastError = e.message; log('[前端渲染队列] ' + e.message); });
+      }, Math.max(0, lane.nextStartAt - now()));
+      lane.timer.unref?.();
+    });
   };
   async function poll() {
     if (checking || closed || stopped()) return false;
@@ -121,8 +168,9 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
         let result, error;
         try { result = await probePage(url); }
         catch (e) { error = e.message; }
-        return { url, result, error, staticHash: staticFingerprint(url) };
+        return { url, result, error };
       }));
+      for (const entry of results) entry.staticHash = staticFingerprint(entry.url);
       for (const url of activeTargets()) {
         if (core.has(url)) continue;
         // Template pages share the catalogue build, token pages the ranking
@@ -131,21 +179,31 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
         const staticHash = staticFingerprint(source, url);
         results.push({ url, staticHash });
       }
+      for (const entry of results) entry.routeHash = routeFingerprint(entry.url);
       if (closed || stopped()) return false;
       await mutate(async state => {
-        for (const { url, result, error, staticHash } of results) {
+        for (const { url, result, error, staticHash, routeHash } of results) {
           const old = state.pages[url] || {};
           const dom = store.state._frontendRendered?.pages[url];
+          const cache = verified.get(url);
+          const verifiedAt = cache?.variants.get(staticHash);
+          const repeat = !!(routeHash && routeHash === old.routeHash && !error && !old.probeError
+            && !old.pending && !dom?.lastError && !waitingForSample(dom) && !dom?.needsConfirmation
+            && cache?.key === [routeHash, old.fingerprint, dom?.hash].join(':')
+            && verifiedAt != null && start - verifiedAt < auditDelay(url));
           const changedStatic = old.staticHash && staticHash && old.staticHash !== staticHash;
+          if (changedStatic && repeat) totals.verifiedRepeats++;
+          if (error || (old.routeHash && routeHash !== old.routeHash)) verified.delete(url);
           // Static evidence must survive a simultaneous probe timeout.
-          const sourceChanged = changedStatic || (result && old.fingerprint && old.fingerprint !== result.fingerprint);
+          const sourceChanged = (changedStatic && !repeat) || (result && old.fingerprint && old.fingerprint !== result.fingerprint);
           // Startup audit is staggered; retained DOM baselines are never reset.
           const nextAuditAt = old.nextAuditAt ?? (dom?.hash && core.has(url) ? start + urls.indexOf(url) * fallbackMs / urls.length : start);
           const due = !dom?.hash || dom.candidateHash || dom.needsConfirmation || dom.lastError || start >= nextAuditAt;
-          const item = { ...old, ...(result || {}), staticHash: staticHash || old.staticHash || '', nextAuditAt, probeError: error || '', probeFailureAt: error ? old.probeFailureAt || start : 0 };
+          const item = { ...old, routeHash, ...(result || {}), staticHash: staticHash || old.staticHash || '', nextAuditAt, probeError: error || '', probeFailureAt: error ? old.probeFailureAt || start : 0 };
           if (sourceChanged || (due && !old.pending)) {
+            if (sourceChanged && old.pending) totals.merged++;
             item.revision = (old.revision || 0) + 1;
-            item.pending = true; item.reason = sourceChanged ? 'source-change' : dom?.lastError ? 'retry' : dom?.candidateHash || dom?.needsConfirmation ? 'confirm-removal' : 'audit';
+            item.pending = true; item.reason = sourceChanged ? 'source-change' : dom?.lastError ? 'retry' : dom?.candidateHash || dom?.needsConfirmation ? 'confirm-removal' : waitingForSample(dom) ? 'confirm-signal' : 'audit';
             item.queuedAt = old.pending ? old.queuedAt : start;
             item.detectedAt = sourceChanged ? start : old.detectedAt || 0;
             if (sourceChanged) {
@@ -185,30 +243,32 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       recentChecks.push({ startedAt: start, finishedAt: lastCheckAt, durationMs: lastCheckDurationMs });
       if (recentChecks.length > 120) recentChecks.shift();
       lastError = results.filter(x => x.error).map(x => `${new URL(x.url).pathname}: ${x.error}`).join('；');
-      wake(); arm(); return true;
+      wake(); arm(); armConfirmation(); return true;
     } finally { checking = false; }
   }
-  async function runNext() {
-    if (running || closed || stopped() || now() < nextStartAt) return false;
+  async function runNext(index = 0) {
+    const lane = lanes[index];
+    if (!lane || lane.active.size || closed || stopped() || now() < lane.nextStartAt) return false;
     const targets = activeTargets();
     const at = now();
     const overdue = p => p.reason === 'retry' || at - p.queuedAt >= fallbackMs;
     const priority = (url, p) => {
       if (p.reason === 'source-change') return publicDetail.test(url) ? 1 : 0;
-      if (p.reason === 'confirm-removal') return 1;
+      if (p.reason === 'confirm-removal' || p.reason === 'confirm-signal') return 1;
       if (overdue(p)) return 2;
       if (publicDetail.test(url)) return 4;
       return core.has(url) ? 2 : 3;
     };
-    const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > at))
+    const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && laneFor(url) === index && !lanes.some(other => other.active.has(url)) && p.pending && !(p.retryAt > at))
       .sort((a, b) => priority(...a) - priority(...b) || a[1].queuedAt - b[1].queuedAt);
     // A deployment can enqueue every page. Give an overdue audit or eligible
     // retry a slot after three change batches, even during sustained churn.
-    const catchUp = consecutiveChanges >= 3 && available.find(([, p]) =>
-      (p.reason === 'audit' || p.reason === 'retry') && overdue(p));
+    const catchUp = lane.consecutiveChanges >= 3 && available
+      .filter(([, p]) => p.reason !== 'source-change' && overdue(p))
+      .sort((a, b) => a[1].queuedAt - b[1].queuedAt)[0];
     const job = catchUp || available[0];
     if (!job) return false;
-    consecutiveChanges = priority(...job) < 2 ? consecutiveChanges + 1 : 0;
+    lane.consecutiveChanges = priority(...job) < 2 ? lane.consecutiveChanges + 1 : 0;
     const [url, request] = job;
     const otherLocale = url.replace(/\/(en|zh-TW)(?=\/|$)/, (_, locale) => locale === 'en' ? '/zh-TW' : '/en');
     // Collect a peer only when both change checks are already queued. Routine
@@ -216,10 +276,13 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     const peer = !url.endsWith('/advanced') && available.find(([target, item]) => target !== url && target === otherLocale
       && item.reason === request.reason && (item.reason !== 'audit' || !core.has(url)));
     const batch = peer ? [job, peer] : [job];
-    running = true; const startedAt = now();
+    lane.active = new Set(batch.map(([target]) => target));
+    const startedAt = now();
     const errors = [];
+    let completed = false;
     try {
-      await renderer.poll(batch.map(([target]) => target));
+      const accepted = await renderer.poll([...lane.active], index === 1 ? advancedClient : undefined);
+      if (accepted === false && !closed && !stopped()) throw Error('渲染任务未被接收');
       if (closed || stopped()) return false;
       await mutate(state => {
         for (const [target, scheduled] of batch) {
@@ -234,9 +297,13 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
             errors.push([target, item.lastError]);
             continue;
           }
-          item.lastRenderAt = now(); item.lastQueueDelayMs = startedAt - scheduled.queuedAt;
+          item.lastRenderAt = now();
+          item.lastQueueDelayMs = startedAt - scheduled.queuedAt;
+          item.lastObservationDelayMs = Math.max(0, (dom.observedAt || now()) - scheduled.queuedAt);
           item.lastRenderDurationMs = now() - startedAt; item.lastError = '';
-          item.nextAuditAt = now() + auditDelay(target);
+          item.nextAuditAt = (dom.observedAt || now()) + auditDelay(target);
+          item.lastCompletedRevision = scheduled.revision;
+          item.lastCompletedReason = scheduled.reason;
           // An observation made during this render must survive its completion.
           if (item.revision === scheduled.revision) {
             if (scheduled.reason === 'source-change' && scheduled.firstChangeAt) {
@@ -248,9 +315,18 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           }
         }
       });
+      for (const [target, scheduled] of batch) {
+        const dom = store.state._frontendRendered?.pages[target];
+        if (dom?.hash && !dom.lastError && read().pages[target]?.revision === scheduled.revision) remember(target, scheduled, dom);
+        else verified.delete(target);
+      }
+      completed = true;
+      totals.completed += batch.length - errors.length;
+      totals.failures += errors.length;
       for (const [target, error] of errors) log(`[前端渲染队列] ${new URL(target).pathname}：${error}`);
       return errors.length < batch.length;
     } catch (error) {
+      totals.failures += batch.length;
       await mutate(state => {
         for (const [target, scheduled] of batch) {
           const item = state.pages[target];
@@ -264,17 +340,21 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       log(`[前端渲染队列] ${new URL(url).pathname}：${error.message}`);
       return false;
     } finally {
-      running = false; nextStartAt = now() + minGapMs;
+      lane.active.clear();
+      // On the live serial lane count the DOM settle period toward pacing.
+      // Failed jobs still cool down, and no two local scans overlap.
+      lane.nextStartAt = overlapSettle && completed && !errors.length ? Math.max(now() + 100, startedAt + minGapMs) : now() + minGapMs;
+      armConfirmation();
       if (activeTargets().some(url => read().pages[url]?.pending && !(read().pages[url].retryAt > now()))) arm();
     }
   }
-  return { poll, runNext, confirmSource, close() { closed = true; clearTimeout(timer); renderer.close(); },
+  return { poll, runNext, confirmSource, close() { closed = true; clearTimeout(confirmTimer); for (const lane of lanes) clearTimeout(lane.timer); advancedClient?.close(); renderer.close(); },
     summary() {
       const pages = urls.map(url => read().pages[url]).filter(Boolean);
       const targets = activeTargets();
       const optional = targets.filter(url => !core.has(url)).map(url => read().pages[url]).filter(Boolean);
       const rendered = renderer.summary();
-      return { ...rendered, running, checking, mode: 'on-demand', fallbackMs, minGapMs, lastCheckAt, lastCheckDurationMs, checkCount, recentChecks: [...recentChecks],
+      return { ...rendered, renderTotals: { ...totals }, running: lanes.some(lane => lane.active.size), advancedNode: advancedClient?.ready() ?? false, checking, mode: 'on-demand', fallbackMs, minGapMs, lastCheckAt, lastCheckDurationMs, checkCount, recentChecks: [...recentChecks],
         probeError: lastError, pendingPages: pages.filter(p => p.pending).length,
         oldestQueuedAt: pages.some(p => p.pending) ? Math.min(...pages.filter(p => p.pending).map(p => p.queuedAt)) : 0,
         maxQueueDelayMs: Math.max(0, ...pages.map(p => p.lastQueueDelayMs || 0)),

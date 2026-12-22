@@ -113,15 +113,29 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
         return true;
       };
       const stable = verifyHeaders();
+      const filterDurations = [];
       const toggle = (button, probe, until) => {
         return new Promise(resolve => {
+          let finished = false, watched;
           const finish = value => {
+            finished = true;
             observer.disconnect();
             clearTimeout(timer);
             clearInterval(poll);
             resolve(value || null);
           };
           const check = () => {
+            if (finished) return;
+            // The portal can be mounted after aria-expanded. Once mounted
+            // watch only this popup, not the constantly updating market feed.
+            const owned = document.getElementById(button.getAttribute('aria-controls'));
+            if (owned && owned !== watched) {
+              watched = owned;
+              observer.disconnect();
+              observeButton();
+              observer.observe(owned, { childList: true, subtree: true, attributes: true,
+                attributeFilter: ['hidden', 'aria-hidden', 'data-headlessui-state'] });
+            }
             const value = probe();
             if (value) finish(value);
           };
@@ -129,10 +143,12 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
           const timer = setTimeout(() => finish(probe()), Math.max(1, until - Date.now()));
           // CSS transitions can reveal a panel without a further mutation.
           const poll = setInterval(check, 100);
-          observer.observe(button, { attributes: true, attributeFilter: ['aria-expanded', 'aria-controls'] });
+          const observeButton = () => observer.observe(button, { attributes: true, attributeFilter: ['aria-expanded', 'aria-controls'] });
+          observeButton();
           const portalRoot = document.getElementById('headlessui-portal-root');
           // The portal itself can be mounted after aria-expanded has changed.
           if (portalRoot) observer.observe(portalRoot, { childList: true, subtree: true });
+          else observer.observe(document.body, { childList: true });
           button.click();
           check();
         });
@@ -144,16 +160,18 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
         const button = [...panel.firstElementChild.querySelectorAll('button[aria-expanded]')]
           .find(el => visible(el) && filterButton.test(controlLabel(el)));
         if (!button) continue;
-        const until = Math.min(end, Date.now() + 2500);
+        const begin = Date.now();
+        const until = Math.min(end, begin + 2500);
         if (Date.now() >= until) break;
         const opened = () => button.getAttribute('aria-expanded') === 'true' && readFilter(button.getAttribute('aria-controls'));
         column.filter = opened() || await toggle(button, opened, until);
         if (button.getAttribute('aria-expanded') === 'true') {
           await toggle(button, () => button.getAttribute('aria-expanded') === 'false', until);
         }
+        filterDurations.push(Date.now() - begin);
       }
       if (!await stable) throw Error('Advanced 栏目或控件未稳定，保留旧基线');
-      return { columns, labelsAfter: read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel')
+      return { columns, filterDurations, labelsAfter: read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel')
         .filter(panel => visible(panel.firstElementChild))
         .map(panel => text(panel.firstElementChild.querySelector(headings) || panel.firstElementChild).slice(0, 100)) };
     })();
@@ -202,9 +220,9 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
     fields: inputs.map(el =>
       [el.tagName.toLowerCase(), el.getAttribute('type') || '', el.getAttribute('aria-label') || el.getAttribute('placeholder') || ''].join('|')),
     detailFields: advanced ? [] : fields(inputs),
-    selectedTab: read('[role="tab"][aria-selected="true"]').map(text)[0] || '',
+    selectedTab: home || advanced ? '' : read('[role="tab"][aria-selected="true"]').map(text)[0] || '',
     navigation: [...document.querySelectorAll('nav a[href]')].filter(visible).map(el => ({ text: text(el), href: el.getAttribute('href') })),
-    switches: read('[role="switch"],input[type="checkbox"]').length,
+    switches: home || advanced ? 0 : read('[role="switch"],input[type="checkbox"]').length,
     ...(/\/(?:contract(?:\/create)?|agentic|campaign|announcement|bridge)\/?$/.test(path) ? {
       links: read('a[href]').map(el => {
         const title = el.querySelector('h3,h4'), description = el.querySelector('p');
@@ -578,7 +596,14 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
         pending.stage = `${new URL(msg.url).pathname} ${msg.phase} rss=${mb(msg.rss)}MB heap=${mb(msg.heapUsed)}MB`;
         return;
       }
-      if (msg.type === 'page') { pending.results.push(msg.result); return; }
+      if (msg.type === 'page') {
+        if (msg.result?.url !== pending.urls[pending.results.length]) return;
+        pending.results.push(msg.result);
+        // Give the next locale its own deadline. Progress messages alone
+        // cannot extend a stalled page, or a stalled final cleanup.
+        if (pending.results.length < pending.urls.length) pending.timer.refresh();
+        return;
+      }
       finish(msg.error ? Error(msg.error) : null, msg.results);
     });
     child.on('error', error => finish(error));
@@ -593,7 +618,7 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
       if (pending) return Promise.reject(Error('渲染工作器忙碌'));
       return new Promise((resolve, reject) => {
         const id = ++sequence;
-        pending = { id, resolve, reject, results: [], timer: setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器 ${pending?.stage || 'launch'}`)), timeoutMs) };
+        pending = { id, urls, resolve, reject, results: [], timer: setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器 ${pending?.stage || 'launch'}`)), timeoutMs) };
         try { if (!child) start(); child.send({ id, urls }, error => { if (error && pending?.id === id) finish(error); }); }
         catch (error) { finish(error); }
       });
@@ -603,39 +628,47 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
 }
 
 export function createFrontendRenderMonitor({ store, client, now = Date.now, urls = RENDER_URLS, optionalUrls = [], evidenceFor = () => null, stopped = () => false, wake = () => {}, log = () => {} }) {
-  let running = false, closed = false, cursor = 0;
+  let closed = false, cursor = 0, writes = Promise.resolve();
+  const busy = new Set();
+  function commit(fn) {
+    const work = writes.then(() => closed || stopped() ? undefined : store.transaction(fn));
+    writes = work.catch(() => {});
+    return work;
+  }
   const read = () => store.state._frontendRendered || { pages: {}, health: {} };
   const notice = (title, content, template = 'orange', url = 'https://four.meme') => ({ title, content, template, skipAi: true, moduleContext: 'Four.meme 前端渲染核验', url });
-  async function poll(targets = urls) {
-    if (running || closed || stopped() || !targets.length) return false;
-    running = true;
+  async function poll(targets = urls, lane = client) {
+    if (busy.has(lane) || closed || stopped() || !targets.length) return false;
+    busy.add(lane);
     const startedAt = now();
     try {
       let results;
       try {
         const ordered = [...targets.slice(cursor % targets.length), ...targets.slice(0, cursor % targets.length)];
         cursor = (cursor + 2) % targets.length;
-        results = await client.scan(ordered);
+        results = await lane.scan(ordered);
       }
       catch (error) { const partial = error.results || []; results = [...partial, ...targets.filter(url => !partial.some(r => r.url === url)).map(url => ({ url, error: error.message }))]; }
       if (closed || stopped()) return false;
       const byUrl = new Map((results || []).map(r => [r.url, r]));
       const notices = [];
-      await store.transaction(async () => {
+      await commit(async () => {
         const state = structuredClone(read());
         state.pages ||= {}; state.health ||= {};
         const changes = [], initialized = [], errors = [];
         for (const url of targets) {
           const result = byUrl.get(url);
+          const observedAt = Math.min(now(), Math.max(startedAt, result?.observedAt || startedAt));
+          const timing = result?.timing;
           let old = state.pages[url];
           if (!result || result.error || !result.data) {
             const error = result?.error || '未收到页面结果';
-            state.pages[url] = { ...old, lastAttemptAt: startedAt, lastError: error };
+            state.pages[url] = { ...old, lastAttemptAt: startedAt, timing, lastError: error };
             errors.push(`${new URL(url).pathname}：${error}`); continue;
           }
           let data;
           try { data = normalizeRenderedDom(result.data, url); }
-          catch (error) { state.pages[url] = { ...old, lastAttemptAt: startedAt, lastError: error.message }; errors.push(`${new URL(url).pathname}：${error.message}`); continue; }
+          catch (error) { state.pages[url] = { ...old, lastAttemptAt: startedAt, timing, lastError: error.message }; errors.push(`${new URL(url).pathname}：${error.message}`); continue; }
           if (old?.signals && data.filterUnverified?.length) {
             const retained = old.signals.filter(signal => data.filterUnverified.some(column => isColumnFilterSignal(column, signal)));
             data.signals = [...new Set([...data.signals, ...retained])].sort();
@@ -714,11 +747,11 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
           if (!old?.hash) {
             if (urls.includes(url)) initialized.push(data);
           } else if (old.hash !== data.hash) {
-            const { added, removed } = confirmSignals(old, data, startedAt, evidenceFor(url));
+            const { added, removed } = confirmSignals(old, data, observedAt, evidenceFor(url));
             data.hash = signalHash(data.signals);
             if (added.length || removed.length) changes.push({ url, added, removed, addedUrls: data.signalUrls, removedUrls: old.signalUrls });
           }
-          state.pages[url] = { ...data, lastAttemptAt: startedAt, lastSuccessAt: now(), lastError: '' };
+          state.pages[url] = { ...data, timing, observedAt, lastAttemptAt: startedAt, lastSuccessAt: now(), lastError: '' };
         }
         if (initialized.length) notices.push({
           ...notice('Four.meme 页面渲染覆盖已补齐', [
@@ -794,15 +827,15 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
       for (const n of notices) log(`[前端渲染] ${n.title}`);
       wake();
       return true;
-    } finally { running = false; }
+    } finally { busy.delete(lane); }
   }
   return { poll, close: () => { closed = true; client.close(); }, summary: () => {
     const state = read();
     const pages = [...urls, ...optionalUrls, ...renderDetails(state.pages, optionalUrls)].map(url => {
       const item = state.pages[url];
       return [url, { lastSuccessAt: item?.lastSuccessAt || 0, lastError: item?.lastError || '',
-        initialized: !!item?.hash, ...(item?.filterUnverified?.length ? { filterUnverified: item.filterUnverified } : {}) }];
+        initialized: !!item?.hash, timing: item?.timing, observedAt: item?.observedAt, waitingSignals: item?.signalCandidates?.length || 0, ...(item?.filterUnverified?.length ? { filterUnverified: item.filterUnverified } : {}) }];
     });
-    return { ...state.health, running, targetPages: urls.length, pages: Object.fromEntries(pages) };
+    return { ...state.health, running: busy.size > 0, targetPages: urls.length, pages: Object.fromEntries(pages) };
   } };
 }

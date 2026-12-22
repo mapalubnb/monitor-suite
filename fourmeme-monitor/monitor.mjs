@@ -17,6 +17,7 @@ import { createAddressRoundRpc } from './address-rpc.mjs';
 import { discoverCreators } from "./creator-discovery.mjs";
 import { withDeadline, withAbortSignal } from '../shared/request-deadline.mjs';
 import { createRenderClient, createFrontendRenderMonitor, pageContentQuality, isInfrastructureRoute, PUBLIC_RENDER_URLS } from './frontend-render.mjs';
+import { advancedNode } from './frontend-render-node.mjs';
 import { createRenderScheduler } from './frontend-render-scheduler.mjs';
 import { renderEvidence } from './frontend-render-policy.mjs';
 import { createFrontendGuard, frontendSignal, assertFrontendActive, frontendStage, frontendRequest } from './frontend-lifecycle.mjs';
@@ -9971,6 +9972,25 @@ const frontendRenderer = createFrontendRenderMonitor({
   optionalUrls: PUBLIC_RENDER_URLS,
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端渲染 推送] ${error.message}`)); },
 });
+const routeDictionaries = new WeakMap();
+// Only classify explicit foreign namespaces on known catalogue pages.
+// Unrecognised keys, new builds and never-verified variants always get a DOM pass.
+function renderRouteFingerprint(page, url) {
+  const route = url.split('/').at(-1);
+  if (!['ranking', 'contract'].includes(route) || !page?.i18nHash || !page.i18nStrings
+      || page.i18nMissCount || !page.assetHash || !page.contentHash) return '';
+  const strings = page.i18nStrings;
+  const cached = routeDictionaries.get(strings) || {};
+  if (!cached[route]) {
+    const relevant = Object.keys(strings).filter(key => {
+      if (/^agent[.]/i.test(key)) return false;
+      return route !== 'ranking' || !/^common[.]ui_mechanism[.]\d+[.]/i.test(key);
+    });
+    cached[route] = md5(JSON.stringify(relevant.sort().map(key => [key, strings[key]])));
+    if (Object.isFrozen(strings)) routeDictionaries.set(strings, cached);
+  }
+  return md5(JSON.stringify([page.assetHash, page.assetContentHash, page.contentHash, page.nextDataHash, cached[route]]));
+}
 const detailDictionaries = new WeakMap();
 function renderStaticFingerprint(page, target = '', catalogue = {}) {
   if (!page) return '';
@@ -10001,6 +10021,8 @@ const frontendRenderMonitor = createRenderScheduler({
   optionalUrls: PUBLIC_RENDER_URLS,
   optionalFallbackUrls: PUBLIC_RENDER_URLS.filter(url => /\/(?:contract|campaign|announcement)$/.test(url)),
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端轻量 推送] ${error.message}`)); },
+  overlapSettle: true, advancedClient: advancedNode(process.env.FOURMEME_ADVANCED_SSH_HOST),
+  routeFingerprint: url => renderRouteFingerprint(monitorStore.state.frontendPages?.[urlToKey(url)], url),
   staticFingerprint: (url, target) => {
     const p = monitorStore.state.frontendPages?.[urlToKey(url)];
     return renderStaticFingerprint(p, target, monitorStore.state._frontendRendered?.pages?.[url]);
@@ -10253,7 +10275,7 @@ export const __testables = {
   extractI18nFromStreamingHtml,
   shouldLogI18nExtraction,
   extractRouteSignals,
-  renderStaticFingerprint,
+  renderStaticFingerprint, renderRouteFingerprint,
   diffI18nStrings,
   partitionI18nChangesByPageVisibility,
   i18nChangeSignature,

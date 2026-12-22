@@ -1,5 +1,12 @@
 # Four.meme 监控交接
 
+## 2026/12/22 发布记录（Four.meme 1.5.73，Suite 1.16.16）
+
+- monitor.mjs 与 frontend-render-scheduler.mjs 在相同部署和相同 DOM 下短期复用两种已核验的无关字典版本。范围限于排行榜与模板目录，原始静态通知、初次变化、未知键、详情证据和全量巡检保留。新增到期确认定时器、版本统计和分通道调度。将成功任务的稳定等待纳入启动间隔，本机仍串行，高负载下实际复查可能晚于配置时间。
+- frontend-render.mjs、frontend-render-worker.mjs 对每个语言分别计时，按真实采样时间确认，细化弹窗观察和超时，空闲时监测浏览器 PSS、堆和文档数。连续三次超限在下批重建，五分钟内不反复重建。frontend-render-node.mjs 支持独立 Advanced SSH 节点和断线接管，默认关闭，本次不增加机器。新节点需单独验证 SSH、出口及硬件。
+- 配套 monitor、frontend-render、frontend-render-scheduler 三份测试，更新两份 package.json、README 和项目状态。原轮询间隔、确认阈值、推送、历史及去重保持。无配置迁移，仅重启 fourmeme-monitor。回退保留最新快照和分片。
+- 本地 npm run check 与 npm test 1190/1190 通过，覆盖在途变化、超时恢复、候选调度、重复字典及独立节点模拟断线。匿名 Chrome 44/44 成功，双语 Advanced 无未核验筛选项。发布前 21:43:21–21:45:52 采样 151 秒，队列均值 11.4，完成记录 21 条，排队中位数 89351 ms，Advanced 15428 和 20065 ms。监控树 CPU 单核口径 102.2%，PSS 1194 MiB。采样读取进程树和运行指标，短生命周期进程可能未被完整计入。
+
 ## 2026/12/22 资源优化生产验收（Four.meme 1.5.72，Suite 1.16.14）
 
 - 依次核对本地与 GitHub main 的 88ffc83、ac915b4、0a2d7b4。三次服务器快进前都先隔离测试并备份配置、状态与分片，备份在 /root/monitor-suite-backups/fourmeme-perf-版本-短提交号。仅重启 fourmeme-monitor。最终版语法检查通过，本地 1181/1181、服务器隔离 378/378。20:10:38 重启，Flap、CAS20 和飞书机器人 PID 均未变。
