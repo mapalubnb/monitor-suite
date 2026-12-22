@@ -5,6 +5,7 @@ import { stableCapture } from './frontend-render-policy.mjs';
 import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS, publicDetail } from './frontend-render.mjs';
 
 let server, browser, context, page, busy = false;
+const firstFilter = new Map();
 let health = {}, pressure = 0, lastHealth = 0, lastRecycle = 0, recycle = '';
 function pssKiB(pid) {
   if (process.platform !== 'linux') return 0;
@@ -55,6 +56,21 @@ async function launch() {
   context = await newContext();
 }
 
+// Rasterise the full CSS viewport at lower output resolution. Do not change
+// layout size, DPR, breakpoint matching or the visible area. DOM-only worker.
+async function openPage() {
+  const target = await context.newPage();
+  try {
+    const session = await context.newCDPSession(target);
+    await session.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440, height: 1000, screenWidth: 1440, screenHeight: 1000, deviceScaleFactor: 1, mobile: false,
+      viewport: { x: 0, y: 0, width: 1440, height: 1000, scale: 0.35 },
+    });
+    // Chromium resets the override on detach. The session closes with the page.
+  } catch { /* Unsupported Chromium versions retain the original viewport. */ }
+  return target;
+}
+
 async function readInteractiveDetails(page, data, url, deadline, timing) {
   const timeLeft = () => {
     const remaining = deadline - Date.now();
@@ -77,17 +93,17 @@ async function readInteractiveDetails(page, data, url, deadline, timing) {
     data.openMode = { selectedTab, headings, tabs, labels, buttons, detailFields, switches, templates: openMode.templates };
   }
   if (/\/advanced$/.test(url)) {
-    // Additional popup checks have their own small budget. The original
-    // navigation, page readiness and client-wide deadline still apply.
-    const result = await page.evaluate(collectRenderedDom, { layer: 'advanced-filters', panelSelector: ADVANCED_PANEL,
-      timeoutMs: Math.min(10000, timeLeft().timeout) });
-    const labels = data.columns.map(column => column.label).join('\n');
-    if (labels !== result.labelsAfter.join('\n') || labels !== result.columns.map(column => column.label).join('\n')) {
-      throw Error('Advanced 市场栏目仍在加载');
-    }
-    timing.filters = result.filterDurations;
-    data.columns = result.columns;
-    data.filterUnverified = result.columns.filter(column => !column.filter && column.controls.some(name => ADVANCED_FILTER.test(name)))
+    if (!data.filterDurations) throw Error('Advanced 筛选尚未核验');
+    timing.filters = data.filterDurations;
+    // The in-page audit is included in the preceding evaluate call.
+    const elapsed = Math.min(timing.structure, data.filterElapsed);
+    timing.structure -= elapsed;
+    timing.filterElapsed = elapsed;
+    delete data.filterElapsed;
+    delete data.filterDurations;
+    const unverified = column => !column.filter && column.controls.some(name => ADVANCED_FILTER.test(name));
+    firstFilter.set(url, Math.max(0, data.columns.findIndex(unverified)));
+    data.filterUnverified = data.columns.filter(unverified)
       .map(column => column.label);
   }
   data.captureVersion = 2;
@@ -113,7 +129,7 @@ async function scan(urls, id) {
     };
     stage('navigate');
     try {
-      if (!page || page.isClosed()) page = await context.newPage();
+      if (!page || page.isClosed()) page = await openPage();
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
       if (!response?.ok()) throw Error(`页面HTTP ${response?.status() || 0}`);
       stage('structure');
@@ -123,7 +139,8 @@ async function scan(urls, id) {
         // Column stability is checked during the popup audit below.
         const deadline = Date.now() + 10000;
         for (;;) {
-          data = await page.evaluate(collectRenderedDom);
+          data = await page.evaluate(collectRenderedDom, { layer: 'advanced-filters', panelSelector: ADVANCED_PANEL,
+            firstFilter: firstFilter.get(url) || 0, timeoutMs: 10000 });
           try { normalizeRenderedDom(data, url); break; }
           catch (error) { if (Date.now() >= deadline) throw error; }
           await new Promise(resolve => setTimeout(resolve, 200));
@@ -135,8 +152,9 @@ async function scan(urls, id) {
       }
       data.stableCapture = true;
       stage('details');
-      await readInteractiveDetails(page, data, url, Date.now() + (url.endsWith('/advanced') ? 10000 : 5000), timing);
+      await readInteractiveDetails(page, data, url, Date.now() + 5000, timing);
       stage('complete');
+      if (timing.filterElapsed) timing.details += timing.filterElapsed;
       results.push({ url, data, timing, observedAt: Date.now() });
     } catch (error) {
       timing[previous] = Date.now() - last;

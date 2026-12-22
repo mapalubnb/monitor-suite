@@ -8,7 +8,7 @@ fm-status、fl-status 展示本地等待与暂拒、进程 CPU、调度及耗时
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.16.16、Four.meme 1.5.73、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.16.17、Four.meme 1.5.74、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -16,6 +16,8 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以�
 ## 监控功能
 
 ### Four.meme
+
+1.5.74 保留 1440 × 1000 CSS 视口和原设备像素比，降低无头浏览器的绘制分辨率。Advanced 在首次完整结构采样中直接核验交互，原有栏目稳定性和筛选检查保留，优先补查上次未核验的栏目。
 
 1.5.73 在原巡检到期时优先复查待确认控件，工具控件仍需三次一致且跨度至少 120 秒。排行榜和模板目录仅复用同构建、同页面、同 DOM 已核验的无关翻译版本，保留完整静态差异、未知字段和定期渲染。单机串行，成功采样的稳定等待计入启动间隔，失败保留冷却。运行指标 `frontend.rendered` 的 renderTotals 统计合并、核验和失败数，各页 timing 记录导航、结构、交互与最近空闲内存采样。持续高压时在两批任务之间重建上下文或浏览器。
 

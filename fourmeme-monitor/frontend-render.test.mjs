@@ -660,3 +660,27 @@ test('独立渲染节点只处理匿名 Advanced，拒绝错版结果，断开�
   const third = node.scan([u]); proc.emit('exit');
   await assert.rejects(third, /中断/); node.close();
 });
+
+test('Advanced 在同一次完整采样核验筛选，并优先补齐上轮未完成栏目', async () => {
+  const html = '<nav>' + '<a href="/en">Nav</a>'.repeat(4) + '</nav><main><input>' +
+    [0, 1, 2, 3, 4].map(i => '<section class="panel"><header><h2>Column ' + i +
+      '</h2><button aria-controls="p' + i + '" aria-expanded="false">Filters</button></header><div>Tokens</div></section>' +
+      '<div id="p' + i + '"><label>Field ' + i + '</label></div>').join('') + '</main>';
+  const { document, window } = parseHTML('<html><body>' + html + '</body></html>');
+  const opened = [];
+  for (const [i, control] of [...document.querySelectorAll('button')].entries()) {
+    control.onclick = () => {
+      const open = control.getAttribute('aria-expanded') !== 'true';
+      control.setAttribute('aria-expanded', String(open));
+      if (open) opened.push(i);
+    };
+  }
+  const result = await vm.runInNewContext('(' + collectRenderedDom.toString() + ')(options)', {
+    document, MutationObserver: window.MutationObserver, location: { href: 'https://four.meme/en/advanced' },
+    options: { layer: 'advanced-filters', firstFilter: 3, timeoutMs: 10000, panelSelector: '.panel' },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+  });
+  assert.deepEqual(opened, [3, 4, 0, 1, 2]);
+  assert.equal(result.filterDurations.length, 5);
+  assert.ok(result.columns.every((c, i) => c.filter.labels[0] === 'Field ' + i));
+});

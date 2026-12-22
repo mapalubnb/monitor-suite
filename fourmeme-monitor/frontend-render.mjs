@@ -52,7 +52,7 @@ export function pageContentQuality(url, text = '') {
 
 // This function is serialized into an anonymous browser context. It only reads
 // visible public DOM; no wallet, account, storage, framework internals or trades.
-export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
+export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilter = 0 } = {}) {
   const visible = el => !!el && !el.closest('[hidden],[aria-hidden="true"]')
     && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0);
   const text = el => (el.innerText || el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -90,7 +90,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
     return { label: text(header.querySelector(headings) || header).slice(0, 100),
       controls: [...header.querySelectorAll('button')].filter(visible).map(controlLabel) };
   });
-  if (layer === 'advanced-filters') {
+  const checkFilters = () => {
     // The browser updates Headless UI state asynchronously. Work against the
     // same verified header elements and use their ARIA-owned popup containers
     // so off-screen columns do not wait on pointer actionability or scrolling.
@@ -154,7 +154,9 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
         });
       };
       const filterButton = /^(?:篩選|筛选|Filters?)$/i;
-      for (const [index, panel] of panels.entries()) {
+      for (let n = 0; n < panels.length; n++) {
+        const index = (firstFilter + n) % panels.length;
+        const panel = panels[index];
         const column = columns[index];
         if (!column) continue;
         const button = [...panel.firstElementChild.querySelectorAll('button[aria-expanded]')]
@@ -175,7 +177,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
         .filter(panel => visible(panel.firstElementChild))
         .map(panel => text(panel.firstElementChild.querySelector(headings) || panel.firstElementChild).slice(0, 100)) };
     })();
-  }
+  };
   const stockSelector = stock && read('button[id^="headlessui-popover-button"]').find(el => el.hasAttribute('aria-expanded'));
   const buttons = read('button');
   const ranking = /\/ranking\/?$/.test(path);
@@ -204,7 +206,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
   ).map(controlLabel) : [];
   const inputs = home ? [] : read(inputSelector);
   const homeControls = home ? buttons.map(controlLabel) : [];
-  return {
+  const data = {
     url: location.href,
     mainText: main ? text(main).slice(0, 20000) : '',
     ...(layer === 'open-form' ? { templates: [...(main?.querySelectorAll('button') || [])].filter(visible).map(el => [...el.querySelectorAll('[title]')].map(x => x.getAttribute('title')))
@@ -233,6 +235,18 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
         .map(el => text(el.parentElement.parentElement).split(/(?:Learn More|Read More|瞭解更多|了解更多)/i).join(' ').replace(/\s+/g, ' ').trim()) : [],
     } : {}),
   };
+  // Keep the first complete board and its popup checks in the same browser
+  // task, before the next market update can fill the feed and delay IPC.
+  if (layer === 'advanced-filters' && advancedBoardReady && data.fields.length
+      && data.navigation.length >= 4 && data.buttons.length && data.mainText
+      && !/(?:verify you are human|access denied|current location.*restricted|captcha)/i.test(data.mainText)) {
+    const started = Date.now();
+    return checkFilters().then(result => {
+      if (result.labelsAfter.join('\n') !== columns.map(c => c.label).join('\n')) throw Error('Advanced 市场栏目仍在加载');
+      return { ...data, filterDurations: result.filterDurations, filterElapsed: Date.now() - started };
+    });
+  }
+  return data;
 }
 
 function stableLabel(value, allowNumbers = false) {
