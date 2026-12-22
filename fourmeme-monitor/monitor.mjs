@@ -1007,7 +1007,7 @@ function mergeExternalFrontendRouteState(data = snapshot) {
 let persistedFrontendPages;
 let lastWrittenSnapshotMtime = -1;
 const snapshotJsonCache = new Map();
-const immutableFields = new Set(["frontendPages", "_frontendAssetStore", "_frontendStaticIndex",
+const immutableFields = new Set(["frontendPages", "_frontendAssetStore", "_frontendStaticIndex", "_frontendFetchValidators",
   "_frontendRendered", "_frontendRenderSchedule", "openFourTemplates", "contractFingerprints", "_globalI18nResourceWatch"]);
 function encodeSnapshotField(key, value) {
   const cached = snapshotJsonCache.get(key);
@@ -2722,9 +2722,16 @@ function hydrateFrontendAssetContents(refs, store = {}) {
   return assetContents;
 }
 
+const requestFields = ['htmlHash', 'htmlEtag', 'htmlLastModified', 'fetchMeta'];
 function hydrateFrontendSnapshotAssets(data) {
-  if (!data?.frontendPages || !data?._frontendAssetStore) return data;
-  for (const page of Object.values(data.frontendPages)) {
+  if (!data?.frontendPages) return data;
+  for (const [key, page] of Object.entries(data.frontendPages)) {
+    const meta = data._frontendFetchValidators?.[key];
+    // Inline values from a previous release always win after rollback.
+    if (page && meta && !Object.hasOwn(page, 'htmlHash')) {
+      for (const field of requestFields) if (Object.hasOwn(meta, field)) page[field] = meta[field];
+    }
+    if (!data._frontendAssetStore) continue;
     if (!page?.assetContents && page?.assetContentRefs) {
       const hydrated = hydrateFrontendAssetContents(page.assetContentRefs, data._frontendAssetStore);
       if (Object.keys(hydrated).length > 0) page.assetContents = hydrated;
@@ -2734,21 +2741,32 @@ function hydrateFrontendSnapshotAssets(data) {
       if (Object.keys(hydrated).length > 0) page.assetDownloadPending = hydrated;
     }
   }
+  delete data._frontendFetchValidators;
   return data;
 }
 
 function compactFrontendSnapshotForDisk(data) {
   if (!data?.frontendPages) return data;
-  const diskData = { ...data, frontendPages: {}, _frontendAssetStore: {} };
+  const diskData = { ...data, frontendPages: {}, _frontendAssetStore: {}, _frontendFetchValidators: {} };
   if (cachedFrontendDiskSections && cachedFrontendDiskRevision === frontendSnapshotRevision && cachedFrontendDiskSourcePages === data.frontendPages) {
     diskData.frontendPages = cachedFrontendDiskSections.frontendPages;
     diskData._frontendAssetStore = cachedFrontendDiskSections.assetStore;
+    diskData._frontendFetchValidators = cachedFrontendDiskSections.validators;
     return diskData;
   }
   const sourceStore = data._frontendAssetStore || {};
 
   for (const [key, page] of Object.entries(data.frontendPages)) {
     const diskPage = { ...page };
+    // Request metadata changes even on semantically identical HTML. Commit
+    // it in the same manifest without churning the multi-MiB baseline blob.
+    const meta = {};
+    for (const field of requestFields) {
+      if (!Object.hasOwn(diskPage, field)) continue;
+      meta[field] = diskPage[field];
+      delete diskPage[field];
+    }
+    if (Object.keys(meta).length) diskData._frontendFetchValidators[key] = meta;
     const assetContents = page?.assetContents
       || hydrateFrontendAssetContents(page?.assetContentRefs, sourceStore);
     if (assetContents && Object.keys(assetContents).length > 0) {
@@ -2769,6 +2787,7 @@ function compactFrontendSnapshotForDisk(data) {
   cachedFrontendDiskSections = {
     frontendPages: diskData.frontendPages,
     assetStore: diskData._frontendAssetStore,
+    validators: diskData._frontendFetchValidators,
   };
 
   return diskData;
@@ -4783,14 +4802,18 @@ function extractPageFeatures(html, url, htmlHash = md5(html)) {
   // 页面文案
   const ranking = /\/ranking\/?$/.test(new URL(url).pathname);
   if (ranking) features.rankingTextVersion = 1;
-  // Only the text/link pass ignores inert Next flight script bodies. The
-  // original response still feeds asset, i18n, probe and Next data checks.
-  const markup = html.replace(/(<script(?:\s[^<>]*)?>)self\.__next_f\.push\([^<]*?\)(<\/script>)/gi, '$1$2');
+  // Key only the text/link pass. The complete HTML still feeds the build,
+  // Next data, asset and i18n checks. Keep the current hidden challenge URL.
+  const challenge = html.match(/<body><a href="(https:\/\/four\.meme\/cdn-cgi\/content\?id=[\w.-]+)" aria-hidden="true"/)?.[1];
+  const markup = html.replace(/<script\b[^<>]*>[\s\S]*?<\/script>/gi, '<script></script>')
+    .replace(/<meta name="(?:sentry-trace|baggage)" content="[^"<>]*"\s*\/?>/gi, '<meta>')
+    .replace(/(<body><a href="https:\/\/four\.meme\/cdn-cgi\/content\?id=)[\w.-]+(" aria-hidden="true")/, '$1$2');
   const key = md5(markup);
   const cached = documentCache.get(url);
-  if (cached?.key === key) {
+  if (cached?.key === key && cached.hasChallenge === Boolean(challenge)) {
     reuseMetrics.documents++;
     features.hrefs = [...cached.hrefs];
+    if (challenge) features.hrefs[0] = challenge;
     features.textContent = cached.text;
   } else {
     let parsed;
@@ -4798,9 +4821,9 @@ function extractPageFeatures(html, url, htmlHash = md5(html)) {
     // Collect links before removing hidden elements and market rows.
     features.hrefs = extractHrefRoutesFromHtml(html, parsed);
     features.textContent = extractTextContent(html, ranking, parsed);
-    if (parsed && features.textContent.length <= 65536) {
+    if (parsed && features.textContent.length <= 65536 && (!challenge || features.hrefs[0] === challenge)) {
       if (documentCache.size >= 64) documentCache.delete(documentCache.keys().next().value);
-      documentCache.set(url, { key, hrefs: [...features.hrefs], text: features.textContent });
+      documentCache.set(url, { key, hasChallenge: Boolean(challenge), hrefs: [...features.hrefs], text: features.textContent });
     }
   }
   features.contentHash = md5(features.textContent);
@@ -10223,6 +10246,7 @@ export const __testables = {
   discoverFrontendUrlsFromPages,
   extractTextContent,
   extractPageFeatures,
+  reuseMetrics,
   extractHrefRoutesFromHtml,
   extractNextData,
   stableJsonHash,

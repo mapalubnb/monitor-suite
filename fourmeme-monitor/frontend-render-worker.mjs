@@ -14,7 +14,9 @@ async function launch() {
   if (server) await server.close().catch(() => {});
   page = context = browser = undefined;
   server = await chromium.launchServer({ executablePath, headless: true, host: '127.0.0.1', timeout: 20000,
-    args: ['--disable-dev-shm-usage', '--blink-settings=imagesEnabled=false'], });
+    // The headless host has no hardware GPU. Avoid compositing the live
+    // market feed through a software GPU. Keep DOM, layout and scripts live.
+    args: ['--disable-dev-shm-usage', '--disable-gpu-compositing', '--blink-settings=imagesEnabled=false'], });
   process.send?.({ type: 'browser', pid: server.process().pid });
   browser = await chromium.connect(server.wsEndpoint(), { timeout: 5000 });
   context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });

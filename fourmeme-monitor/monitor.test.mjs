@@ -2775,3 +2775,36 @@ test('高频定时器错峰启动，保留后续固定周期', () => {
     assert.equal(__testables.calculateNextModuleDueAt(offset, 1000, 0), offset + 1000);
   }
 });
+
+test('动态追踪头和隐藏挑战链接可复用 DOM，读取当前链接、脚本及可见内容', () => {
+  const sample = (v, label) => '<html><head><meta name="sentry-trace" content="' + v + '"></head><body><a href="https://four.meme/cdn-cgi/content?id=' + v +
+    '" aria-hidden="true"></a><script src="/_next/static/' + v + '.js"></script><a href="/visible">' + label + '</a></body></html>';
+  const url = 'https://four.meme/en/contract';
+  const first = __testables.extractPageFeatures(sample('first', 'Module'), url);
+  const count = __testables.reuseMetrics.documents;
+  const next = __testables.extractPageFeatures(sample('next', 'Module'), url);
+  assert.equal(__testables.reuseMetrics.documents, count + 1);
+  assert.notEqual(next.assetHash, first.assetHash);
+  assert.deepEqual(next.hrefs, ['https://four.meme/cdn-cgi/content?id=next', '/visible']);
+  assert.notEqual(next.contentHash, __testables.extractPageFeatures(sample('next', 'New module'), url).contentHash);
+});
+
+test('只更新抓取元数据时复用页面分片，重启还原最新校验值，实际文案变化另写分片', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'fm-validators-')), config = __testables.CONFIG, previous = config.snapshotFile;
+  t.after(() => { config.snapshotFile = previous; __testables.setSnapshotForTests({}); rmSync(dir, { recursive: true, force: true }); });
+  config.snapshotFile = join(dir, 'snapshot.json');
+  const originalUrl = 'https://four.meme/en', key = __testables.urlToKey(originalUrl);
+  const state = __testables.setSnapshotForTests({ frontendPages: { [key]: { originalUrl, htmlHash: 'first', htmlEtag: 'etag',
+    textContent: 'text'.repeat(4000), fetchMeta: { durationMs: 11 } } } });
+  const digest = () => JSON.parse(readFileSync(config.snapshotFile, 'utf8'))._snapshotFields.frontendPages;
+  await __testables.saveSnapshot();
+  const first = digest();
+  state.frontendPages = { [key]: { ...state.frontendPages[key], htmlHash: 'next', fetchMeta: { durationMs: 88 } } };
+  await __testables.saveSnapshot();
+  assert.ok(first);
+  assert.equal(digest(), first);
+  assert.deepEqual(__testables.loadSnapshot().frontendPages[key], state.frontendPages[key]);
+  state.frontendPages = { [key]: { ...state.frontendPages[key], textContent: 'new'.repeat(4000) } };
+  await __testables.saveSnapshot();
+  assert.notEqual(digest(), first);
+});

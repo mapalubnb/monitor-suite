@@ -93,3 +93,18 @@ test('空429经真实传输层保留Retry-After冷却和限流指标，下一轮
   await assert.rejects(round()([{ method: 'eth_blockNumber' }]), /完整扫描条件/);
   assert.equal(sent, 1);
 });
+
+test('实时头落后时先保留游标，再固定同一轮通过核验的节点', async () => {
+  const calls = [{ method: 'eth_blockNumber', params: [] }, { method: 'eth_getBlockByNumber', params: ['0x123', false] }];
+  const pools = [];
+  const rpc = createAddressRoundRpc({ pool: ['behind', 'current'], makePool: x => x, request: async (_, timeout, options) => {
+    pools.push([...options.pool]);
+    if (pools.length === 2) return [[]];
+    const response = head => ({ json: async () => [{ id: 2, result: { number: '0x123' } }, { id: 1, result: head }] });
+    await assert.rejects(options.parseResponse(response('0x122'), 'behind'), /落后/);
+    return options.parseResponse(response('0x124'), 'current');
+  } });
+  assert.equal((await rpc(calls))[0], '0x124');
+  await rpc([{ method: 'eth_getLogs', params: [{}] }]);
+  assert.deepEqual(pools, [['behind', 'current'], ['current']]);
+});

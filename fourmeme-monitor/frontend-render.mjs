@@ -184,6 +184,8 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
   const toolbarControls = home ? read('button,[role="button"],[role="tab"],a[href]').filter(el =>
     el.closest(toolbar + ',header,nav') && !el.closest('article,table,[role="row"],[role="listitem"],[data-token],a[href*="/token/"],[role="dialog"],[aria-current="page"]')
   ).map(controlLabel) : [];
+  const inputs = home ? [] : read(inputSelector);
+  const homeControls = home ? buttons.map(controlLabel) : [];
   return {
     url: location.href,
     mainText: main ? text(main).slice(0, 20000) : '',
@@ -192,14 +194,14 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs } = {}) {
     ...(advanced ? { advancedBoardReady } : {}),
     ...(advanced ? { columns } : {}),
     ...(stock ? { stockReady: !!stockSelector && !/(?:loading|載入|加载)/i.test(text(stockSelector)) && /[\p{L}\p{N}]/u.test(text(stockSelector)) } : {}),
-    ...(home ? { homeReady: read(toolbar).length > 0, homeControls: buttons.map(controlLabel), toolbarControls } : {}),
-    headings: read(headings).map(text),
-    tabs: read('[role="tab"]').map(text),
-    labels: read('label,legend,p').map(text),
-    buttons: buttons.map(text),
-    fields: read(inputSelector).map(el =>
+    ...(home ? { homeReady: read(toolbar).length > 0, homeControls, toolbarControls } : {}),
+    headings: home ? [] : read(headings).map(text),
+    tabs: home ? [] : read('[role="tab"]').map(text),
+    labels: home || advanced ? [] : read('label,legend,p').map(text),
+    buttons: home ? homeControls : buttons.map(text),
+    fields: inputs.map(el =>
       [el.tagName.toLowerCase(), el.getAttribute('type') || '', el.getAttribute('aria-label') || el.getAttribute('placeholder') || ''].join('|')),
-    detailFields: fields(read(inputSelector)),
+    detailFields: advanced ? [] : fields(inputs),
     selectedTab: read('[role="tab"][aria-selected="true"]').map(text)[0] || '',
     navigation: [...document.querySelectorAll('nav a[href]')].filter(visible).map(el => ({ text: text(el), href: el.getAttribute('href') })),
     switches: read('[role="switch"],input[type="checkbox"]').length,

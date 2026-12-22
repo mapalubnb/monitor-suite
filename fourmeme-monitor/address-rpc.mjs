@@ -66,6 +66,14 @@ export function createAddressRoundRpc({ pool, makePool, request, control, blockP
                 }
                 return row.result;
               });
+              // A load-balanced node may return the saved header while its
+              // head is older. Reject before pinning so the existing endpoint
+              // pool can verify the same cursor on another eligible node.
+              if (!history && !pinnedPool && chunk.length === 2 && chunk[0].method === 'eth_blockNumber'
+                  && chunk[1].method === 'eth_getBlockByNumber' && chunk[1].params?.[1] === false
+                  && /^0x[\da-f]+$/i.test(chunk[1].params[0]) && BigInt(result[0]) < BigInt(chunk[1].params[0])) {
+                throw Error('地址RPC落后于已核验游标，保留锚点');
+              }
               if (!separate) pinnedPool ||= makePool([url]);
               return result;
             },
