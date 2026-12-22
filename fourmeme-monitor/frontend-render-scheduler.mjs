@@ -97,6 +97,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   let checking = false, running = false, closed = false, timer, writes = Promise.resolve();
   let lastCheckAt = 0, lastCheckDurationMs = 0, checkCount = 0, lastError = '', nextStartAt = 0;
   const recentChecks = [];
+  let consecutiveChanges = 0;
   const read = () => store.state._frontendRenderSchedule || { pages: {} };
   const mutate = fn => {
     const work = writes.then(() => store.transaction(async () => {
@@ -147,7 +148,13 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
             item.pending = true; item.reason = sourceChanged ? 'source-change' : dom?.lastError ? 'retry' : dom?.candidateHash || dom?.needsConfirmation ? 'confirm-removal' : 'audit';
             item.queuedAt = old.pending ? old.queuedAt : start;
             item.detectedAt = sourceChanged ? start : old.detectedAt || 0;
-            if (sourceChanged) item.retryAt = 0;
+            if (sourceChanged) {
+              // An audit may have been waiting for minutes before this signal.
+              // Keep both timestamps and retain the first unconfirmed change.
+              item.firstChangeAt = old.pending && old.reason === 'source-change'
+                ? old.firstChangeAt || old.detectedAt || start : start;
+              item.retryAt = 0;
+            }
           }
           state.pages[url] = item;
         }
@@ -184,17 +191,24 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   async function runNext() {
     if (running || closed || stopped() || now() < nextStartAt) return false;
     const targets = activeTargets();
+    const at = now();
+    const overdue = p => p.reason === 'retry' || at - p.queuedAt >= fallbackMs;
     const priority = (url, p) => {
-      if (p.reason === 'source-change') return publicDetail.test(url) ? 2 : 0;
+      if (p.reason === 'source-change') return publicDetail.test(url) ? 1 : 0;
       if (p.reason === 'confirm-removal') return 1;
-      if (p.reason === 'retry' || now() - p.queuedAt >= fallbackMs) return 2;
+      if (overdue(p)) return 2;
       if (publicDetail.test(url)) return 4;
-      return core.has(url) || now() - p.queuedAt >= fallbackMs ? 2 : 3;
+      return core.has(url) ? 2 : 3;
     };
-    const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > now()))
+    const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > at))
       .sort((a, b) => priority(...a) - priority(...b) || a[1].queuedAt - b[1].queuedAt);
-    const job = available[0];
+    // A deployment can enqueue every page. Give an overdue audit or eligible
+    // retry a slot after three change batches, even during sustained churn.
+    const catchUp = consecutiveChanges >= 3 && available.find(([, p]) =>
+      (p.reason === 'audit' || p.reason === 'retry') && overdue(p));
+    const job = catchUp || available[0];
     if (!job) return false;
+    consecutiveChanges = priority(...job) < 2 ? consecutiveChanges + 1 : 0;
     const [url, request] = job;
     const otherLocale = url.replace(/\/(en|zh-TW)(?=\/|$)/, (_, locale) => locale === 'en' ? '/zh-TW' : '/en');
     // Collect a peer only when both change checks are already queued. Routine
@@ -225,6 +239,10 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           item.nextAuditAt = now() + auditDelay(target);
           // An observation made during this render must survive its completion.
           if (item.revision === scheduled.revision) {
+            if (scheduled.reason === 'source-change' && scheduled.firstChangeAt) {
+              item.lastChangeQueueMs = Math.max(0, startedAt - scheduled.firstChangeAt);
+              item.lastChangeToRenderMs = Math.max(0, item.lastRenderAt - scheduled.firstChangeAt);
+            }
             item.pending = !!(dom.candidateHash || dom.needsConfirmation); item.retryAt = 0;
             if (item.pending) { item.reason = 'confirm-removal'; item.queuedAt = now(); }
           }

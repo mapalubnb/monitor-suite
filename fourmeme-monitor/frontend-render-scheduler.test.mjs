@@ -271,3 +271,33 @@ test('详情页到期重试不再等待五分钟，未到期时让位给其他�
   h.time(61000); await s.runNext();
   assert.deepEqual(h.calls, [[other], [detail]]);
 });
+
+test('模板变更优先于久候巡检，合并后从首次变更计时，连续变更仍给逾期巡检留位', async () => {
+  const h = harness(), catalog = 'https://four.meme/en/contract', detail = catalog + '/123';
+  const audit = 'https://four.meme/en/campaign', pages = h.store.state._frontendRendered.pages;
+  pages[catalog] = { hash: 'd', signalUrls: { visible: detail } };
+  pages[detail] = { hash: 'd' };
+  pages[audit] = { hash: 'd' };
+  let version = 0;
+  const s = createRenderScheduler({ ...h.options, urls: [], optionalUrls: [catalog, audit],
+    staticFingerprint: (source, target) => target === detail ? String(version) : 'base' });
+  h.store.state._frontendRenderSchedule = { pages: {
+    [audit]: { reason: 'audit', pending: true, queuedAt: 1000 },
+    [detail]: { staticHash: '0', reason: 'audit', pending: true, queuedAt: 3000 },
+    [catalog]: { nextAuditAt: 500000 }
+  } };
+  h.time(145000); version++; await s.poll();
+  h.time(150000); version++; await s.poll();
+  h.time(151000); await s.runNext();
+  assert.deepEqual(h.calls, [[detail]]);
+  assert.equal(s.summary().pages[detail].lastQueueDelayMs, 148000);
+  assert.equal(s.summary().pages[detail].lastChangeQueueMs, 6000);
+  assert.equal(s.summary().pages[detail].lastChangeToRenderMs, 6000);
+  for (const time of [155000, 160000, 165000]) {
+    h.time(time); version++; await s.poll(); await s.runNext();
+  }
+  assert.deepEqual(h.calls, [[detail], [detail], [detail], [audit]]);
+  await s.runNext();
+  assert.deepEqual(h.calls.at(-1), [detail]);
+  assert.equal(s.summary().pages[detail].pending, false);
+});
