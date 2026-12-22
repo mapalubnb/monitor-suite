@@ -165,7 +165,7 @@ test('相同导航在多个页面只报一次，保留所有链接，内部详�
   }
 });
 
-test('语言包、元数据变化单独归类，三页 Launcher 去重，错误提示与已有可见入口静默', () => {
+test('语言包、元数据变化单独归类，三页 Launcher 去重，显示静态错误文案并去重已有入口', () => {
   const notes = [create, launch, store].map((url) => {
     const n = note('', url === store ? agent : '', url);
     n.meta.i18nDiffs = ['mint', 'claim', 'refund', 'errors.refund', 'agentId.title'].map((k, i) => ({
@@ -181,10 +181,10 @@ test('语言包、元数据变化单独归类，三页 Launcher 去重，错误�
   const { title, content } = records[1].card;
   assert.match(title, /提前信号 · Launcher/);
   assert.match(content, /未确认页面开放/);
-  assert.match(content, /Mint、领取代币、退款/);
+  assert.match(content, /Mint\n• 领取代币\n• 退款\n• 退款错误/);
   assert.match(content, /新增 description，移除 creator/);
   assert.equal(content.match(/Mint/g).length, 1);
-  assert.doesNotMatch(content, /错误|Agent ID/);
+  assert.doesNotMatch(content, /Agent ID/);
 });
 
 test('相同结构的金库按身份对齐，工厂变量和图片替换不当作业务变更，保留真实数值', () => {
@@ -277,14 +277,16 @@ test('标题改名不重复推送未变的下级控件，功能开关单独标�
   assert.doesNotMatch(records[1].card.content, /买入费/);
 });
 
-test('同页大量文案变化折叠，优先展示功能限制并保留全部差异', () => {
+test('同页大量文案逐项展开，优先展示功能限制并保留全部差异', () => {
   const list = Array.from({ length: 25 }, (_, i) => '<p>新增帮助说明 ' + i + '</p>').join('');
   const n = note(form, form.replace('max="10"', 'max="20"') + list);
   const { records } = stage(n);
   assert.equal(records.length, 1);
   const { content, meta } = records[0].card;
   assert.match(content, /最大值\n10 → 20/);
-  assert.match(content, /另有 \d+ 项变更/);
+  assert.equal(content.match(/新增帮助说明 \d+/g).length, 25);
+  assert.match(content, /新增帮助说明 24/);
+  assert.doesNotMatch(content, /另有|见完整差异/);
   assert.match(meta.fullDiffLines.join('\n'), /新增帮助说明 24/);
 });
 
@@ -540,8 +542,9 @@ test('共享个人中心语言包分轮上线时保留有用文案，跨页及�
   assert.equal(cards.length, 1);
   assert.equal(cards[0].template, 'purple');
   assert.match(cards[0].content, /分享盈亏/);
-  assert.match(cards[0].content, /平均买入价、总盈亏/);
-  assert.doesNotMatch(cards[0].content, /暂无法|重试/);
+  assert.match(cards[0].content, /平均买入价\n• 总盈亏/);
+  assert.match(cards[0].content, /暂无法显示分享内容/);
+  assert.match(cards[0].content, /{seconds} 秒后重试/);
   const restored = new Map(JSON.parse(JSON.stringify([...history])));
   assert.equal(pageCards(notes.slice(2), now, restored).length, 0);
   assert.equal(pageCards(notes.slice(0, 1), now, restored).length, 1);
@@ -551,18 +554,22 @@ test('共享个人中心语言包分轮上线时保留有用文案，跨页及�
   assert.doesNotMatch(fresh[0].content, /平均买入价/);
 });
 
-test('未知新模块多项相关静态文案作为提前信号，纯错误和加载字段静默', () => {
+test('静态错误和加载文案也展示，运行态通知不作为功能标签', () => {
   const n = note(form, form);
   n.meta.i18nDiffs = [
     { type: 'added', key: 'components.someModule.retry', value: '再来一次' },
     { type: 'added', key: 'components.someModule.loading', value: '正在加载图片' },
   ];
-  assert.equal(pageCards([n], now).length, 0);
+  const labels = [];
+  const card = pageCards([n], now, undefined, labels)[0];
+  assert.match(card.content, /再来一次/);
+  assert.match(card.content, /正在加载图片/);
+  assert.deepEqual(labels, []);
   n.meta.i18nDiffs.push(
     { type: 'added', key: 'components.someModule.title', value: '成就中心' },
     { type: 'added', key: 'components.someModule.collect', value: '查看勋章' },
   );
-  assert.match(pageCards([n], now)[0].content, /成就中心.*查看勋章/);
+  assert.match(pageCards([n], now)[0].content, /成就中心[\s\S]*查看勋章/);
 });
 
 import { publicTracker, publicTransition, updateSignals, signalLine, profileUrl } from './public-ui.mjs';
@@ -761,4 +768,61 @@ test('资源更新暂未取得新语言包时保留旧基线，恢复后可对�
   m.preserveLanguageBaseline(next, current);
   assert.equal(m.shouldRefreshDerivedFeatureBaseline(next, current), true);
   assert.equal(m.diffFeatures(next, current).meta.i18nDiffs[0].value, '新规');
+});
+
+test('证明弹窗文案在技术线索之前完整展示，真实增删不强配，跨页只发一次', () => {
+  const n = note(form, form);
+  const prompt = '推文文字不符合所需格式。預期：gift the fee from {token} to {address}';
+  n.meta.i18nDiffs = [
+    { type: 'added', key: 'submitProof', value: '提交證明' },
+    { type: 'added', key: 'errorSubmissionFailed', value: '無法提交證明，請稍後再試。' },
+    { type: 'removed', key: 'verifySubmit', value: '驗證並提交證明' },
+    { type: 'removed', key: 'errorFormatMismatch', value: prompt },
+    ...Array.from({ length: 8 }, (_, i) => ({ type: 'removed', key: 'error' + i, value: '原有校验提示' + i })),
+  ].map((d) => ({ ...d, key: 'page.coin.vaultInfo.proofModal.' + d.key }));
+  n.meta.assetStats = {
+    codeIntentDiffs: Array.from({ length: 24 }, (_, i) => ({ label: '测试代码' + i, type: 'added' })),
+  };
+  const cards = pageCards([n, { ...n, url: create }], now);
+  assert.equal(cards.length, 1);
+  const { title, content } = cards[0];
+  assert.match(title, /金库详情 › 提交证明弹窗/);
+  assert.match(content, /文案变更 12 条/);
+  assert.match(content, /新增 2 条/);
+  assert.match(content, /移除 10 条/);
+  for (const { value } of n.meta.i18nDiffs) assert.ok(content.includes(value));
+  assert.ok(content.indexOf(prompt) < content.indexOf('代码线索'));
+  assert.doesNotMatch(content, /驗證並提交證明 → 提交證明|详见差异|另有/);
+});
+
+test('超长文案由飞书按容量续发，保留两端原文、单字、占位符及最后一条脚本提示', async () => {
+  const { planCardParts } = await import('../shared/feishu-client.mjs');
+  const n = note(form, form);
+  const oldValue = '原始描述'.repeat(100) + '尾部旧值';
+  const newValue = '更新描述'.repeat(100) + '尾部新值';
+  n.meta.i18nDiffs = [
+    { type: 'modified', key: 'panel.description', oldValue, newValue },
+    { type: 'added', key: 'panel.on', value: '开' },
+    ...Array.from({ length: 130 }, (_, i) => ({ type: 'added', key: 'panel.tip' + i, value: '第' + i + '项说明' + '示例内容'.repeat(10) })),
+  ];
+  n.meta.assetStats = { jsTextDiffs: [{ type: 'removed', text: '长说明末尾仍需展示 {amount} <at> **' }] };
+  const [card] = pageCards([n], now);
+  assert.ok(card.content.includes(oldValue) && card.content.includes(newValue));
+  const parts = planCardParts(card.title, card.content, card.template);
+  assert.ok(parts.length > 1);
+  const all = parts.map((part) => part.content).join('');
+  assert.match(all, /• 开/);
+  assert.match(all, /尾部旧值[\s\S]+尾部新值/);
+  assert.equal(all.match(/第\d+项说明/g).length, 130);
+  assert.match(all, /长说明末尾仍需展示 {amount} &lt;at&gt;/);
+  assert.doesNotMatch(all, /<at>|\*\*|详见差异/);
+});
+
+test('浏览器弹窗超过四个入口变化时全部显示', () => {
+  const run = (previous, pnl) => publicTransition(previous, { sections: { pnl } }, Date.now(), [], []);
+  const seed = [['概览', 'visible']];
+  const first = run(undefined, seed);
+  const next = run(first.state, [...seed, ...Array.from({ length: 9 }, (_, i) => ['公开选项' + i, 'visible'])]);
+  assert.equal(next.records.length, 1);
+  assert.equal(next.records[0].card.content.match(/公开选项\d/g).length, 9);
 });

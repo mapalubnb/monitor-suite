@@ -142,8 +142,7 @@ export function publicTransition(previous = {}, sample, at, signals = [], static
     const content = [
       '[查看' + (first.path ? '入口' : '公开个人主页') + '](' + url + ')',
       '📍 ' + areas[area],
-      ...lines.slice(0, 4),
-      lines.length > 4 ? '另有 ' + (lines.length - 4) + ' 项，见完整差异。' : '',
+      ...lines,
       signalLine(signals, first.name, at),
       verified ? '仅验证公开页面，无钱包交互，未提交操作。' : '',
       '🕒 ' + formatBeijingTime(at),

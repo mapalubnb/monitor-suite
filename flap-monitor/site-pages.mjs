@@ -585,7 +585,7 @@ export function createSitePages({ snapshot, delivery, write, now = Date.now, rea
                 js = count('.js');
               changes.push({
                 name: '前端资源',
-                location: '脚本与样式 · 页面表现待核对',
+                location: '脚本与样式 · 本轮未检测到页面文案变化',
                 action: '更新',
                 tier: 'P2',
                 from: '原资源',

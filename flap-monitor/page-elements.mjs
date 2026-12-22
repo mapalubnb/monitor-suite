@@ -6,7 +6,7 @@ const routes = {
   '/create': '无税代币创建',
 };
 const clean = (s) =>
-  String(s || '')
+  String(s ?? '')
     .replace(/\s+/g, ' ')
     .trim();
 const label = (el) => clean(el?.getAttribute('aria-label') || el?.textContent);
@@ -563,84 +563,62 @@ const escape = (s) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/([\\*_\[\]\x60])/g, '\\$1');
-function shorten(s, limit = 98) {
-  const chars = Array.from(clean(s));
-  return escape(chars.length > limit ? chars.slice(0, limit).join('') + '…' : s);
-}
 const link = (title, url) =>
   '[' + escape(title) + '](' + url.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')';
 
-// Static copy is evidence even for a single unfamiliar dictionary key.
-// Discard runtime-only messages, never require a product keyword.
+// A change to static validation or loading copy is useful even though a
+// runtime error or loading state should not itself produce a notification.
+function copyGroup(key, titles) {
+  const scope = key.split('.').slice(0, -1).join('.');
+  if (/^page\.coin\.vaultInfo\.proofModal(?:\.|$)/i.test(scope)) return '金库详情 › 提交证明弹窗';
+  if (/launcherMainnetAction/i.test(key)) return 'Launcher 主网操作';
+  if (/^components\.profile\.pnlShare/i.test(scope)) return '个人中心 · 盈亏分享';
+  if (/^components\.profile\.portfolio/i.test(scope)) return '个人中心 · 持仓';
+  if (/^page\.coin\.vaultInfo$/i.test(scope)) return '金库详情';
+  return titles.get(scope) || escape(scope.split('.').slice(-2).join(' › ')) || '功能文案';
+}
+
 function resourceSignals(meta, visible, signals) {
   const diffs = meta.i18nDiffs || [];
   const titles = new Map();
   for (const d of diffs) {
-    const val = clean(d.newValue || d.value);
+    const val = clean(d.newValue ?? d.value);
     if (/\.(title|heading|name)$/i.test(d.key) && val.length <= 18 && d.type !== 'removed')
-      titles.set(d.key.slice(0, d.key.lastIndexOf('.')), shorten(val, 18));
+      titles.set(d.key.slice(0, d.key.lastIndexOf('.')), escape(val));
   }
-  for (const d of diffs) {
-    const val = clean(d.newValue || d.value);
-    const scope = d.key.split('.').slice(0, -1).join('.');
-    const removed = d.type === 'removed';
-    const changed = d.type === 'modified';
-    if (
-      !val ||
-      (changed && val === clean(d.oldValue)) ||
-      /(?:^|\.)(errors?|loading|pending|toast|failures?|unknown|confirmed)(?:\.|$)|(?:failed|retry|copied|loading|countdown|rateLimited|notFound|retryIn)$/i.test(
-        d.key,
-      ) ||
-      /agent-bonding-curve|^(\{[^}]+\}|加载中|正在加载.*|重试|复制成功|暂无记录|暂无法.*|請稍後.*)$/i.test(
-        val,
-      ) ||
-      (!removed && visible.has(val)) ||
-      (!removed && /agentId/i.test(d.key) && [...visible].some((v) => /Agent ID/i.test(v))) ||
-      (!meaningful(val) && !changed && !/^\d+(\.\d+)?%?$/.test(val))
-    )
-      continue;
-    const group = /launcherMainnetAction/i.test(d.key)
-      ? 'Launcher 主网操作'
-      : /^components\.profile\.pnlShare/i.test(scope)
-        ? '个人中心 · 盈亏分享'
-        : /^components\.profile\.portfolio/i.test(scope)
-          ? '个人中心 · 持仓'
-          : titles.get(scope) || '功能文案';
-    const entry = changed
-      ? pairLines(d.oldValue, val)[0]
-      : removed
-        ? shorten(val, 58) + ' → 移除'
-        : '新增 ' + shorten(val, 66);
-    signals.set('lang:' + d.key + ':' + val, { group, entry, label: val });
-  }
+  const copy = (group, type, raw, old, key) => {
+    const val = clean(raw);
+    const changed = type === 'modified';
+    if ((!changed && !val) || (changed && val === clean(old)) || /agent-bonding-curve/i.test(val)) return;
+    if (type === 'added' && visible.has(val)) return;
+    const entry = changed ? pairText(old, val) : escape(val);
+    const signature = JSON.stringify([group, type, entry]);
+    const label = key && type !== 'removed' && !/error|fail|loading|toast|retry|pending|countdown/i.test(key)
+      ? val : undefined;
+    signals.set(signature, { group, type, entry, label });
+  };
+  for (const d of diffs)
+    copy(copyGroup(d.key, titles), d.type, d.newValue ?? d.value, d.oldValue, d.key);
+  // The extractor has already classified these strings as readable copy.
+  for (const d of meta.assetStats?.jsTextDiffs || [])
+    copy('脚本文案', d.type, d.text ?? d.newValue, d.oldValue);
   const add = (group, entry) => signals.set(group + ':' + entry, { group, entry });
-  for (const d of meta.assetStats?.jsTextDiffs || []) {
-    const text = clean(d.text);
-    if (
-      !meaningful(text) ||
-      visible.has(text) ||
-      /[{}<>;\\]|agent-bonding-curve/i.test(text) ||
-      (!/[\u4e00-\u9fff]/.test(text) && !/[a-z]+\s+[a-z]+/i.test(text))
-    )
-      continue;
-    add('脚本文案', d.type === 'removed' ? shorten(text, 64) + ' → 移除' : '新增 ' + shorten(text, 64));
-  }
   for (const change of meta.metadataSchemaDiffs || []) {
     if (!change.added.length && !change.removed.length) continue;
     const fields = [
       change.added.length && '新增 ' + change.added.join('、'),
       change.removed.length && '移除 ' + change.removed.join('、'),
     ].filter(Boolean);
-    add('元数据字段', shorten(fields.join('，')));
+    add('元数据字段', escape(fields.join('，')));
   }
   for (const v of meta.assetStats?.vaultDiffs || []) {
     if (['added', 'removed'].includes(v.type))
-      add('金库配置', (v.type === 'added' ? '新增 ' : '移除 ') + shorten(v.name));
+      add('金库配置', (v.type === 'added' ? '新增 ' : '移除 ') + escape(v.name));
     for (const d of v.fieldChanges || []) {
       if (configNames[d.key] && literal(d.oldVal) && literal(d.newVal))
         add(
           '金库配置',
-          shorten(v.name) +
+          escape(v.name) +
             ' ' +
             configNames[d.key] +
             ' ' +
@@ -662,37 +640,65 @@ function resourceSignals(meta, visible, signals) {
       escape(name) + ' ' + (added ? '未见' : escape(readable(d.oldVal))) + ' → ' + escape(readable(d.newVal)),
     );
   }
-  for (const diff of meta.assetStats?.codeIntentDiffs || [])
-    if (diff.label)
-      add('代码线索', shorten(diff.label) + ' · ' + (diff.type === 'removed' ? '移除' : '新增') + '相关代码');
-  for (const diff of meta.assetStats?.uiStyleDiffs || [])
-    if (diff.label)
-      add(
-        '界面样式',
-        shorten([diff.contextLabel, diff.label].filter(Boolean).join(' › ')) +
-          ' · ' +
-          (diff.type === 'removed' ? '移除' : '新增'),
-      );
+  for (const [group, diffs] of [
+    ['代码线索', meta.assetStats?.codeIntentDiffs],
+    ['界面样式', meta.assetStats?.uiStyleDiffs],
+  ]) {
+    for (const diff of diffs || []) {
+      if (!diff.label) continue;
+      const entry = escape([diff.contextLabel, diff.label].filter(Boolean).join(' › '));
+      const direction = diff.type === 'removed' ? '－' : '＋';
+      signals.set(group + direction + entry, { group, entry, direction });
+    }
+  }
   if (meta.nextDataChanged) add('页面配置', '页面初始化数据发生变更，详见差异');
   const paths = meta.assetStats?.substantiveAssetPaths || [];
   if (!signals.size && paths.length) {
     const names = [...new Set(paths.map((x) => x.split('/').pop()).filter(Boolean))];
     add(
       '前端资源',
-      shorten(names.slice(0, 2).join('、'), 75) + ' · 共 ' + names.length + ' 个文件，尚未定位具体控件',
+      escape(names.join('、')) + ' · 共 ' + names.length + ' 个文件，尚未定位具体控件',
     );
   }
 }
 
-// Keep the differing part in view even when a long notice has a shared prefix.
-function pairLines(from, to) {
-  const left = Array.from(clean(from)),
-    right = Array.from(clean(to));
-  let start = 0;
-  while (start < left.length && left[start] === right[start]) start++;
-  const offset = start > 52 ? start - 24 : 0;
-  const render = (s) => (offset ? '…' : '') + shorten(s.slice(offset).join(''), 90);
-  return [render(left) + ' → ' + render(right)];
+function pairText(from, to) {
+  const left = escape(from) || '（空）';
+  const right = escape(to) || '（空）';
+  return left + (left.length + right.length > 54 ? '\n→ ' : ' → ') + right;
+}
+
+function formatSignals(signals, labels) {
+  const groups = new Map(), technical = new Map();
+  let count = 0;
+  for (const { group, entry, label, type, direction } of signals.values()) {
+    if (!type) {
+      if (!technical.has(group)) technical.set(group, new Map());
+      const entries = technical.get(group);
+      entries.set(entry, direction && entries.has(entry) ? '±' : direction || '');
+      continue;
+    }
+    if (label) labels?.push(label);
+    if (!groups.has(group)) groups.set(group, { modified: [], added: [], removed: [] });
+    groups.get(group)[type].push(entry);
+    count++;
+  }
+  const parts = [];
+  for (const [group, buckets] of groups) {
+    const lines = ['📍 ' + group];
+    for (const [type, name] of [['modified', '◆ 修改'], ['added', '＋ 新增'], ['removed', '－ 移除']]) {
+      const entries = buckets[type];
+      if (!entries.length) continue;
+      lines.push(name + ' ' + entries.length + ' 条');
+      for (const entry of entries) lines.push('• ' + entry);
+    }
+    parts.push(lines.join('\n'));
+  }
+  for (const [name, entries] of technical) {
+    const details = [...entries].map(([text, marker]) => (marker === '±' ? '变动 ' : marker) + text);
+    parts.push(name + ' · ' + details.join('、'));
+  }
+  return { parts, count, subject: groups.keys().next().value || technical.keys().next().value };
 }
 
 function makeCard(title, content, template, sources) {
@@ -716,7 +722,7 @@ function makeCard(title, content, template, sources) {
   };
 }
 
-// Only compact page evidence travels through this path. Health, factory catalogue
+// The Feishu transport paginates complete copy. Health, factory catalogue
 // and the durable outbox keep their existing independent delivery semantics.
 export function pageCards(notifications, time, history, labels) {
   const result = [],
@@ -725,13 +731,11 @@ export function pageCards(notifications, time, history, labels) {
     signals = new Map();
   const sources = [];
   for (const n of notifications) {
-    for (const x of n.snapshotUpdate?.features?.pageView?.items || []) {
-      visible.add(clean(x.title));
-      if (x.text) visible.add(clean(x.text));
-    }
     for (const x of n.meta.elements) {
-      visible.add(clean(x.name));
-      visible.add(clean(x.to));
+      if (x.action !== '移除') {
+        visible.add(clean(x.name));
+        visible.add(clean(x.to));
+      }
       const key = JSON.stringify([x.location, x.from, x.to, x.href]);
       if (!shared.has(key)) shared.set(key, { item: x, pages: new Map() });
       shared.get(key).pages.set(n.url, n);
@@ -751,18 +755,13 @@ export function pageCards(notifications, time, history, labels) {
       (({ P0: 300, P1: 200, P2: 100, signal: 0 })[x.tier] || 0) +
       (x.action === '新增' ? 2 : 0) +
       (x.href ? 1 : 0);
-    let visibleLength = 0;
     for (const item of unique.sort((a, b) => weight(b) - weight(a))) {
       const before = item.action === '新增' && item.href ? '无此入口' : item.from;
       const after = before === '无此入口' ? '新增入口' : item.to;
       const icon = item.action === '新增' ? '＋' : item.action === '移除' ? '－' : '◆';
-      const pair = pairLines(before, after)[0];
-      const lines = [
-        icon + ' ' + shorten(item.location, 82),
-        pair.length > 54 ? pair.replace(' → ', '\n→ ') : pair,
-      ];
+      const lines = [icon + ' ' + escape(item.location), pairText(before, after)];
       if (item.stage) lines.push(item.stage);
-      if (before === '无此入口' && item.to !== '入口') lines.push(shorten(item.to));
+      if (before === '无此入口' && item.to !== '入口') lines.push(escape(item.to));
       if (
         item.href &&
         item.href !== url &&
@@ -770,16 +769,10 @@ export function pageCards(notifications, time, history, labels) {
         ['flap.sh', 'flap.cool'].includes(new URL(item.href).hostname)
       )
         lines.push(link('直达 ' + clean(item.name).slice(0, 32), item.href));
-      const text = lines.join('\n');
-      const size = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').length;
-      if (parts.length && (visibleLength + size > 225 || parts.length >= 4)) break;
-      parts.push(text);
-      visibleLength += size;
+      parts.push(lines.join('\n'));
     }
     if (parts.length) {
       const first = unique[0];
-      const hidden = unique.length - parts.length;
-      if (hidden) parts.push('另有 ' + hidden + ' 项变更，见完整差异文件。');
       const text = parts.join('\n\n');
       const subject =
         first.name.length > 25
@@ -820,7 +813,7 @@ export function pageCards(notifications, time, history, labels) {
     for (const [key, signal] of local) {
       // Only suppress a matching release already reported by a DIFFERENT
       // route. Same-route reversals and new destination values stay visible.
-      const signature = JSON.stringify([key, signal.entry]);
+      const signature = signal.type ? key : JSON.stringify([key, signal.entry]);
       const last = history?.get(signature);
       if (last && !last.urls.includes(n.url)) continue;
       signals.set(signature, signal);
@@ -832,44 +825,15 @@ export function pageCards(notifications, time, history, labels) {
     if (history)
       for (const signature of signals.keys())
         history.set(signature, { at: Date.now(), urls: sources.map((n) => n.url) });
-    const groups = new Map();
-    for (const { group, entry, label } of signals.values()) {
-      if (labels && !entry.endsWith('→ 移除') && (label || group === '功能文案')) labels.push(label || entry);
-      if (!groups.has(group)) groups.set(group, new Set());
-      groups.get(group).add(entry);
-    }
-    const lines = [...groups]
-      .sort(([a], [b]) => Number(b === 'Launcher 主网操作') - Number(a === 'Launcher 主网操作'))
-      .map(([group, entries]) => {
-        const values = [...entries];
-        const copy = values.every((v) => v.startsWith('新增 '))
-          ? '新增 ' + values.map((v) => v.slice(3)).join('、')
-          : values.join('、');
-        return group + ' · ' + copy;
-      });
-    const order = (s) =>
-      /代码参数|主网操作|元数据|合约|权限|费率|金库|开放|创建/.test(s)
-        ? 0
-        : /界面样式|代码线索/.test(s)
-          ? 2
-          : 1;
-    lines.sort((a, b) => order(a) - order(b));
+    const { parts, count, subject } = formatSignals(signals, labels);
     const body = [
-      '🧩 资源线索  ·  ' + signals.size + ' 项  ·  未确认页面开放',
-      lines.join('\n').length > 215
-        ? Array.from(lines.join('\n')).slice(0, 200).join('') + '…（详见差异文件）'
-        : lines.join('\n'),
-      '📍 来源 ' + pageLinks(sources) + '\n🕒 ' + time,
+      (count ? '📝 文案变更 ' + count + ' 条' : '🧩 资源线索') + '  ·  未确认页面开放',
+      ...parts,
+      '🔗 资源来源 ' + pageLinks(sources) + '\n🕒 ' + time,
     ];
     result.push(
       makeCard(
-        'Flap｜提前信号 · ' +
-          (groups.has('Launcher 主网操作')
-            ? 'Launcher 主网操作'
-            : lines[0]
-                .split(' · ')
-                .slice(0, lines[0].startsWith('个人中心') ? 2 : 1)
-                .join(' · ')),
+        'Flap｜提前信号 · ' + clean(subject).replace(/[\\*<>]/g, '').slice(0, 60),
         body.join('\n\n'),
         'purple',
         sources,
