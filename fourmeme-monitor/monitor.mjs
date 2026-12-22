@@ -2218,7 +2218,7 @@ function discoverFrontendUrlsFromPages(pages, knownUrls = []) {
   return discovered;
 }
 
-function extractTextContent(html) {
+function extractTextContent(html, ranking = false) {
   const raw = String(html || "");
   const fallback = () => stripHtmlTagsPreservingQuotedGt(raw
     .replace(/<!--[\s\S]*?-->/g, " ")
@@ -2232,6 +2232,14 @@ function extractTextContent(html) {
     const { document } = parseHTML(raw);
     for (const node of document.querySelectorAll("script,style,noscript,template,svg,canvas")) {
       node.remove();
+    }
+    if (ranking) {
+      // Next streams both mobile and desktop ranking panels outside <main>.
+      // Drop only market rows with a token overlay; retain controls and copy.
+      for (const a of document.querySelectorAll('a[href*="/token/"]')) {
+        if (/\/token\/0x[a-f\d]{40}(?:[/?#]|$)/i.test(a.getAttribute('href'))
+          && a.matches('.absolute.inset-0') && a.parentElement?.matches('.group.relative')) a.parentElement.remove();
+      }
     }
     const root = document.body || document.documentElement || document;
     const texts = [];
@@ -4722,7 +4730,9 @@ function extractPageFeatures(html, url) {
   features.assetHash = md5(features.assetFiles.join("\n"));
 
   // 页面文案
-  features.textContent = extractTextContent(html);
+  const ranking = /\/ranking\/?$/.test(new URL(url).pathname);
+  if (ranking) features.rankingTextVersion = 1;
+  features.textContent = extractTextContent(html, ranking);
   features.contentHash = md5(features.textContent);
 
   return features;
@@ -9466,7 +9476,8 @@ async function runFrontendCheck() {
 
     // ── 3. 页面文案 diff（独立，不依赖资源下载）──
     let textDiff = null;
-    if (newData.contentQuality !== "shell" && oldData.contentHash && newData.contentHash && oldData.contentHash !== newData.contentHash) {
+    const adoptingRankingText = newData.rankingTextVersion === 1 && !oldData.rankingTextVersion;
+    if (!adoptingRankingText && newData.contentQuality !== "shell" && oldData.contentHash && newData.contentHash && oldData.contentHash !== newData.contentHash) {
       textDiff = diffTextContent(oldData.textContent, newData.textContent);
       if (textDiff) {
         if (textDiff.reordered) {

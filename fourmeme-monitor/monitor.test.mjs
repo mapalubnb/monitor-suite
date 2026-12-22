@@ -2666,3 +2666,14 @@ test('活动开始从匿名页面到飞书卡片，首次发送失败后跨重�
   assert.match(body, /competition\/SKYAI/);
   assert.doesNotMatch(body, /查看详情|\*\*/);
 });
+
+test('排行榜流式双布局排除行情，保留同页新入口及规则文案', () => {
+  const sample = (price, title) => '<html><body><main></main><div hidden><button>' + title + '</button><p>Fee 3%</p>' +
+    ('<div class="group relative"><a class="absolute inset-0" href="/en/token/0x' + 'a'.repeat(40) + '"></a><span>SKYAI $' + price + '</span></div>').repeat(80) + '</div></body></html>';
+  const url = 'https://four.meme/en/ranking';
+  const a = __testables.extractPageFeatures(sample(55, 'Rank'), url);
+  assert.equal(a.textContent, 'Rank Fee 3%');
+  assert.equal(a.contentHash, __testables.extractPageFeatures(sample(77, 'Rank'), url).contentHash);
+  assert.notEqual(a.contentHash, __testables.extractPageFeatures(sample(77, 'New Ranking'), url).contentHash);
+  assert.match(__testables.extractPageFeatures(sample(77, 'Rank'), 'https://four.meme/en/contract').textContent, /SKYAI/);
+});

@@ -1,5 +1,9 @@
 # Four.meme 监控交接
 
+## 2026/12/22 发布记录（Four.meme 1.5.69，排行榜静态行情修正）
+
+1.5.68 上线发现排行榜 SSR 在 main 外流式追加双布局共 80 行行情，市值波动产生冗余卡片。修改 monitor.mjs 和测试，按代币覆盖链接及行结构排除行情，保留标题、功能、规则、翻译和资源变化。只为旧榜单正文重建一次比较基线。更新两级版本和说明。无需改配置，仅重启 Four.meme。核验见后续记录。
+
 ## 2026/12/22 发布记录（Four.meme 1.5.68，发布准备）
 
 - 修改 monitor.mjs、frontend-render.mjs、frontend-render-policy.mjs、frontend-render-worker.mjs、frontend-render-scheduler.mjs 和对应三份测试，同步两级 package.json、README.md、docs/PROJECT_STATE.md 和本交接。Suite 1.16.10。基于 2fa68e2，保留原有 AGENTS.md 改动。
