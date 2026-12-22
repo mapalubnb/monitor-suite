@@ -1031,7 +1031,7 @@ test('回执包含多币种时只过滤匹配历史付款的日志，正常转�
 });
 
 test('仅有两个发送方时须同时匹配历史和缓存的仿冒标签，单笔及仅名称相似不拦截', () => {
-  for (const symbol of ['U5ᎠᏣ', 'U\u200bЅ\u200dᎠС', 'Ｕ５ＤＴ', 'USDT']) {
+  for (const symbol of ['U5ᎠᏣ', 'U\u200bЅ\u200dᎠС', 'Ｕ５ＤＴ', 'USDT', 'U S DΤ']) {
     const { state, batch, original } = copiedPayment(2);
     const classify = () => classifyTransferNoise(batch, null, [poisonWallet], state);
     assert.equal(classify().size, 0);
@@ -1043,6 +1043,74 @@ test('仅有两个发送方时须同时匹配历史和缓存的仿冒标签，�
   const { state, batch } = copiedPayment(1);
   state.tokens[freshToken] = { symbol: 'U5DT' };
   assert.equal(decodeEarlyReceipt(batch, state)[0].kind, 'transfer');
+});
+
+const dec22Token = '0xf3c8c1cf25f5dc5de7132c478e46b3f0d15fe1b3';
+const dec22Recipient = '0x816aebcd7bd0114adb17e4cb89e45117d11d159c';
+const dec17Recipient = '0x816acbe04f6d8f06bda32f4613737df08cda159c';
+// Reproduce the watched log, with synthetic unrelated payers/recipients.
+function delayedBatch(count = 300, token = freshToken) {
+  const { state, original } = copiedPayment(3, dec17Recipient);
+  const payment = state.events[original.id];
+  payment.blockNumber = 139875032;
+  payment.amount = '99990000000000000000000';
+  payment.token = '0x55d398326f99059ff775485246999027b3197955';
+  payment.transactionHash = '0x25a6e73d06b9a41323e12fbc47770736f97261d9a9ee2d820e539d8bf6b28963';
+  const batch = poisonSample(token, count);
+  batch.blockNumber = 140835165;
+  batch.transactionHash = '0x39e627ebe0985820d74519801e279b22247ed8423e63126886c343ba85c64722';
+  batch.from = '0x396470dcd09eaf4bb0eb78ea5c73b30207e91ebb';
+  batch.logs.forEach((log, i) => {
+    log.topics[2] = topic(i ? i + 10_000 : dec22Recipient);
+    Object.assign(log, { blockHash: batch.blockHash, blockNumber: batch.blockNumber,
+      transactionHash: batch.transactionHash, logIndex: 887 + i });
+  });
+  batch.logs[0].data = topic(BigInt(payment.amount));
+  return { state, batch, payment };
+}
+
+test('12 月 22 日仿冒合约与更换地址的同批次均静默，重播不增加候选', () => {
+  for (const token of [dec22Token, freshToken]) {
+    const { state, batch, payment } = delayedBatch(300, token);
+    if (token === dec22Token) delete state.events[payment.id];
+    assert.deepEqual(decodeEarlyReceipt(batch, state), []);
+    const audit = Object.values(state.events).find(e => e.kind === 'transferNoise');
+    assert.equal(audit.logIndex, 887);
+    assert.equal(audit.reason, token === dec22Token ? 'confirmed-poison-token' : 'external-batch-copied-payment');
+    if (token === freshToken) assert.equal(audit.referenceTransactionHash, payment.transactionHash);
+    assert.equal(state.pendingChanges.length, 0);
+    assert.equal(state.candidates[dec22Recipient], undefined);
+    assert.equal(state.tokens[token], undefined);
+    const restored = structuredClone(state);
+    delete restored.events[payment.id];
+    assert.deepEqual(decodeEarlyReceipt(batch, restored), []);
+    assert.equal(restored.notificationStats.transferNoiseByReason[audit.reason], 1);
+  }
+});
+
+test('远期付款只对同币种多对多批次有效，真实收款人、不同金额及无凭据均保留', () => {
+  for (const change of [
+    (r) => r.logs.pop(),
+    (r) => { r.logs[1].topics[1] = r.logs[2].topics[1]; },
+    (r) => { r.logs[1].topics[2] = r.logs[2].topics[2]; },
+    (r) => { r.logs[1].data = topic(0); },
+    (r) => { r.logs[1].address = baseUsdc; },
+    (r) => { r.logs[0].topics[2] = topic(dec17Recipient); },
+    (r) => { r.logs[0].data = topic(9999); },
+    (r) => { r.from = poisonWallet; },
+    (r, s, e) => { delete s.events[e.id]; },
+    (r, s, e) => { e.revertedAt = 'reorg'; },
+    (r, s, e) => { s.events.real = { ...e, amount: '1', to: dec22Recipient }; },
+    (r, s) => { s.tokens[freshToken] = { effectiveEnabled: true }; },
+  ]) {
+    const { state, batch, payment } = delayedBatch(20);
+    change(batch, state, payment);
+    assert.equal(classifyTransferNoise(batch, null, [poisonWallet], state).size, 0, String(change));
+  }
+  const { state, batch } = delayedBatch(20);
+  assert.equal(classifyTransferNoise(batch, null, [poisonWallet], state).size, 1);
+  rewindEarlySignals(state, 139875032);
+  assert.equal(classifyTransferNoise(batch, null, [poisonWallet], state).size, 0);
 });
 
 test('相同收款人、真实曾用地址、金额不同、过期或非可信记录均不作投毒依据', () => {

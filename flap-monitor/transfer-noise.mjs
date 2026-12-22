@@ -17,6 +17,10 @@ export const POISON_TRANSFER_TOKENS = new Set([
   '0x0d41911327ba84ddd6fa6e3418e07b6a4eb15068',
   '0xf04fb7dddb0b5a57d41adfd8985737418870ea53',
   '0x3e16b946a4f22593223e95f308de0c9dd0a9f606',
+  // 2026/12/22: six external batches copied the USDT payment at block 139875032.
+  '0xf3c8c1cf25f5dc5de7132c478e46b3f0d15fe1b3',
+  '0x74ef3330fd80eb9145f4fa40e7fa9fd014a35877',
+  '0x80d6735227b3ccb0fc42464bcfca07494d6c3b31',
 ]);
 const address = topic => /^0x0{24}[a-f0-9]{40}$/.test(lower(topic)) ? '0x' + lower(topic).slice(-40) : '';
 const erc20 = l => lower(l.topics?.[0]) === TOPICS.Transfer && l.topics.length === 3
@@ -26,9 +30,10 @@ export const isTransferNoise = e => e.kind === 'transferNoise'
 
 const lookalike = (a, b) => a !== b && a.slice(2, 5) === b.slice(2, 5) && a.slice(-4) === b.slice(-4);
 const HISTORY_BLOCKS = 200_000;
+const MIN_DISTINCT_PARTIES = 20;
 function stablecoinLabel(symbol) {
   if (typeof symbol !== 'string' || symbol.length > 64) return false;
-  const label = symbol.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toUpperCase()
+  const label = symbol.normalize('NFKC').replace(/[\p{Default_Ignorable_Code_Point}\s]/gu, '').toUpperCase()
     .replace(/[5Ѕ]/g, 'S').replace(/Ꭰ/g, 'D').replace(/[ᏣС]/g, 'C').replace(/[ТΤ]/g, 'T');
   return /^USD[CT]$/.test(label);
 }
@@ -37,24 +42,31 @@ function stablecoinLabel(symbol) {
 // Use canonical base-token logs as evidence, never a prior unknown token's claim.
 function matchPriorPayments(state, block, candidates, reasons, references) {
   if (!candidates.size || !Number.isSafeInteger(block)) return;
+  const paid = new Set();
   for (const event of Object.values(state.events || {})) {
     if (event.kind !== 'transfer' || event.source !== 'chain' || event.chainId !== 56
       || !/^0x[a-f0-9]{64}$/.test(event.transactionHash) || !BASE_ASSETS.has(event.token)
       || event.revertedAt || event.passiveIncoming || event.observationOnly || !valid(event.token)
       || !Number.isSafeInteger(event.blockNumber) || event.blockNumber >= block
-      || block - event.blockNumber > HISTORY_BLOCKS || !valid(event.to)) continue;
+      || !valid(event.to)) continue;
+    paid.add(event.from + ':' + event.to);
     const matches = candidates.get(event.from + ':' + event.amount);
     if (!matches) continue;
-    for (const log of matches) {
-      const recipient = address(log.topics[2]);
-      if (recipient === event.to) {
-        // A real previous recipient is not an impostor merely because another one looks similar.
-        reasons.delete(log);
-        references.delete(log);
-        matches.delete(log);
-      } else if (lookalike(recipient, event.to)) {
+    for (const { log, recipient, dispersed } of matches) {
+      if (!dispersed && block - event.blockNumber > HISTORY_BLOCKS) continue;
+      if (lookalike(recipient, event.to)) {
         reasons.set(log, 'external-batch-copied-payment');
         references.set(log, event.transactionHash);
+      }
+    }
+  }
+  // An exact historical counterparty wins even if another payment has a
+  // matching amount and suffix. Do not depend on insertion order or amount.
+  for (const matches of candidates.values()) {
+    for (const { log, sender, recipient } of matches) {
+      if (paid.has(sender + ':' + recipient)) {
+        reasons.delete(log);
+        references.delete(log);
       }
     }
   }
@@ -80,12 +92,18 @@ export function classifyTransferNoise(receipt, transaction, knownAddresses, stat
     if (!external || logs.length < 2 || !valid(token) || BASE_ASSETS.has(token)
       || known.has(token) || protectedTargets.has(token) || state.tokens?.[token]?.effectiveEnabled === true) continue;
     const sender = address(l.topics[1]), recipient = address(l.topics[2]);
-    if (!batches.has(token)) batches.set(token, { senders: new Set(), debits: [], count: 0 });
+    if (!batches.has(token)) batches.set(token, {
+      senders: new Set(), payers: new Set(), recipients: new Set(), debits: [], count: 0,
+    });
     const batch = batches.get(token);
     batch.count++;
-    if (valid(sender)) batch.senders.add(sender);
-    if (known.has(sender) && valid(recipient) && !known.has(recipient) && !protectedTargets.has(recipient)
-      && !BASE_ASSETS.has(recipient) && BigInt(l.data) > 0n) batch.debits.push(l);
+    if (!valid(sender)) continue;
+    batch.senders.add(sender);
+    if (!valid(recipient) || sender === recipient || BigInt(l.data) === 0n) continue;
+    batch.payers.add(sender);
+    batch.recipients.add(recipient);
+    if (known.has(sender) && !known.has(recipient) && !protectedTargets.has(recipient)
+      && !BASE_ASSETS.has(recipient)) batch.debits.push(l);
   }
 
   // Protocol or wallet execution evidence takes priority over heuristics.
@@ -94,6 +112,9 @@ export function classifyTransferNoise(receipt, transaction, knownAddresses, stat
   for (const [token, batch] of batches) {
     if (!batch.debits.length || batch.senders.size < 2 || otherEffects.has(token)) continue;
     const large = batch.count === logs.length && batch.senders.size >= 100;
+    // A many-to-many batch may copy a payment long after the short window.
+    // Use only canonical payments still present in the existing local ledger.
+    const dispersed = batch.payers.size >= MIN_DISTINCT_PARTIES && batch.recipients.size >= MIN_DISTINCT_PARTIES;
     // Do not infer poisoning from metadata alone. Even a near-copy label needs
     // multiple senders and a matching prior payment. No live metadata request.
     if (!large && batch.senders.size < 3 && !stablecoinLabel(state.tokens?.[token]?.symbol)) continue;
@@ -101,11 +122,10 @@ export function classifyTransferNoise(receipt, transaction, knownAddresses, stat
       const sender = address(l.topics[1]), recipient = address(l.topics[2]);
       if (large && [...known].some(a => a !== sender && lookalike(recipient, a))) {
         reasons.set(l, 'external-batch-lookalike-recipient');
-        continue;
       }
       const key = sender + ':' + BigInt(l.data);
-      if (!candidates.has(key)) candidates.set(key, new Set());
-      candidates.get(key).add(l);
+      if (!candidates.has(key)) candidates.set(key, []);
+      candidates.get(key).push({ log: l, sender, recipient, dispersed });
     }
   }
   matchPriorPayments(state, Number(receipt.blockNumber), candidates, reasons, references);
