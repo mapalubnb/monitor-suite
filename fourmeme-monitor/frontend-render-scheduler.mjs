@@ -73,7 +73,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   const verified = new Map();
   const totals = { merged: 0, verifiedRepeats: 0, completed: 0, failures: 0 };
   function remember(url, item, dom) {
-    if (!item.routeHash || !item.staticHash || dom.signalCandidates?.length || dom.needsConfirmation
+    if (!item.routeHash || !item.staticHash || Object.values(dom.components?.states || {}).includes('UNKNOWN') || dom.signalCandidates?.length || dom.needsConfirmation
         || dom.filterUnverified?.length || dom.templatesPending || dom.lastError) return verified.delete(url);
     const key = [item.routeHash, item.fingerprint, dom.hash].join(':');
     const cache = verified.get(url);

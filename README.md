@@ -8,7 +8,7 @@ fm-status、fl-status 展示本地等待与暂拒、进程 CPU、调度及耗时
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.16.18、Four.meme 1.5.75、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.16.19、Four.meme 1.5.76、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -16,6 +16,10 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以�
 ## 监控功能
 
 ### Four.meme
+
+1.5.76 对全部公开渲染目标按组件检查。正常页面沿用至少 1.5 秒的稳定窗口。普通页面在组件缺失、加载或信号不稳定时按需等待，从首次有效页面样本起预算 9 秒，DOM 事件可提前唤醒。创建页开放模式另有 8.5 秒交互预算，Advanced 继续按栏目检查并优先补查遗漏面板。保留每页硬超时和原巡检频率。
+
+运行指标 `frontend.rendered.pages[url].components` 区分 PRESENT（已出现）、ABSENT（核验后缺失）、UNKNOWN（未就绪）。未就绪区域沿用基线，不累计移除次数。部分列表尚有标题未加载时仍采集已稳定的具名项目。明确空列表和完整页面上的真实删除仍需经过原有多次确认。firstSeen、waitMs、elapsedMs 记录本轮观察到的耗时，unresolvedRounds 记录连续未核验轮数。持续不完整或站点结构失效仍需复查。
 
 1.5.75 首页 Search、搜尋、搜索控件的增删只更新基线，不进入页面可见功能变更卡。其他页面、同卡其他功能及搜索相关新入口仍按原规则推送。
 

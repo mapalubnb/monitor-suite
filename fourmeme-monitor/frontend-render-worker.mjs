@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core';
 import { existsSync, readFileSync } from 'node:fs';
 import { setPriority } from 'node:os';
-import { stableCapture } from './frontend-render-policy.mjs';
+import { captureComponents, componentOf, waitForComponent } from './frontend-components.mjs';
 import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS, publicDetail } from './frontend-render.mjs';
 
 let server, browser, context, page, busy = false;
@@ -71,7 +71,7 @@ async function openPage() {
   return target;
 }
 
-async function readInteractiveDetails(page, data, url, deadline, timing) {
+async function readInteractiveDetails(page, data, url, deadline, timing, baseline) {
   const timeLeft = () => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('公开控件核验超过页面时限');
@@ -81,16 +81,41 @@ async function readInteractiveDetails(page, data, url, deadline, timing) {
     const tab = page.locator('main').getByRole('tab', { name: CREATE_OPEN_MODE });
     await tab.dispatchEvent('click', {}, timeLeft());
     await tab.and(page.locator('[aria-selected="true"]')).waitFor(timeLeft());
-    // The shared form mounts before the asynchronous preset catalogue.
-    // Give it a bounded wait, without suppressing changes to the form on failure.
-    await page.locator('main button [title]').first().waitFor({ state: 'attached',
-      timeout: Math.min(2200, timeLeft().timeout) }).catch(() => {});
-    const openMode = await page.evaluate(collectRenderedDom, { layer: 'open-form' });
-    if (!CREATE_OPEN_MODE.test(openMode.selectedTab) || openMode.detailFields.length < 3 || !openMode.headings.length) {
-      throw Error('创建页开放模式尚未完整渲染');
+    // A ready tab does not prove that its form and template picker arrived.
+    // Reuse the open tab; do not dispatch another click on a late catalogue.
+    const check = data.componentCheck;
+    const prior = baseline.filter(s => ['openForm', 'presets'].includes(componentOf(s, 'create')));
+    const started = Date.now();
+    let openMode, usable, missing;
+    for (;;) {
+      openMode = await page.evaluate(collectRenderedDom, { layer: 'open-form' });
+      usable = CREATE_OPEN_MODE.test(openMode.selectedTab) && openMode.detailFields.length >= 3 && openMode.headings.length;
+      if (usable) {
+        data.openMode = openMode;
+        const observed = new Set(normalizeRenderedDom(data, url).signals);
+        missing = prior.filter(s => !observed.has(s));
+        if (openMode.templates?.length && !missing.length && !openMode.componentHints.loading) break;
+      }
+      const beforeWait = Date.now();
+      const ms = Math.min(550, deadline - beforeWait);
+      if (ms <= 0) break;
+      await page.evaluate(waitForComponent, { ms });
+      const remaining = Math.min(200, ms) - (Date.now() - beforeWait);
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
     }
-    const { selectedTab, headings, tabs, labels, buttons, detailFields, switches } = openMode;
-    data.openMode = { selectedTab, headings, tabs, labels, buttons, detailFields, switches, templates: openMode.templates };
+    check.waitMs += Date.now() - started;
+    if (!usable) {
+      delete data.openMode;
+      check.states.openForm = check.states.presets = 'UNKNOWN';
+    } else {
+      check.states.openForm = openMode.componentHints.loading && missing.some(s => componentOf(s, 'create') === 'openForm') ? 'UNKNOWN' : 'PRESENT';
+      check.states.presets = openMode.componentHints.loading ? 'UNKNOWN'
+        : openMode.templates?.length ? 'PRESENT' : openMode.componentHints.empty ? 'ABSENT' : 'UNKNOWN';
+      check.firstSeen.openForm = check.elapsedMs + Date.now() - started;
+      if (openMode.templates?.length) check.firstSeen.presets = check.firstSeen.openForm;
+      const { selectedTab, headings, tabs, labels, buttons, detailFields, switches, templates } = openMode;
+      data.openMode = { selectedTab, headings, tabs, labels, buttons, detailFields, switches, templates };
+    }
   }
   if (/\/advanced$/.test(url)) {
     if (!data.filterDurations) throw Error('Advanced 筛选尚未核验');
@@ -103,13 +128,26 @@ async function readInteractiveDetails(page, data, url, deadline, timing) {
     delete data.filterDurations;
     const unverified = column => !column.filter && column.controls.some(name => ADVANCED_FILTER.test(name));
     firstFilter.set(url, Math.max(0, data.columns.findIndex(unverified)));
-    data.filterUnverified = data.columns.filter(unverified)
-      .map(column => column.label);
+    data.filterUnverified = data.columns.filter(unverified).map(column => column.label);
+    const observed = normalizeRenderedDom(data, url).signals;
+    const states = {}, firstSeen = {};
+    for (const signal of baseline) states[componentOf(signal, 'advanced')] = 'ABSENT';
+    for (const signal of observed) {
+      const id = componentOf(signal, 'advanced');
+      states[id] = 'PRESENT';
+      firstSeen[id] = timing.structure + (id.startsWith('filter:') ? elapsed : 0);
+    }
+    if (data.componentHints.loading) {
+      for (const signal of baseline) if (!observed.includes(signal)) states[componentOf(signal, 'advanced')] = 'UNKNOWN';
+    }
+    for (const label of data.filterUnverified) states['filter:' + label] = 'UNKNOWN';
+    for (const id of data.componentHints.unknown) states[id] = 'UNKNOWN';
+    data.componentCheck = { states, firstSeen, waitMs: elapsed, elapsedMs: timing.structure + elapsed };
   }
   data.captureVersion = 2;
 }
 
-async function scan(urls, id) {
+async function scan(urls, id, baselines) {
   if (urls.some(url => !RENDER_URLS.includes(url) && !PUBLIC_RENDER_URLS.includes(url) && !publicDetail.test(url))) throw Error('拒绝非公开监控目标');
   await launch();
   // Reuse only this worker's anonymous context and normal HTTP cache. Routing
@@ -118,6 +156,7 @@ async function scan(urls, id) {
   const results = [], queue = [...urls];
   while (queue.length) {
     const url = queue.shift();
+    const baseline = baselines?.[url] || [];
     const timing = { idle: health };
     let previous, last = Date.now();
     const stage = phase => {
@@ -146,15 +185,35 @@ async function scan(urls, id) {
           await new Promise(resolve => setTimeout(resolve, 200));
         }
       } else {
-        // Token tabs hydrate before the trade panel and bubble chart.
-        data = await stableCapture(() => page.evaluate(collectRenderedDom), sample => normalizeRenderedDom(sample, url),
-          { settleMs: url.includes('/token/') ? 7000 : 3000 });
+        data = await captureComponents(() => page.evaluate(collectRenderedDom),
+          sample => normalizeRenderedDom(sample, url), baseline,
+          { wait: options => page.evaluate(waitForComponent, options) });
       }
       data.stableCapture = true;
       stage('details');
-      await readInteractiveDetails(page, data, url, Date.now() + 5000, timing);
+      try {
+        await readInteractiveDetails(page, data, url, Date.now() + 8500, timing, baseline);
+      } catch (error) {
+        if (!url.endsWith('/create-token') || page.isClosed() || page.url() !== data.url) throw error;
+        // An inaccessible secondary tab cannot erase the verified primary form.
+        delete data.openMode;
+        data.componentCheck.states.openForm = data.componentCheck.states.presets = 'UNKNOWN';
+        data.componentCheck.openFormError = true;
+        data.captureVersion = 2;
+      }
       stage('complete');
       if (timing.filterElapsed) timing.details += timing.filterElapsed;
+      const quality = data.componentCheck;
+      if (quality) {
+        if (data.tabs?.some(name => CREATE_OPEN_MODE.test(name)) === false && url.endsWith('/create-token')) {
+          const state = quality.states.tabs === 'UNKNOWN' || data.componentHints.loading ? 'UNKNOWN' : 'ABSENT';
+          quality.states.openForm = quality.states.presets = state;
+        }
+        quality.elapsedMs = timing.structure + timing.details;
+        const values = Object.values(quality.states);
+        quality.checked = values.length - values.filter(s => s === 'UNKNOWN').length;
+        quality.total = values.length;
+      }
       results.push({ url, data, timing, observedAt: Date.now() });
     } catch (error) {
       timing[previous] = Date.now() - last;
@@ -174,10 +233,10 @@ async function scan(urls, id) {
   return results;
 }
 
-process.on('message', async ({ id, urls }) => {
+process.on('message', async ({ id, urls, baselines }) => {
   if (busy) { process.send?.({ id, error: '渲染工作器忙碌' }); return; }
   busy = true;
-  try { process.send?.({ id, results: await scan(urls, id) }); }
+  try { process.send?.({ id, results: await scan(urls, id, baselines) }); }
   catch (error) { process.send?.({ id, error: error.message.split('\n')[0].slice(0, 300) }); }
   finally { busy = false; }
 });

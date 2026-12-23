@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { fork, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { cardStatus, cardTime } from './card-style.mjs';
+import { reconcileComponents } from './frontend-components.mjs';
 import { confirmSignals, isUtility, knownHomeControl } from './frontend-render-policy.mjs';
 
 export const RENDER_URLS = ['zh-TW', 'en'].flatMap(locale =>
@@ -183,6 +184,34 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
   const ranking = /\/ranking\/?$/.test(path);
   const token = /\/token\/0x[a-f\d]{40}\/?$/i.test(path);
   const details = /\/contract\/\d+\/?$/.test(path);
+  // Explicit readiness evidence only. Animated market rows can persist for
+  // the entire visit and are not evidence of a loading application shell.
+  const expected = home ? ['search', 'categories', 'filters', 'layout', 'navigation'] : stock ? ['panel', 'buttons']
+    : token ? ['trade', 'actions'] : ranking ? ['actions'] : details ? ['actions', 'description']
+    : /\/create-token\/?$/.test(path) ? ['tabs', 'inputs', 'form']
+    : /\/contract\/create\/?$/.test(path) ? ['headings', 'form', 'buttons']
+    : /\/contract\/?$/.test(path) ? ['catalogue', 'tabs']
+    : /\/campaign\/?$/.test(path) ? ['events', 'tabs']
+    : /\/agentic\/?$/.test(path) ? ['headings', 'description']
+    : /\/announcement\/?$/.test(path) ? ['articles']
+    : /\/bridge\/?$/.test(path) ? ['embed'] : [];
+  const componentHints = {
+    expected, unknown: [],
+    empty: (layer === 'open-form' || /\/(?:contract|campaign|announcement)\/?$/.test(path))
+      && read('[role="status"],[data-empty],p,div[class*="empty" i]').some(el =>
+      /^(?:no (?:data|results?|records?|templates?|campaigns?|announcements?|events?|contracts?)(?: (?:available|found|yet))?|暫無(?:數據|資料|活動|公告|模板)|暂无(?:数据|活动|公告|模板))[.!。]?$/i.test(text(el))),
+    loading: document.readyState === 'loading' || !!main?.matches('[aria-busy="true"]')
+      || read('[aria-busy="true"],[role="progressbar"],[data-loading="true"]').some(el =>
+        !el.closest('table,[data-token],[data-index],a[href*="/token/"]')),
+    ...(home ? { searchInput: read('input').some(el => el.type === 'search'
+      || /search|搜尋|搜索/i.test([el.placeholder, el.getAttribute('aria-label')].join(' '))) } : {}),
+  };
+  if (main?.matches('[aria-busy="true"]')) componentHints.unknown.push(...expected);
+  if (advanced && componentHints.loading) componentHints.unknown.push('headings');
+  if (stock && stockSelector && /(?:loading|載入|加载)/i.test(text(stockSelector))) componentHints.unknown.push('panel', 'inputs');
+  if (read('[role="tablist"][aria-busy="true"]').length) componentHints.unknown.push('tabs');
+  if (read('form[aria-busy="true"],form [aria-busy="true"]').length) componentHints.unknown.push('form', 'inputs');
+  if (home && read('[role="search"][aria-busy="true"],input[aria-busy="true"]').length) componentHints.unknown.push('search');
   const outsideFeed = el => !el.closest('article,table,[role="row"],[role="listitem"],[data-token],a[href*="/token/"],[role="dialog"]');
   const listControls = ranking || token || details ? buttons.filter(el => {
     if (ranking) return outsideFeed(el) && (el.closest('[role="tablist"],.overflow-x-auto,.border-b.h-16')
@@ -194,7 +223,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
   // These public profiles only consume list controls, tabs and template
   // copy. Avoid walking live token feeds for unused form fields on each read.
   if (ranking || token || details) return {
-    url: location.href, mainText: main ? text(main).slice(0, 20000) : '',
+    url: location.href, componentHints, mainText: main ? text(main).slice(0, 20000) : '',
     listControls, tabs: read('[role="tab"]').map(text),
     ...(details ? { headings: read(headings).map(text), labels: read('label,legend,p').map(text) } : {}),
     ...(ranking ? { exampleToken: read('a[href*="/token/"]').map(a => a.getAttribute('href')).find(href => /\/token\/0x[a-f\d]{40}$/i.test(href)) } : {}),
@@ -207,7 +236,7 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
   const inputs = home ? [] : read(inputSelector);
   const homeControls = home ? buttons.map(controlLabel) : [];
   const data = {
-    url: location.href,
+    url: location.href, componentHints,
     mainText: main ? text(main).slice(0, 20000) : '',
     ...(layer === 'open-form' ? { templates: [...(main?.querySelectorAll('button') || [])].filter(visible).map(el => [...el.querySelectorAll('[title]')].map(x => x.getAttribute('title')))
       .filter(values => values.length >= 3).map(values => [values[0], values.at(-1)]) } : {}),
@@ -403,10 +432,16 @@ function publicPageSignals(raw, url, kind) {
     if (kind === 'template') for (const label of [...(raw.headings || []), ...(raw.labels || [])]) {
       if (!/^[\d,./\s]+$/.test(label)) add('说明', label);
     }
-    if (!signals.some(s => s.startsWith('功能：'))) throw Error('功能区未就绪，保留旧基线');
+    if (!signals.some(s => s.startsWith('功能：'))) {
+      if (kind !== 'template' || !raw.componentHints || !signals.some(s => s.startsWith('说明：'))) throw Error('功能区未就绪，保留旧基线');
+      raw.componentHints.unknown.push('actions');
+    }
   }
   if (kind === 'upload') {
-    if (!raw.headings?.length || !raw.detailFields?.length) throw Error('合约表单未就绪，保留旧基线');
+    if (!raw.headings?.length || !raw.detailFields?.length) {
+      if (!raw.componentHints || !raw.buttons?.length || !raw.headings?.length && !raw.detailFields?.length) throw Error('合约表单未就绪，保留旧基线');
+      raw.componentHints.unknown.push(raw.headings?.length ? 'form' : 'headings');
+    }
     addFields(signals, '表单字段：', raw.detailFields);
     for (const label of raw.buttons || []) add('按钮', label);
   }
@@ -420,7 +455,11 @@ function publicPageSignals(raw, url, kind) {
         const u = new URL(link.href, url);
         const id = u.pathname.match(/^\/(?:(?:en|zh-TW)\/)?contract\/(\d{1,24})\/?$/)?.[1];
         if (kind === 'contract' && id && u.origin === url.origin) {
-          if (!link.title) throw Error('模板标题未就绪，保留旧基线');
+          if (!link.title) {
+            if (!raw.componentHints) throw Error('模板标题未就绪，保留旧基线');
+            raw.componentHints.unknown.push('catalogue');
+            continue;
+          }
           add('模板', [link.title, link.description, '#' + id].filter(Boolean).join(' · '), url.href + '/' + id);
           continue;
         }
@@ -453,12 +492,19 @@ function publicPageSignals(raw, url, kind) {
         add('活动', (phase ? '【' + phase + '】' : '') + title + ' · ' + (object ? '/' + object[1] : u.origin + u.pathname), target);
       } catch {}
     }
-    if (waitingForTitle) throw Error('活动标题未就绪，保留旧基线');
+    if (waitingForTitle) {
+      if (!raw.componentHints) throw Error('活动标题未就绪，保留旧基线');
+      raw.componentHints.unknown.push('events');
+    }
   }
   if (kind === 'announcement') for (const article of raw.articles || []) add('公告', article);
   const content = kind === 'campaign' ? signals.some(s => s.startsWith('活动：'))
     : kind === 'contract' ? signals.some(s => s.startsWith('模板：')) : signals.length > 0;
-  if (!content) throw Error('公开页面主体未完成核验，保留旧基线');
+  // A real empty list can remove the final item. Do not infer this from
+  // an empty shell, hidden iframe, transient challenge or unfinished title.
+  const emptyList = raw.componentHints?.empty && !raw.componentHints.loading
+    && ['contract', 'campaign', 'announcement'].includes(kind);
+  if (!content && !emptyList) throw Error('公开页面主体未完成核验，保留旧基线');
   const sorted = [...new Set(signals)].sort();
   const result = { url: url.href, kind, signals: sorted, signalUrls, hash: signalHash(sorted) };
   if (kind === 'ranking' && raw.exampleToken) {
@@ -482,8 +528,15 @@ export function normalizeRenderedDom(raw, url) {
   if (!raw.mainText || /(?:verify you are human|access denied|current location.*restricted|captcha)/i.test(raw.mainText)) throw Error('渲染页面未就绪或被源站拦截');
   if (publicProfile.test(profile)) return publicPageSignals(raw, requested, profile);
   const type = /\/create-token$/.test(requested.pathname) ? 'create' : /\/4stock$/.test(requested.pathname) ? 'stock' : /\/advanced$/.test(requested.pathname) ? 'advanced' : 'home';
-  if (type === 'create' && (raw.fields?.length < 3 || !raw.headings?.length || raw.switches < 1)) throw Error('创建表单未完整渲染，保留旧基线');
-  if (type === 'stock' && !(raw.stockReady === true && raw.fields?.length >= 1)) throw Error('4Stock资产选择器尚未就绪，保留旧基线');
+  if (type === 'create' && (raw.fields?.length < 3 || !raw.headings?.length || raw.switches < 1)) {
+    if (!raw.componentHints || !raw.tabs?.length || !raw.headings?.length || !raw.fields?.length) throw Error('创建表单未完整渲染，保留旧基线');
+    if (raw.fields.length < 3) raw.componentHints.unknown.push('form', 'inputs', 'labels');
+    if (raw.switches < 1 && raw.componentHints.loading) raw.componentHints.unknown.push('switches');
+  }
+  if (type === 'stock' && !(raw.stockReady === true && raw.fields?.length >= 1)) {
+    if (!raw.componentHints || !raw.buttons?.length || !raw.headings?.length || !raw.navigation?.length) throw Error('4Stock资产选择器尚未就绪，保留旧基线');
+    raw.componentHints.unknown.push('panel', 'inputs', 'labels');
+  }
   if (['home', 'advanced'].includes(type) && (raw.navigation?.length < 4 || !raw.buttons?.length || /^(?:Loading|載入中)[.\s…]*$/i.test(raw.mainText))) throw Error('页面核心区域未完整渲染，保留旧基线');
   if (type === 'home' && raw.homeReady === false) throw Error('首页功能工具栏未就绪，保留旧基线');
   if (type === 'advanced' && (raw.advancedBoardReady !== true || !raw.fields?.length)) throw Error('Advanced 市场栏目或核心控件尚未渲染，保留旧基线');
@@ -628,12 +681,12 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
     });
   }
   return {
-    scan(urls) {
+    scan(urls, baselines = {}) {
       if (pending) return Promise.reject(Error('渲染工作器忙碌'));
       return new Promise((resolve, reject) => {
         const id = ++sequence;
         pending = { id, urls, resolve, reject, results: [], timer: setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器 ${pending?.stage || 'launch'}`)), timeoutMs) };
-        try { if (!child) start(); child.send({ id, urls }, error => { if (error && pending?.id === id) finish(error); }); }
+        try { if (!child) start(); child.send({ id, urls, baselines }, error => { if (error && pending?.id === id) finish(error); }); }
         catch (error) { finish(error); }
       });
     },
@@ -660,7 +713,9 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
       try {
         const ordered = [...targets.slice(cursor % targets.length), ...targets.slice(0, cursor % targets.length)];
         cursor = (cursor + 2) % targets.length;
-        results = await lane.scan(ordered);
+        const pages = read().pages;
+        const baselines = Object.fromEntries(ordered.map(url => [url, pages[url]?.signals || []]));
+        results = await lane.scan(ordered, baselines);
       }
       catch (error) { const partial = error.results || []; results = [...partial, ...targets.filter(url => !partial.some(r => r.url === url)).map(url => ({ url, error: error.message }))]; }
       if (closed || stopped()) return false;
@@ -683,12 +738,16 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
           let data;
           try { data = normalizeRenderedDom(result.data, url); }
           catch (error) { state.pages[url] = { ...old, lastAttemptAt: startedAt, timing, lastError: error.message }; errors.push(`${new URL(url).pathname}：${error.message}`); continue; }
+          if (result.data.componentCheck) {
+            reconcileComponents(old, data, result.data.componentCheck);
+            data.hash = signalHash(data.signals);
+          }
           if (old?.signals && data.filterUnverified?.length) {
             const retained = old.signals.filter(signal => data.filterUnverified.some(column => isColumnFilterSignal(column, signal)));
             data.signals = [...new Set([...data.signals, ...retained])].sort();
             data.hash = signalHash(data.signals);
           }
-          if (data.templatesPending && old?.signals) {
+          if (data.templatesPending && old?.signals && data.components?.states?.presets !== 'ABSENT') {
             data.signals = [...new Set([...data.signals, ...old.signals.filter(s => s.startsWith('可选模板：'))])].sort();
             data.hash = signalHash(data.signals);
           }
@@ -852,7 +911,7 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
     const pages = [...urls, ...optionalUrls, ...renderDetails(state.pages, optionalUrls)].map(url => {
       const item = state.pages[url];
       return [url, { lastSuccessAt: item?.lastSuccessAt || 0, lastError: item?.lastError || '',
-        initialized: !!item?.hash, timing: item?.timing, observedAt: item?.observedAt, waitingSignals: item?.signalCandidates?.length || 0, ...(item?.filterUnverified?.length ? { filterUnverified: item.filterUnverified } : {}) }];
+        initialized: !!item?.hash, timing: item?.timing, components: item?.components, observedAt: item?.observedAt, waitingSignals: item?.signalCandidates?.length || 0, ...(item?.filterUnverified?.length ? { filterUnverified: item.filterUnverified } : {}) }];
     });
     return { ...state.health, running: busy.size > 0, targetPages: urls.length, pages: Object.fromEntries(pages) };
   } };
