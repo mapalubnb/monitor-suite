@@ -8,7 +8,7 @@ fm-status、fl-status 展示本地等待与暂拒、进程 CPU、调度及耗时
 
 Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以及 BSC 主网 CAS20 发行监控。由三个独立监控进程和一个飞书机器人组成。
 
-当前源码为 Suite 1.16.17、Four.meme 1.5.74、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
+当前源码为 Suite 1.16.18、Four.meme 1.5.75、Flap 1.11.5、CAS20 1.1.0。部署情况见[项目状态](docs/PROJECT_STATE.md)，往期说明见[历史变更](CHANGELOG.md)。
 
 - [安装与配置](#安装与配置) · [日常使用](#日常使用) · [更新部署](#更新部署)
 - [协作规则](AGENTS.md) · [Four.meme 交接](fourmeme-monitor/HANDOFF.md) · [Flap 交接](flap-monitor/HANDOFF.md) · [链上核验约定](docs/CHAIN_REVIEW.md)
@@ -16,6 +16,8 @@ Four.meme 和 Flap 的页面、接口、代码仓库与链上变化监控，以�
 ## 监控功能
 
 ### Four.meme
+
+1.5.75 首页 Search、搜尋、搜索控件的增删只更新基线，不进入页面可见功能变更卡。其他页面、同卡其他功能及搜索相关新入口仍按原规则推送。
 
 1.5.74 保留 1440 × 1000 CSS 视口和原设备像素比，降低无头浏览器的绘制分辨率。Advanced 在首次完整结构采样中直接核验交互，原有栏目稳定性和筛选检查保留，优先补查上次未核验的栏目。
 

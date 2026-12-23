@@ -761,8 +761,12 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
           if (!old?.hash) {
             if (urls.includes(url)) initialized.push(data);
           } else if (old.hash !== data.hash) {
-            const { added, removed } = confirmSignals(old, data, observedAt, evidenceFor(url));
+            const confirmed = confirmSignals(old, data, observedAt, evidenceFor(url));
             data.hash = signalHash(data.signals);
+            // Keep the confirmed baseline. Filter individual rows before counting,
+            // grouping locales and choosing the card colour.
+            const report = signal => data.kind !== 'home' || !/^页面控件：(Search|搜尋|搜索)$/i.test(signal);
+            const added = confirmed.added.filter(report), removed = confirmed.removed.filter(report);
             if (added.length || removed.length) changes.push({ url, added, removed, addedUrls: data.signalUrls, removedUrls: old.signalUrls });
           }
           state.pages[url] = { ...data, timing, observedAt, lastAttemptAt: startedAt, lastSuccessAt: now(), lastError: '' };

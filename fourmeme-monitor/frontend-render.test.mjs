@@ -164,7 +164,7 @@ test('真实功能新增立即入队，删除需两次连续成功确认', async
   assert.match(h.notices()[2].payload.content, /新模式/);
 });
 
-test('英文首页 Search 短时增删静默，持续变化双向只报一次，不延迟其他新增', async () => {
+test('英文首页 Search 持续增删只更新基线，不延迟其他新增', async () => {
   const u = 'https://four.meme/en';
   const navigation = ['/4stock', '/contract', '/advanced', '/agentic'].map(p => ({ text: p, href: '/en' + p }));
   const data = (search, grid) => raw({ url: u, navigation, buttons: ['All Tokens'],
@@ -190,15 +190,15 @@ test('英文首页 Search 短时增删静默，持续变化双向只报一次，
   await scan(260_000, false);
   await scan(300_000, false);
   await scan(340_000, true);
-  assert.equal(h.notices().length, 3);
-  assert.match(h.notices()[2].payload.content, /新增 1[\s\S]*页面控件：Search/);
+  assert.equal(h.notices().length, 2);
+  assert.ok(h.store.state._frontendRendered.pages[u].signals.includes('页面控件：Search'));
   await scan(400_000, false);
   await scan(520_000, false);
-  assert.equal(h.notices().length, 3);
+  assert.equal(h.notices().length, 2);
   await scan(560_000, false);
   await scan(600_000, false);
-  assert.equal(h.notices().length, 4);
-  assert.match(h.notices()[3].payload.content, /移除 1[\s\S]*页面控件：Search/);
+  assert.equal(h.notices().length, 2);
+  assert.ok(!h.store.state._frontendRendered.pages[u].signals.includes('页面控件：Search'));
 });
 
 test('繁中首页搜尋双向稳态确认，独立功能即时通知，失败中断且重启续接', async () => {
@@ -225,13 +225,13 @@ test('繁中首页搜尋双向稳态确认，独立功能即时通知，失败�
   const resumed = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [u], now: () => 370_000 });
   await scan(315_000, data(true, true));
   await scan(370_000, data(true, true), resumed);
-  assert.equal(h.notices().length, 3);
-  assert.match(h.notices()[2].payload.content, /新增 1[\s\S]*搜尋/);
+  assert.equal(h.notices().length, 2);
+  assert.ok(h.store.state._frontendRendered.pages[u].signals.includes('页面控件：搜尋'));
   await scan(400_000, data(false, true));
   await scan(460_000, data(false, true));
   await scan(520_000, data(false, true));
-  assert.equal(h.notices().length, 4);
-  assert.match(h.notices()[3].payload.content, /移除 1[\s\S]*搜尋/);
+  assert.equal(h.notices().length, 2);
+  assert.ok(!h.store.state._frontendRendered.pages[u].signals.includes('页面控件：搜尋'));
 });
 
 test('升级只补齐已知结构维度，两个创建模式与同名字段各自保留', async () => {
@@ -484,7 +484,7 @@ test('工作器异常携带退出信号、加载阶段及内存，后续仍可�
   client.close();
 });
 
-test('仅首次补齐已实测构建的搜索，新增业务与后续搜索移除仍推送', async () => {
+test('仅首次补齐已实测构建的搜索，新增业务照常推送，后续搜索移除静默', async () => {
   const h = harness(homeUrl, { ...home(), captureVersion: 2 });
   await h.monitor.poll();
   await h.store.transaction(() => {
@@ -500,7 +500,28 @@ test('仅首次补齐已实测构建的搜索，新增业务与后续搜索移�
   assert.doesNotMatch(h.notices()[1].payload.content, /Search/);
   assert.ok(h.store.state._frontendRendered.pages[homeUrl].signals.includes('页面控件：Search'));
   for (const time of [20000, 80000, 140000]) await scan(time, ['Open Four']);
-  assert.match(h.notices()[2].payload.content, /移除 1[\s\S]*Search/);
+  assert.equal(h.notices().length, 2);
+  assert.ok(!h.store.state._frontendRendered.pages[homeUrl].signals.includes('页面控件：Search'));
+});
+
+test('首页同轮移除搜索和新增功能只发绿色新增卡，保留名称含 Search 的新入口', async () => {
+  const h = harness(homeUrl, home(['搜索']));
+  await h.monitor.poll();
+  for (const at of [10000, 70000, 130000]) {
+    h.time(at);
+    const data = home(at === 130000 ? ['Open Four'] : []);
+    data.toolbarControls = at >= 70000 ? ['Advanced Search'] : [];
+    h.result([{ url: homeUrl, data }]);
+    await h.monitor.poll();
+  }
+  assert.equal(h.notices().length, 2);
+  const card = h.notices()[1].payload;
+  assert.equal(card.template, 'green');
+  assert.match(card.content, /新增 2/);
+  assert.match(card.content, /Open Four/);
+  assert.match(card.content, /Advanced Search/);
+  assert.doesNotMatch(card.content, /搜索|移除/);
+  assert.deepEqual(h.store.state.keep, { history: [1, 2], dedupe: ['old'] });
 });
 
 test('候选新入口失败后重新计数，跨重启复查，不重复推送', async () => {
