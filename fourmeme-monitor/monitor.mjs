@@ -46,6 +46,7 @@ import { createFrontendGuard, frontendSignal, assertFrontendActive, frontendStag
 import { createStartupNotifier, buildStartupCard } from "../shared/startup-notifier.mjs";
 import { createTransactionalOutbox } from "../shared/transactional-outbox.mjs";
 import { cardStatus, cardTime } from "./card-style.mjs";
+import { resourceChange, resourceEvents } from "./frontend-resource-events.mjs";
 import { prepareContractObservations, contractObservationTargets, reconcileContractObservations } from "./contract-observation.mjs";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -721,6 +722,9 @@ function scheduleRuntimeMetricsWrite() {
         successfulPages: frontendMetrics.success,
         failedPages: frontendMetrics.failed,
         skippedPages: frontendMetrics.skipped || 0,
+        resourceEvents: { tracked: Object.keys(snapshot?._frontendResourceEvents || {}).length,
+          sent: frontendMetrics.resourceSent, mergedPageChanges: frontendMetrics.resourceMerged,
+          rollbacks: frontendMetrics.resourceRollbacks },
         pageHealth: frontendMetrics.pages,
         rendered: frontendRenderMonitor.summary(),
         shellPages: Object.values(frontendMetrics.pages).filter(p => p.contentQuality === "shell").length,
@@ -5484,9 +5488,11 @@ function frontendAssetStats(assetDiff) {
 
 const frontendPriority = /(?:\b(?:tax|fees?|agent|vault|mint|burn|launch|airdrop|mining|staking|rewards?|pool|treasury|liquidity|claim|presale|referral|wallet|buyback|swap)\b|稅|税|費率|费率|金庫|金库|挖礦|挖矿|回購|回购|空投|獎勵|奖励|流動性|流动性)/i;
 function isAssetCopy(s) {
+  // Contract addresses must not be classified as opaque bundle hashes.
+  if (/^0x[a-f0-9]{40}$/i.test(s)) return true;
   return !isCodeLikeFrontendSignalSnippet(s) && !isNoiseString(s)
     && (isReadableFrontendSignalString(s) || /^[A-Z][a-zA-Z0-9]{2,30}$/.test(s)
-      || /^0x[a-f0-9]{40}$/i.test(s) || (isCriticalFrontendString(s) || frontendPriority.test(s)) && /^[\w. -]+$/.test(s));
+      || (isCriticalFrontendString(s) || frontendPriority.test(s)) && /^[\w. -]+$/.test(s));
 }
 
 function analyzeFrontendAssetDiff(assetDiff, oldAssets = {}, newAssets = {}) {
@@ -5542,6 +5548,7 @@ function formatFrontendAssetBrief(summary) {
 
 function normalizeFrontendNotificationTitle(title, fallbackUrl = "") {
   const raw = String(title || "");
+  if (/^Four\.meme 前端资源(?:更新|回滚)$/.test(raw)) return raw;
   if (/^前端(?:文案|路由\/端点)?变更：/.test(raw) || /^前端变更（影响 \d+ 页）$/.test(raw)
     || /^前端全站路由\/API 引用变更$/.test(raw) || /^前端 i18n 资源变更/.test(raw)
     || /^前端(?:新路由发现|功能上线确认|抓取恢复)：/.test(raw) || /^⚠️ 前端(?:抓取受限|页面不可达)：/.test(raw)) return raw;
@@ -5711,7 +5718,20 @@ function frontendNotificationDedupeKey(n) {
   }));
 }
 
-function filterFrontendDedupe(notifications, state, windowMs = readPositiveIntEnv("FOURMEME_FRONTEND_DEDUPE_MINUTES", 30) * 60_000) {
+const frontendDedupeWindow = () => readPositiveIntEnv("FOURMEME_FRONTEND_DEDUPE_MINUTES", 30) * 60_000;
+
+function collectFrontendNotices(notifications, state, newPages, now = Date.now()) {
+  const regular = [], opaque = [];
+  for (const n of notifications) (n.resource ? opaque : regular).push(n);
+  const windowMs = frontendDedupeWindow();
+  const { notices, archived } = resourceEvents(state, opaque, newPages, now, windowMs);
+  // Confirmed rollbacks and fresh deployments have already passed their
+  // own state machine. A second title/page dedupe could swallow a redeploy.
+  const normal = filterFrontendDedupe(mergeFrontendNotifications(regular), state, windowMs);
+  return { outgoing: normal.concat(notices), archived, notices };
+}
+
+function filterFrontendDedupe(notifications, state, windowMs = frontendDedupeWindow()) {
   const now = Date.now();
   const dedupe = state._frontendNotifyDedupe || {};
   for (const [key, tsVal] of Object.entries(dedupe)) {
@@ -9090,6 +9110,7 @@ const frontendMetrics = {
   success: 0,
   failed: 0,
   suppressed: 0,
+  resourceSent: 0, resourceMerged: 0, resourceRollbacks: 0,
   notifications: 0,
   pages: {},
 };
@@ -9715,6 +9736,8 @@ async function runFrontendCheck() {
         fullDiff,
         url: newData.originalUrl,
         pageLabel: label,
+        pageKey: key,
+        resource: resourceChange(assetSummary, oldData.assetContents, newData.assetContents, pageContentParts),
         assetSignature: semanticSignature,
         assetContent: assetContentParts.join("\n\n"),
         pageContent: pageContentParts.join("\n\n"),
@@ -9779,8 +9802,17 @@ async function runFrontendCheck() {
     notifications.push(...globalI18nConfirm.notifications);
   }
 
-  if (notifications.length > 0) {
-    const dedupedNotifications = filterFrontendDedupe(mergeFrontendNotifications(notifications), snapshot);
+  if (notifications.length || Object.keys(snapshot._frontendResourceEvents || {}).length) {
+    const { outgoing: dedupedNotifications, archived, notices } = collectFrontendNotices(notifications, snapshot, newPages);
+    frontendMetrics.resourceSent += notices.length;
+    frontendMetrics.resourceMerged += archived.length;
+    frontendMetrics.resourceRollbacks += notices.filter(n => n.title.endsWith("回滚")).length;
+    if (archived.length) {
+      // Preserve every raw delta in the existing seven-day local archive.
+      // Never append an unissued card to the notification history.
+      saveDiffLocally("前端资源合并记录", archived.map(n => n.fullDiff).filter(Boolean).join("\n\n"));
+      log("[前端资源] 合并 " + archived.length + " 项页面切换，保留原始差异");
+    }
     frontendMetrics.notifications += dedupedNotifications.length;
 
     await saveSnapshot(snapshot);
@@ -10356,7 +10388,7 @@ export const __testables = {
   collectFrontendRouteUnion,
   reconcileGlobalFrontendRoutes,
   buildGlobalFrontendRouteNotification,
-  mergeFrontendNotifications, filterFrontendDedupe,
+  mergeFrontendNotifications, filterFrontendDedupe, collectFrontendNotices,
   classifyFetchFailure,
   classifyAssetDownloadFailure,
   isTransientNetworkError,
