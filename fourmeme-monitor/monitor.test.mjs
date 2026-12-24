@@ -1,5 +1,34 @@
 import test from "node:test";
 
+test('双语 Advanced 退出固定、发现、已批准及旧快照任务，其他路由和历史继续保留', () => {
+  const old = ['https://four.meme/en/advanced', 'https://four.meme/zh-TW/advanced/?foo=1'];
+  const live = 'https://four.meme/en';
+  const pages = { [live]: { hash: 'keep' }, ...Object.fromEntries(old.map(url => [url, { pending: true, lastError: 'timeout' }])) };
+  const state = __testables.setSnapshotForTests({
+    _schemaVersion: 9, _frontendRendered: { pages, health: { alerted: true } },
+    _frontendRenderSchedule: { pages: structuredClone(pages) },
+    _frontendGlobalRoutes: ['/en/common', '/en/retired-only'],
+    _frontendNotifyDedupe: { keep: 1 },
+    _frontendRouteApprovals: Object.fromEntries(old.map(url => [url, { status: 'approved', url }])),
+    frontendPages: { old: { originalUrl: old[0], routes: ['/en/common', '/en/retired-only'] },
+      live: { originalUrl: live, routes: ['/en/common'] } },
+  });
+  try {
+    for (const url of old) {
+      assert.equal(__testables.isConfiguredFrontendUrl(url), false);
+      assert.equal(__testables.isDiscoverableFrontendUrl(url), false);
+    }
+    assert.equal(__testables.getFrontendMonitorUrls().length, 24);
+    assert.ok(__testables.isConfiguredFrontendUrl(live + '/advanced-tools'));
+    assert.deepEqual(Object.keys(state.frontendPages), ['live']);
+    assert.deepEqual(state._frontendGlobalRoutes, ['/en/common']);
+    assert.deepEqual(Object.keys(state._frontendRendered.pages), [live]);
+    assert.equal(state._frontendRendered.health.alerted, false);
+    assert.deepEqual(Object.keys(state._frontendRenderSchedule.pages), [live]);
+    assert.deepEqual(state._frontendNotifyDedupe, { keep: 1 });
+  } finally { __testables.setSnapshotForTests({}); }
+});
+
 test('固定4Stock覆盖不受历史pending阻止，基础设施路由不被发现', () => {
   const url = 'https://four.meme/zh-TW/4stock';
   __testables.setSnapshotForTests({ _frontendPendingRoutes: { [url]: { status: 'pending', url } } });

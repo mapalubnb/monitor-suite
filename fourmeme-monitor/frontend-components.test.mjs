@@ -19,6 +19,15 @@ async function capture(fn, baseline = [], normalize = labels) {
   return captureComponents(() => fn(t), normalize, baseline, { now: () => t, sleep: ms => { t += ms; } });
 }
 const search = '页面控件：Search';
+test('共享页面截止时间停止延长等待，仅采纳已稳定区域', async () => {
+  let time = 0;
+  const raw = await captureComponents(() => sample(false, ['Open Four']), labels, [search],
+    { deadline: 2600, now: () => time, sleep: ms => { time += ms; } });
+  assert.ok(time < 2600);
+  assert.equal(raw.componentCheck.states.search, 'UNKNOWN');
+  assert.equal(raw.componentCheck.states.categories, 'PRESENT');
+});
+
 test('快速首页不增加固定等待，慢机先出现工具栏、后出现搜索时不提前判缺失', async () => {
   const fast = await capture(() => sample(true), [search]);
   assert.equal(fast.componentCheck.elapsedMs, 1500);

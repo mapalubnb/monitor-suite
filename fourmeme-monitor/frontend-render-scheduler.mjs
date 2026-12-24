@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cardStatus, cardTime } from './card-style.mjs';
 import { RENDER_URLS, renderDetails, publicDetail } from './frontend-render.mjs';
+import { unresolved } from './frontend-render-health.mjs';
 import { withDeadline } from '../shared/request-deadline.mjs';
 
 // Resource URLs identify a deployed frontend build without hashing volatile
@@ -63,7 +64,7 @@ export async function probeRenderSource(url, previous = {}, { fetchFn = fetch, t
 // All queue mutations are short serialized transactions, never spanning I/O.
 export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, probe = probeRenderSource,
   now = Date.now, fallbackMs = 60000, minGapMs = 1500, stopped = () => false, log = () => {}, wake = () => {},
-  staticFingerprint = () => '', routeFingerprint = () => '', overlapSettle = false, advancedClient, optionalUrls = [], optionalFallbackUrls = [], secondaryFallbackMs = 300000, autoRun = true }) {
+  staticFingerprint = () => '', routeFingerprint = () => '', overlapSettle = false, optionalUrls = [], optionalFallbackUrls = [], secondaryFallbackMs = 300000, autoRun = true }) {
   const activeTargets = () => [...new Set([...urls, ...optionalUrls, ...renderDetails(store.state._frontendRendered?.pages, optionalUrls)])];
   // A successful static fetch may confirm the last known build once. On a
   // different build or representation, retain the independent source probe.
@@ -73,8 +74,8 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   const verified = new Map();
   const totals = { merged: 0, verifiedRepeats: 0, completed: 0, failures: 0 };
   function remember(url, item, dom) {
-    if (!item.routeHash || !item.staticHash || Object.values(dom.components?.states || {}).includes('UNKNOWN') || dom.signalCandidates?.length || dom.needsConfirmation
-        || dom.filterUnverified?.length || dom.templatesPending || dom.lastError) return verified.delete(url);
+    if (!item.routeHash || !item.staticHash || unresolved(dom).length || dom.signalCandidates?.length || dom.needsConfirmation
+        || dom.lastError) return verified.delete(url);
     const key = [item.routeHash, item.fingerprint, dom.hash].join(':');
     const cache = verified.get(url);
     const variants = cache?.key === key ? cache.variants : new Map();
@@ -111,9 +112,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
   let checking = false, closed = false, writes = Promise.resolve();
   let lastCheckAt = 0, lastCheckDurationMs = 0, checkCount = 0, lastError = '';
   const recentChecks = [];
-  const lanes = Array.from({ length: advancedClient ? 2 : 1 },
-    () => ({ active: new Set(), nextStartAt: 0, consecutiveChanges: 0 }));
-  const laneFor = url => advancedClient?.ready() && url.endsWith('/advanced') ? 1 : 0;
+  const lane = { active: new Set(), nextStartAt: 0, consecutiveChanges: 0 };
   const read = () => store.state._frontendRenderSchedule || { pages: {} };
   const mutate = fn => {
     const work = writes.then(() => store.transaction(async () => {
@@ -150,20 +149,25 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     confirmTimer.unref?.();
   }
   const arm = () => {
-    if (!autoRun || closed || stopped()) return;
-    lanes.forEach((lane, index) => {
-      if (lane.timer || lane.active.size) return;
-      lane.timer = setTimeout(() => {
-        lane.timer = null;
-        void runNext(index).catch(e => { lastError = e.message; log('[前端渲染队列] ' + e.message); });
-      }, Math.max(0, lane.nextStartAt - now()));
-      lane.timer.unref?.();
-    });
+    if (!autoRun || closed || stopped() || lane.active.size) return;
+    const pending = activeTargets().map(url => read().pages[url]).filter(item => item?.pending);
+    if (!pending.length) return;
+    const due = Math.max(lane.nextStartAt, Math.min(...pending.map(item => item.retryAt || 0)));
+    if (lane.timer && lane.armedAt <= due) return;
+    clearTimeout(lane.timer);
+    lane.armedAt = due;
+    lane.timer = setTimeout(() => {
+      lane.timer = null;
+      void runNext().catch(e => { lastError = e.message; log('[前端渲染队列] ' + e.message); });
+    }, Math.max(0, due - now()));
+    lane.timer.unref?.();
   };
   async function poll() {
     if (checking || closed || stopped()) return false;
     checking = true; const start = now();
     try {
+      if (renderer.checkHealth) await renderer.checkHealth();
+      if (closed || stopped()) return false;
       const results = await Promise.all(urls.map(async url => {
         let result, error;
         try { result = await probePage(url); }
@@ -188,7 +192,7 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
           const cache = verified.get(url);
           const verifiedAt = cache?.variants.get(staticHash);
           const repeat = !!(routeHash && routeHash === old.routeHash && !error && !old.probeError
-            && !old.pending && !dom?.lastError && !waitingForSample(dom) && !dom?.needsConfirmation
+            && !old.pending && !dom?.lastError && !unresolved(dom).length && !waitingForSample(dom) && !dom?.needsConfirmation
             && cache?.key === [routeHash, old.fingerprint, dom?.hash].join(':')
             && verifiedAt != null && start - verifiedAt < auditDelay(url));
           const changedStatic = old.staticHash && staticHash && old.staticHash !== staticHash;
@@ -246,34 +250,36 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       wake(); arm(); armConfirmation(); return true;
     } finally { checking = false; }
   }
-  async function runNext(index = 0) {
-    const lane = lanes[index];
-    if (!lane || lane.active.size || closed || stopped() || now() < lane.nextStartAt) return false;
+  async function runNext() {
+    if (lane.active.size || closed || stopped()) return false;
+    if (now() < lane.nextStartAt) { arm(); return false; }
     const targets = activeTargets();
     const at = now();
-    const overdue = p => p.reason === 'retry' || at - p.queuedAt >= fallbackMs;
+    const overdue = p => at - p.queuedAt >= fallbackMs;
     const priority = (url, p) => {
       if (p.reason === 'source-change') return publicDetail.test(url) ? 1 : 0;
       if (p.reason === 'confirm-removal' || p.reason === 'confirm-signal') return 1;
-      if (overdue(p)) return 2;
-      if (publicDetail.test(url)) return 4;
-      return core.has(url) ? 2 : 3;
+      if (p.reason === 'retry') return 2;
+      if (overdue(p)) return 3;
+      if (publicDetail.test(url)) return 5;
+      return core.has(url) ? 3 : 4;
     };
-    const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && laneFor(url) === index && !lanes.some(other => other.active.has(url)) && p.pending && !(p.retryAt > at))
+    const available = Object.entries(read().pages).filter(([url, p]) => targets.includes(url) && p.pending && !(p.retryAt > at))
       .sort((a, b) => priority(...a) - priority(...b) || a[1].queuedAt - b[1].queuedAt);
-    // A deployment can enqueue every page. Give an overdue audit or eligible
-    // retry a slot after three change batches, even during sustained churn.
+    // Reserve a catch-up slot after three urgent jobs, including retries.
+    // Prefer an eligible retry during a change burst; do not starve audits
+    // during a persistent outage.
     const catchUp = lane.consecutiveChanges >= 3 && available
-      .filter(([, p]) => p.reason !== 'source-change' && overdue(p))
+      .filter(([, p]) => p.reason !== 'source-change' && (overdue(p) || p.reason === 'retry'))
       .sort((a, b) => a[1].queuedAt - b[1].queuedAt)[0];
     const job = catchUp || available[0];
-    if (!job) return false;
-    lane.consecutiveChanges = priority(...job) < 2 ? lane.consecutiveChanges + 1 : 0;
+    if (!job) { arm(); return false; }
+    lane.consecutiveChanges = !catchUp && priority(...job) <= 2 ? lane.consecutiveChanges + 1 : 0;
     const [url, request] = job;
     const otherLocale = url.replace(/\/(en|zh-TW)(?=\/|$)/, (_, locale) => locale === 'en' ? '/zh-TW' : '/en');
     // Collect a peer only when both change checks are already queued. Routine
     // audits of existing pages keep their previous independent cadence.
-    const peer = !url.endsWith('/advanced') && available.find(([target, item]) => target !== url && target === otherLocale
+    const peer = available.find(([target, item]) => target !== url && target === otherLocale
       && item.reason === request.reason && (item.reason !== 'audit' || !core.has(url)));
     const batch = peer ? [job, peer] : [job];
     lane.active = new Set(batch.map(([target]) => target));
@@ -281,37 +287,46 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
     const errors = [];
     let completed = false;
     try {
-      const accepted = await renderer.poll([...lane.active], index === 1 ? advancedClient : undefined);
+      const accepted = await renderer.poll([...lane.active]);
       if (accepted === false && !closed && !stopped()) throw Error('渲染任务未被接收');
       if (closed || stopped()) return false;
       await mutate(state => {
         for (const [target, scheduled] of batch) {
           const item = state.pages[target];
           const dom = store.state._frontendRendered?.pages[target];
+          const attempt = Math.max(startedAt, dom?.lastAttemptAt ?? startedAt);
+          const finished = dom?.finishedAt >= attempt ? dom.finishedAt : now();
+          item.lastQueueDelayMs = attempt - scheduled.queuedAt;
+          item.lastRenderDurationMs = finished - attempt;
           if (!dom?.hash || dom.lastError) {
             item.lastError = dom?.lastError || '渲染未产生有效结果';
             if (item.revision === scheduled.revision) {
-              item.reason = 'retry'; item.queuedAt = now();
-              item.retryAt = now() + (core.has(target) ? 10000 : fallbackMs);
+              item.reason = 'retry'; item.queuedAt = finished;
+              item.retryAt = finished + (core.has(target) ? 10000 : fallbackMs);
             }
             errors.push([target, item.lastError]);
             continue;
           }
-          item.lastRenderAt = now();
-          item.lastQueueDelayMs = startedAt - scheduled.queuedAt;
+          item.lastRenderAt = finished;
           item.lastObservationDelayMs = Math.max(0, (dom.observedAt || now()) - scheduled.queuedAt);
-          item.lastRenderDurationMs = now() - startedAt; item.lastError = '';
+          item.lastError = '';
           item.nextAuditAt = (dom.observedAt || now()) + auditDelay(target);
           item.lastCompletedRevision = scheduled.revision;
           item.lastCompletedReason = scheduled.reason;
           // An observation made during this render must survive its completion.
           if (item.revision === scheduled.revision) {
             if (scheduled.reason === 'source-change' && scheduled.firstChangeAt) {
-              item.lastChangeQueueMs = Math.max(0, startedAt - scheduled.firstChangeAt);
+              item.lastChangeQueueMs = Math.max(0, attempt - scheduled.firstChangeAt);
               item.lastChangeToRenderMs = Math.max(0, item.lastRenderAt - scheduled.firstChangeAt);
             }
             item.pending = !!(dom.candidateHash || dom.needsConfirmation); item.retryAt = 0;
             if (item.pending) { item.reason = 'confirm-removal'; item.queuedAt = now(); }
+            else if (unresolved(dom).length && scheduled.reason !== 'retry') {
+              // One early repair attempt. A persistently unknown component
+              // then follows the normal audit cadence, without a retry loop.
+              item.pending = true; item.reason = 'retry'; item.queuedAt = finished;
+              item.retryAt = Math.min(item.nextAuditAt, finished + (core.has(target) ? 10000 : fallbackMs));
+            }
           }
         }
       });
@@ -345,16 +360,16 @@ export function createRenderScheduler({ store, renderer, urls = RENDER_URLS, pro
       // Failed jobs still cool down, and no two local scans overlap.
       lane.nextStartAt = overlapSettle && completed && !errors.length ? Math.max(now() + 100, startedAt + minGapMs) : now() + minGapMs;
       armConfirmation();
-      if (activeTargets().some(url => read().pages[url]?.pending && !(read().pages[url].retryAt > now()))) arm();
+      arm();
     }
   }
-  return { poll, runNext, confirmSource, close() { closed = true; clearTimeout(confirmTimer); for (const lane of lanes) clearTimeout(lane.timer); advancedClient?.close(); renderer.close(); },
+  return { poll, runNext, confirmSource, close() { closed = true; clearTimeout(confirmTimer); clearTimeout(lane.timer); renderer.close(); },
     summary() {
       const pages = urls.map(url => read().pages[url]).filter(Boolean);
       const targets = activeTargets();
       const optional = targets.filter(url => !core.has(url)).map(url => read().pages[url]).filter(Boolean);
       const rendered = renderer.summary();
-      return { ...rendered, renderTotals: { ...totals }, running: lanes.some(lane => lane.active.size), advancedNode: advancedClient?.ready() ?? false, checking, mode: 'on-demand', fallbackMs, minGapMs, lastCheckAt, lastCheckDurationMs, checkCount, recentChecks: [...recentChecks],
+      return { ...rendered, renderTotals: { ...totals }, running: !!lane.active.size, checking, mode: 'on-demand', fallbackMs, minGapMs, lastCheckAt, lastCheckDurationMs, checkCount, recentChecks: [...recentChecks],
         probeError: lastError, pendingPages: pages.filter(p => p.pending).length,
         oldestQueuedAt: pages.some(p => p.pending) ? Math.min(...pages.filter(p => p.pending).map(p => p.queuedAt)) : 0,
         maxQueueDelayMs: Math.max(0, ...pages.map(p => p.lastQueueDelayMs || 0)),

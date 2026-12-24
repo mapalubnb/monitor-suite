@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { fork, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { cardStatus, cardTime } from './card-style.mjs';
+import { updateRenderHealth } from './frontend-render-health.mjs';
 import { reconcileComponents } from './frontend-components.mjs';
 import { confirmSignals, isUtility, knownHomeControl } from './frontend-render-policy.mjs';
 
 export const RENDER_URLS = ['zh-TW', 'en'].flatMap(locale =>
-  ['create-token', 'advanced', '4stock', ''].map(path => `https://four.meme/${locale}${path ? '/' + path : ''}`));
+  ['create-token', '4stock', ''].map(path => `https://four.meme/${locale}${path ? '/' + path : ''}`));
 export const PUBLIC_RENDER_URLS = ['zh-TW', 'en'].flatMap(locale =>
   ['contract', 'contract/create', 'ranking', 'agentic', 'campaign', 'announcement', 'bridge'].map(path => `https://four.meme/${locale}/${path}`));
 export const publicDetail = /^https:\/\/four\.meme\/(?:en|zh-TW)\/(?:contract\/\d{1,24}|token\/0x[a-fA-F0-9]{40})$/;
@@ -26,14 +27,12 @@ export function renderDetails(pages, catalogues) {
   }
   return [...targets];
 }
-export const ADVANCED_PANEL = '.no-scrollbar > .flex-h > .glass-panel';
-export const ADVANCED_FILTER = /^(?:篩選|筛选|Filters?)$/i;
 export const CREATE_OPEN_MODE = /^(?:開放模式|开放模式|Open(?: Mode)?)$/i;
 
 const profileFor = pathname => /\/contract\/create\/?$/.test(pathname) ? 'upload'
   : /\/contract\/\d+\/?$/.test(pathname) ? 'template' : pathname.split('/').filter(Boolean)[1] || 'home';
 const pageNames = {
-  home: '首页', advanced: 'Advanced', 'create-token': '创建代币', '4stock': '4Stock',
+  home: '首页', 'create-token': '创建代币', '4stock': '4Stock',
   contract: 'Open Four', agentic: 'Agentic', campaign: '活动', announcement: '公告', bridge: '跨链桥',
   ranking: '排行榜', upload: '提交合约', template: '模板详情', token: '代币详情 · 功能抽样',
 };
@@ -47,13 +46,12 @@ export function pageContentQuality(url, text = '') {
   if (/\/create-token$/.test(path)) {
     return /(?:代幣名稱|Token Name|Token name)/.test(text) && /(?:啟用稅收|Enable Tax|Launch options|發射選項)/i.test(text) ? 'complete' : 'shell';
   }
-  if (/\/advanced$/.test(path)) return /(?:Loading|載入中)/i.test(text) && text.length < 1500 ? 'shell' : 'unverified';
   return 'unverified';
 }
 
 // This function is serialized into an anonymous browser context. It only reads
 // visible public DOM; no wallet, account, storage, framework internals or trades.
-export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilter = 0 } = {}) {
+export function collectRenderedDom({ layer } = {}) {
   const visible = el => !!el && !el.closest('[hidden],[aria-hidden="true"]')
     && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0);
   const text = el => (el.innerText || el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -63,7 +61,6 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
     // the site selected. Compare the shared form under the create-page URL.
     && (layer !== 'open-form' || !el.closest('section[class*="_overview"],.space-y-5[class*="empty"]')));
   const path = location.pathname || location.href.replace(/^https?:\/\/[^/]+/, '').split(/[?#]/)[0];
-  const advanced = /\/advanced\/?$/.test(path);
   const stock = /\/4stock\/?$/.test(path);
   const home = /^\/(?:en|zh-TW)\/?$/.test(path);
   const headings = 'h1,h2,h3,h4';
@@ -74,111 +71,6 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
     name: el.getAttribute('name') || '',
     label: el.labels?.[0] ? text(el.labels[0]) : el.getAttribute('aria-label') || el.getAttribute('placeholder') || '',
   }));
-  const readFilter = filterId => {
-    // The button's aria-controls points to the filter portal outside <main>.
-    const popover = filterId && document.getElementById(filterId);
-    if (!popover || popover.closest('[hidden],[aria-hidden="true"]')) return null;
-    const scope = selector => [...popover.querySelectorAll(selector)].filter(visible);
-    const data = { labels: scope(headings + ',label,legend').map(text), fields: fields(scope(inputSelector)), controls: scope('button').map(controlLabel) };
-    return data.labels.length || data.fields.length || data.controls.length ? data : null;
-  };
-  const panels = advanced ? read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel').filter(panel => visible(panel.firstElementChild)) : [];
-  // The quick-buy input renders before the asynchronous market columns.
-  // Verify the panel structure independently of its names and controls.
-  const advancedBoardReady = panels.some(panel => panel.children.length >= 2);
-  const columns = panels.map(panel => {
-    const header = panel.firstElementChild;
-    return { label: text(header.querySelector(headings) || header).slice(0, 100),
-      controls: [...header.querySelectorAll('button')].filter(visible).map(controlLabel) };
-  });
-  const checkFilters = () => {
-    // The browser updates Headless UI state asynchronously. Work against the
-    // same verified header elements and use their ARIA-owned popup containers
-    // so off-screen columns do not wait on pointer actionability or scrolling.
-    return (async () => {
-      const end = Date.now() + timeoutMs;
-      // Observe the same column headers three times while the existing filter
-      // audit runs. No repeated serialization of the live token feed.
-      const verifyHeaders = async () => {
-        for (const delay of [1000, 500]) {
-          await new Promise(resolve => setTimeout(resolve, delay));
-          const current = read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel')
-            .filter(panel => visible(panel.firstElementChild));
-          if (current.length !== columns.length || current.some((panel, i) => {
-            const header = panel.firstElementChild;
-            const label = text(header.querySelector(headings) || header).slice(0, 100);
-            const controls = [...header.querySelectorAll('button')].filter(visible).map(controlLabel);
-            return label !== columns[i].label || JSON.stringify(controls) !== JSON.stringify(columns[i].controls);
-          })) return false;
-        }
-        return true;
-      };
-      const stable = verifyHeaders();
-      const filterDurations = [];
-      const toggle = (button, probe, until) => {
-        return new Promise(resolve => {
-          let finished = false, watched;
-          const finish = value => {
-            finished = true;
-            observer.disconnect();
-            clearTimeout(timer);
-            clearInterval(poll);
-            resolve(value || null);
-          };
-          const check = () => {
-            if (finished) return;
-            // The portal can be mounted after aria-expanded. Once mounted
-            // watch only this popup, not the constantly updating market feed.
-            const owned = document.getElementById(button.getAttribute('aria-controls'));
-            if (owned && owned !== watched) {
-              watched = owned;
-              observer.disconnect();
-              observeButton();
-              observer.observe(owned, { childList: true, subtree: true, attributes: true,
-                attributeFilter: ['hidden', 'aria-hidden', 'data-headlessui-state'] });
-            }
-            const value = probe();
-            if (value) finish(value);
-          };
-          const observer = new MutationObserver(check);
-          const timer = setTimeout(() => finish(probe()), Math.max(1, until - Date.now()));
-          // CSS transitions can reveal a panel without a further mutation.
-          const poll = setInterval(check, 100);
-          const observeButton = () => observer.observe(button, { attributes: true, attributeFilter: ['aria-expanded', 'aria-controls'] });
-          observeButton();
-          const portalRoot = document.getElementById('headlessui-portal-root');
-          // The portal itself can be mounted after aria-expanded has changed.
-          if (portalRoot) observer.observe(portalRoot, { childList: true, subtree: true });
-          else observer.observe(document.body, { childList: true });
-          button.click();
-          check();
-        });
-      };
-      const filterButton = /^(?:篩選|筛选|Filters?)$/i;
-      for (let n = 0; n < panels.length; n++) {
-        const index = (firstFilter + n) % panels.length;
-        const panel = panels[index];
-        const column = columns[index];
-        if (!column) continue;
-        const button = [...panel.firstElementChild.querySelectorAll('button[aria-expanded]')]
-          .find(el => visible(el) && filterButton.test(controlLabel(el)));
-        if (!button) continue;
-        const begin = Date.now();
-        const until = Math.min(end, begin + 2500);
-        if (Date.now() >= until) break;
-        const opened = () => button.getAttribute('aria-expanded') === 'true' && readFilter(button.getAttribute('aria-controls'));
-        column.filter = opened() || await toggle(button, opened, until);
-        if (button.getAttribute('aria-expanded') === 'true') {
-          await toggle(button, () => button.getAttribute('aria-expanded') === 'false', until);
-        }
-        filterDurations.push(Date.now() - begin);
-      }
-      if (!await stable) throw Error('Advanced 栏目或控件未稳定，保留旧基线');
-      return { columns, filterDurations, labelsAfter: read(panelSelector || '.no-scrollbar > .flex-h > .glass-panel')
-        .filter(panel => visible(panel.firstElementChild))
-        .map(panel => text(panel.firstElementChild.querySelector(headings) || panel.firstElementChild).slice(0, 100)) };
-    })();
-  };
   const stockSelector = stock && read('button[id^="headlessui-popover-button"]').find(el => el.hasAttribute('aria-expanded'));
   const buttons = read('button');
   const ranking = /\/ranking\/?$/.test(path);
@@ -207,7 +99,6 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
       || /search|搜尋|搜索/i.test([el.placeholder, el.getAttribute('aria-label')].join(' '))) } : {}),
   };
   if (main?.matches('[aria-busy="true"]')) componentHints.unknown.push(...expected);
-  if (advanced && componentHints.loading) componentHints.unknown.push('headings');
   if (stock && stockSelector && /(?:loading|載入|加载)/i.test(text(stockSelector))) componentHints.unknown.push('panel', 'inputs');
   if (read('[role="tablist"][aria-busy="true"]').length) componentHints.unknown.push('tabs');
   if (read('form[aria-busy="true"],form [aria-busy="true"]').length) componentHints.unknown.push('form', 'inputs');
@@ -240,20 +131,18 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
     mainText: main ? text(main).slice(0, 20000) : '',
     ...(layer === 'open-form' ? { templates: [...(main?.querySelectorAll('button') || [])].filter(visible).map(el => [...el.querySelectorAll('[title]')].map(x => x.getAttribute('title')))
       .filter(values => values.length >= 3).map(values => [values[0], values.at(-1)]) } : {}),
-    ...(advanced ? { advancedBoardReady } : {}),
-    ...(advanced ? { columns } : {}),
     ...(stock ? { stockReady: !!stockSelector && !/(?:loading|載入|加载)/i.test(text(stockSelector)) && /[\p{L}\p{N}]/u.test(text(stockSelector)) } : {}),
     ...(home ? { homeReady: read(toolbar).length > 0, homeControls, toolbarControls } : {}),
     headings: home ? [] : read(headings).map(text),
     tabs: home ? [] : read('[role="tab"]').map(text),
-    labels: home || advanced ? [] : read('label,legend,p').map(text),
+    labels: home ? [] : read('label,legend,p').map(text),
     buttons: home ? homeControls : buttons.map(text),
     fields: inputs.map(el =>
       [el.tagName.toLowerCase(), el.getAttribute('type') || '', el.getAttribute('aria-label') || el.getAttribute('placeholder') || ''].join('|')),
-    detailFields: advanced ? [] : fields(inputs),
-    selectedTab: home || advanced ? '' : read('[role="tab"][aria-selected="true"]').map(text)[0] || '',
+    detailFields: fields(inputs),
+    selectedTab: home ? '' : read('[role="tab"][aria-selected="true"]').map(text)[0] || '',
     navigation: [...document.querySelectorAll('nav a[href]')].filter(visible).map(el => ({ text: text(el), href: el.getAttribute('href') })),
-    switches: home || advanced ? 0 : read('[role="switch"],input[type="checkbox"]').length,
+    switches: home ? 0 : read('[role="switch"],input[type="checkbox"]').length,
     ...(/\/(?:contract(?:\/create)?|agentic|campaign|announcement|bridge)\/?$/.test(path) ? {
       links: read('a[href]').map(el => {
         const title = el.querySelector('h3,h4'), description = el.querySelector('p');
@@ -264,17 +153,6 @@ export function collectRenderedDom({ panelSelector, layer, timeoutMs, firstFilte
         .map(el => text(el.parentElement.parentElement).split(/(?:Learn More|Read More|瞭解更多|了解更多)/i).join(' ').replace(/\s+/g, ' ').trim()) : [],
     } : {}),
   };
-  // Keep the first complete board and its popup checks in the same browser
-  // task, before the next market update can fill the feed and delay IPC.
-  if (layer === 'advanced-filters' && advancedBoardReady && data.fields.length
-      && data.navigation.length >= 4 && data.buttons.length && data.mainText
-      && !/(?:verify you are human|access denied|current location.*restricted|captcha)/i.test(data.mainText)) {
-    const started = Date.now();
-    return checkFilters().then(result => {
-      if (result.labelsAfter.join('\n') !== columns.map(c => c.label).join('\n')) throw Error('Advanced 市场栏目仍在加载');
-      return { ...data, filterDurations: result.filterDurations, filterElapsed: Date.now() - started };
-    });
-  }
   return data;
 }
 
@@ -291,11 +169,7 @@ const transientSignal = signal => /^按钮：(打開聊天|關閉聊天|打开�
 const pagination = /^(?:(?:previous|next|first|last) page|page\s*\d+|[上下]一[頁页]|第\s*\d+\s*[頁页]|首頁|尾頁)$/i;
 const signalHash = signals => createHash('sha256').update(JSON.stringify(signals)).digest('hex');
 const detailSignal = /^(?:页面控件|栏目控件|筛选字段|筛选控件|模式结构|表单字段|面板字段)：/;
-const isColumnFilterSignal = (column, signal) => signal.startsWith(`筛选字段：${column} / `) || signal.startsWith(`筛选控件：${column} / `);
 const publicProfile = /^(?:contract|agentic|campaign|announcement|bridge|upload|ranking|template|token)$/;
-const knownAdvancedButton = /^(?:Filters?|篩選|筛选|Pause updates|Resume updates|暫停更新|繼續更新|暂停更新|继续更新|Drag to reorder|拖曳排序|拖动排序)$/i;
-const dragOrPause = /(?:Pause updates|Resume updates|暫停更新|繼續更新|暂停更新|继续更新)/i;
-const displayControl = value => dragOrPause.test(value) ? '暂停/继续更新' : /^drag to reorder$|拖曳排序|拖动排序/i.test(value) ? '拖曳排序' : ADVANCED_FILTER.test(value) ? '筛选' : value;
 const marketNames = new Map([
   ['Newly Created', '新發行'], ['About to Launch', '即將發射'], ['Trading Volume', '交易量'], ['Graduated', '已發射'], ['Hot', '熱度'],
 ]);
@@ -375,7 +249,7 @@ export function formatRenderedChanges(changes) {
         const target = urls?.[value];
         const label = value.match(/^(标题|选项卡|按钮|功能)：(.+)$/);
         if (!target && label) {
-          const type = label[1] === '标题' && profile === 'advanced' ? '栏目' : label[1];
+          const type = label[1];
           if (!sameType.has(type)) {
             const names = [];
             sameType.set(type, names);
@@ -514,11 +388,6 @@ function publicPageSignals(raw, url, kind) {
   return result;
 }
 
-const advancedLegacyControls = {
-  en: new Set(['标题：About to Launch', '标题：Graduated', '标题：Hot', '标题：Newly Created', '标题：Trading Volume']),
-  'zh-TW': new Set(['按钮：篩選', '标题：交易量', '标题：即將發射', '标题：已發射', '标题：新發行', '标题：熱度']),
-};
-
 export function normalizeRenderedDom(raw, url) {
   const requested = new URL(url);
   const actual = new URL(raw.url || url);
@@ -527,7 +396,7 @@ export function normalizeRenderedDom(raw, url) {
   if (profile === 'bridge') return publicPageSignals(raw, requested, profile);
   if (!raw.mainText || /(?:verify you are human|access denied|current location.*restricted|captcha)/i.test(raw.mainText)) throw Error('渲染页面未就绪或被源站拦截');
   if (publicProfile.test(profile)) return publicPageSignals(raw, requested, profile);
-  const type = /\/create-token$/.test(requested.pathname) ? 'create' : /\/4stock$/.test(requested.pathname) ? 'stock' : /\/advanced$/.test(requested.pathname) ? 'advanced' : 'home';
+  const type = /\/create-token$/.test(requested.pathname) ? 'create' : /\/4stock$/.test(requested.pathname) ? 'stock' : 'home';
   if (type === 'create' && (raw.fields?.length < 3 || !raw.headings?.length || raw.switches < 1)) {
     if (!raw.componentHints || !raw.tabs?.length || !raw.headings?.length || !raw.fields?.length) throw Error('创建表单未完整渲染，保留旧基线');
     if (raw.fields.length < 3) raw.componentHints.unknown.push('form', 'inputs', 'labels');
@@ -537,9 +406,8 @@ export function normalizeRenderedDom(raw, url) {
     if (!raw.componentHints || !raw.buttons?.length || !raw.headings?.length || !raw.navigation?.length) throw Error('4Stock资产选择器尚未就绪，保留旧基线');
     raw.componentHints.unknown.push('panel', 'inputs', 'labels');
   }
-  if (['home', 'advanced'].includes(type) && (raw.navigation?.length < 4 || !raw.buttons?.length || /^(?:Loading|載入中)[.\s…]*$/i.test(raw.mainText))) throw Error('页面核心区域未完整渲染，保留旧基线');
+  if (type === 'home' && (raw.navigation?.length < 4 || !raw.buttons?.length || /^(?:Loading|載入中)[.\s…]*$/i.test(raw.mainText))) throw Error('页面核心区域未完整渲染，保留旧基线');
   if (type === 'home' && raw.homeReady === false) throw Error('首页功能工具栏未就绪，保留旧基线');
-  if (type === 'advanced' && (raw.advancedBoardReady !== true || !raw.fields?.length)) throw Error('Advanced 市场栏目或核心控件尚未渲染，保留旧基线');
   const signals = [];
   for (const [key, label] of [['headings', '标题'], ['tabs', '选项卡'], ['labels', '字段']]) {
     if (type === 'home') continue; // Home coverage is navigation, not the live token feed.
@@ -589,22 +457,6 @@ export function normalizeRenderedDom(raw, url) {
       signals.push(`页面控件：${/^search$/i.test(label) ? 'Search' : label}`);
     }
   }
-  if (type === 'advanced') {
-    for (const column of raw.columns || []) {
-      if (!column.label) continue;
-      for (const control of column.controls.filter(x => knownAdvancedButton.test(x) || stableLabel(x))) signals.push(`栏目控件：${column.label} / ${displayControl(control)}`);
-      if (!column.filter) continue;
-      for (const value of column.filter.labels) {
-        const label = stableLabel(value, true);
-        if (label) signals.push(`筛选字段：${column.label} / ${label}`);
-      }
-      addFields(signals, `筛选字段：${column.label} / `, column.filter.fields);
-      for (const control of column.filter.controls) {
-        const label = stableLabel(control);
-        if (label) signals.push(`筛选控件：${column.label} / ${label}`);
-      }
-    }
-  }
   for (const link of raw.navigation || []) {
     try {
       const u = new URL(link.href, requested);
@@ -616,15 +468,13 @@ export function normalizeRenderedDom(raw, url) {
   return { url, signals: normalized, hash: signalHash(normalized), kind: type,
     ...(raw.openMode?.templates?.length === 0 ? { templatesPending: true } : {}),
     ...(raw.stableCapture ? { stableCapture: true } : {}),
-    ...(raw.filterUnverified?.length ? { filterUnverified: raw.filterUnverified } : {}),
-    ...(raw.captureVersion === 2 ? { captureVersion: 2 } : {}),
-    ...(type === 'advanced' ? { advancedBoardVerified: true } : {}) };
+    ...(raw.captureVersion === 2 ? { captureVersion: 2 } : {}) };
 }
 
 // Only this dedicated subprocess owns Chromium. Deadline kills its browser
 // process group, discards the IPC generation, and recreates it on the next poll.
 export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPath(new URL('./frontend-render-worker.mjs', import.meta.url)), forkFn = fork } = {}) {
-  let child, browserPid, pending, sequence = 0;
+  let child, browserPid, pending, sequence = 0, scanning = false, closed = false, recycles = 0;
   function kill() {
     const old = child, pid = browserPid;
     child = null; browserPid = null;
@@ -657,7 +507,7 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
     child.on('message', msg => {
       if (child !== current) return;
       if (msg.type === 'browser') { browserPid = msg.pid; return; }
-      if (msg.id !== pending?.id) return;
+      if (!pending || msg.id !== pending.id) return;
       if (msg.type === 'progress' && pending) {
         const mb = value => Math.round(value / 1048576);
         pending.stage = `${new URL(msg.url).pathname} ${msg.phase} rss=${mb(msg.rss)}MB heap=${mb(msg.heapUsed)}MB`;
@@ -665,13 +515,19 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
       }
       if (msg.type === 'page') {
         if (msg.result?.url !== pending.urls[pending.results.length]) return;
+        msg.result.attemptAt = pending.startedAt;
+        msg.result.finishedAt = Date.now();
         pending.results.push(msg.result);
-        // Give the next locale its own deadline. Progress messages alone
-        // cannot extend a stalled page, or a stalled final cleanup.
-        if (pending.results.length < pending.urls.length) pending.timer.refresh();
         return;
       }
-      finish(msg.error ? Error(msg.error) : null, msg.results);
+      if (msg.error) return finish(Error(msg.error));
+      const result = pending.results[0] || msg.results?.[0];
+      if (!result || result.url !== pending.urls[0]) return finish(Error('渲染结果不匹配'));
+      if (msg.worker) {
+        (result.timing ||= {}).worker = msg.worker;
+        if (msg.worker.recycle) { recycles++; kill(); }
+      }
+      finish(null, result);
     });
     child.on('error', error => finish(error));
     child.on('exit', (code, signal) => {
@@ -680,17 +536,39 @@ export function createRenderClient({ timeoutMs = 30000, workerFile = fileURLToPa
       else kill();
     });
   }
+  // One IPC request and one watchdog per page. A pressure recycle or crash
+  // between locales must not lose the previous result or skip the next page.
+  function single(url, baseline) {
+    return new Promise((resolve, reject) => {
+      const id = ++sequence, startedAt = Date.now();
+      const timer = setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器 ${pending?.stage || 'launch'}`)), timeoutMs);
+      pending = { id, urls: [url], resolve, reject, results: [], timer, startedAt };
+      try {
+        if (!child) start();
+        child.send({ id, url, baseline, deadline: startedAt + Math.min(23000, timeoutMs) },
+          error => { if (error && pending?.id === id) finish(error); });
+      } catch (error) { finish(error); }
+    });
+  }
   return {
-    scan(urls, baselines = {}) {
-      if (pending) return Promise.reject(Error('渲染工作器忙碌'));
-      return new Promise((resolve, reject) => {
-        const id = ++sequence;
-        pending = { id, urls, resolve, reject, results: [], timer: setTimeout(() => finish(Error(`页面渲染超过${timeoutMs}ms，已隔离并重建工作器 ${pending?.stage || 'launch'}`)), timeoutMs) };
-        try { if (!child) start(); child.send({ id, urls, baselines }, error => { if (error && pending?.id === id) finish(error); }); }
-        catch (error) { finish(error); }
-      });
+    async scan(urls, baselines = {}) {
+      if (scanning) throw Error('渲染工作器忙碌');
+      scanning = true;
+      const results = [];
+      try {
+        for (const url of urls) {
+          if (closed) throw Error('渲染工作器停止');
+          try { results.push(await single(url, baselines[url] || [])); }
+          catch (error) {
+            if (urls.length === 1) throw error;
+            results.push(error.results?.[0] || { url, error: error.message, finishedAt: Date.now() });
+          }
+        }
+        return results;
+      } finally { scanning = false; }
     },
-    close() { if (pending) finish(Error('渲染工作器停止')); else kill(); },
+    get recycles() { return recycles; },
+    close() { closed = true; if (pending) finish(Error('渲染工作器停止')); else kill(); },
   };
 }
 
@@ -704,6 +582,26 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
   }
   const read = () => store.state._frontendRendered || { pages: {}, health: {} };
   const notice = (title, content, template = 'orange', url = 'https://four.meme') => ({ title, content, template, skipAi: true, moduleContext: 'Four.meme 前端渲染核验', url });
+  function assess(state, targets) {
+    const extra = [...optionalUrls, ...renderDetails(state.pages, optionalUrls)];
+    return updateRenderHealth(state, urls, extra, new Set(targets), now(), notice);
+  }
+  // Even when every page is cooling down, deadlines are checked by the
+  // existing lightweight poll. Do not count a clock tick as another failure.
+  async function checkHealth() {
+    const due = () => read().health?.nextCheckAt != null && read().health.nextCheckAt <= now();
+    if (!due()) return;
+    const notices = await commit(async () => {
+      if (!due()) return [];
+      const state = structuredClone(read());
+      const cards = assess(state, []);
+      store.state._frontendRendered = state;
+      for (const card of cards) await store.enqueue(card);
+      return cards;
+    });
+    for (const card of notices || []) log('[前端渲染] ' + card.title);
+    if (notices?.length) wake();
+  }
   async function poll(targets = urls, lane = client) {
     if (busy.has(lane) || closed || stopped() || !targets.length) return false;
     busy.add(lane);
@@ -724,27 +622,24 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
       await commit(async () => {
         const state = structuredClone(read());
         state.pages ||= {}; state.health ||= {};
-        const changes = [], initialized = [], errors = [];
+        const changes = [], initialized = [];
         for (const url of targets) {
           const result = byUrl.get(url);
-          const observedAt = Math.min(now(), Math.max(startedAt, result?.observedAt || startedAt));
+          const lastAttemptAt = Math.max(startedAt, Math.min(now(), result?.attemptAt ?? startedAt));
+          const finishedAt = Math.max(lastAttemptAt, Math.min(now(), result?.finishedAt ?? now()));
+          const observedAt = Math.min(finishedAt, Math.max(lastAttemptAt, result?.observedAt ?? lastAttemptAt));
           const timing = result?.timing;
           let old = state.pages[url];
           if (!result || result.error || !result.data) {
             const error = result?.error || '未收到页面结果';
-            state.pages[url] = { ...old, lastAttemptAt: startedAt, timing, lastError: error };
-            errors.push(`${new URL(url).pathname}：${error}`); continue;
+            state.pages[url] = { ...old, lastAttemptAt, finishedAt, timing, lastError: error };
+            continue;
           }
           let data;
           try { data = normalizeRenderedDom(result.data, url); }
-          catch (error) { state.pages[url] = { ...old, lastAttemptAt: startedAt, timing, lastError: error.message }; errors.push(`${new URL(url).pathname}：${error.message}`); continue; }
+          catch (error) { state.pages[url] = { ...old, lastAttemptAt, finishedAt, timing, lastError: error.message }; continue; }
           if (result.data.componentCheck) {
-            reconcileComponents(old, data, result.data.componentCheck);
-            data.hash = signalHash(data.signals);
-          }
-          if (old?.signals && data.filterUnverified?.length) {
-            const retained = old.signals.filter(signal => data.filterUnverified.some(column => isColumnFilterSignal(column, signal)));
-            data.signals = [...new Set([...data.signals, ...retained])].sort();
+            reconcileComponents(old, data, structuredClone(result.data.componentCheck));
             data.hash = signalHash(data.signals);
           }
           if (data.templatesPending && old?.signals && data.components?.states?.presets !== 'ABSENT') {
@@ -771,27 +666,12 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
             const signals = old.signals.filter(s => !transientSignal(s));
             old = { ...old, signals, hash: signalHash(signals) };
           }
-          if (old?.hash && data.advancedBoardVerified && !old.advancedBoardVerified) {
-            // Older snapshots may have accepted the toolbar-only shell. Adopt
-            // only the known controls present in this verified board silently.
-            const known = advancedLegacyControls[new URL(url).pathname.split('/')[1]];
-            const signals = [...new Set([...old.signals, ...data.signals.filter(signal => known?.has(signal))])].sort();
-            old = { ...old, signals, hash: signalHash(signals), candidateHash: undefined };
-          }
           if (old?.hash && data.captureVersion === 2 && old.captureVersion !== 2) {
             // Backfill only the newly observed profile dimensions. Existing
             // production signals and any real changes remain comparable.
             const signals = [...new Set([...old.signals, ...data.signals.filter(signal =>
-              detailSignal.test(signal) || (data.kind === 'advanced' && signal === '按钮：Filters'))])].sort();
+              detailSignal.test(signal))])].sort();
             old = { ...old, signals, hash: signalHash(signals), candidateHash: undefined };
-          }
-          if (old?.hash && old.filterUnverified?.length) {
-            const uninitialized = old.filterUnverified.filter(column => !old.signals.some(signal => isColumnFilterSignal(column, signal)));
-            const backfill = data.signals.filter(signal => uninitialized.some(column => isColumnFilterSignal(column, signal)));
-            if (backfill.length) {
-              const signals = [...new Set([...old.signals, ...backfill])].sort();
-              old = { ...old, signals, hash: signalHash(signals), candidateHash: undefined };
-            }
           }
           if (old?.hash && data.kind === 'campaign' && old.signals.some(s => s.startsWith('活动：· '))) {
             // Migrate pre-stability snapshots by event ID / external URL.
@@ -828,7 +708,7 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
             const added = confirmed.added.filter(report), removed = confirmed.removed.filter(report);
             if (added.length || removed.length) changes.push({ url, added, removed, addedUrls: data.signalUrls, removedUrls: old.signalUrls });
           }
-          state.pages[url] = { ...data, timing, observedAt, lastAttemptAt: startedAt, lastSuccessAt: now(), lastError: '' };
+          state.pages[url] = { ...data, timing, observedAt, lastAttemptAt, finishedAt, lastSuccessAt: finishedAt, lastError: '' };
         }
         if (initialized.length) notices.push({
           ...notice('Four.meme 页面渲染覆盖已补齐', [
@@ -851,53 +731,9 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
             cardOpts: { showDetailLink: false },
           });
         }
-        const health = state.health;
-        const extra = [...optionalUrls, ...renderDetails(state.pages, optionalUrls)];
-        const failed = extra.filter(url => state.pages[url]?.lastError);
-        for (const url of extra) {
-          const page = state.pages[url];
-          if (page?.lastError) page.failureSince ??= startedAt;
-        }
-        health.optionalFailed = failed.length;
-        if (failed.length) {
-          health.optionalHealthySince = 0;
-          if (!health.optionalAlerted && failed.some(url => now() - state.pages[url].failureSince >= 60000)) {
-            health.optionalAlerted = true;
-            notices.push(notice('Four.meme 公开页面核验异常', [
-              cardStatus('warning', '保留旧基线 · 自动重试'),
-              ...failed.map(url => new URL(url).pathname + ' · ' + state.pages[url].lastError),
-              cardTime(now()),
-            ].join('\n'), 'yellow'));
-          }
-        } else if (health.optionalAlerted) {
-          health.optionalHealthySince ||= now();
-          if (now() - health.optionalHealthySince >= 30000) {
-            health.optionalAlerted = false;
-            notices.push(notice('Four.meme 公开页面核验恢复', cardStatus('healthy', '公开页面核验已恢复') + '\n' + cardTime(now()), 'green'));
-          }
-        }
-        // A partial scan must not declare unvisited failed pages recovered.
-        errors.length = 0;
-        for (const url of urls) if (state.pages[url]?.lastError || !state.pages[url]?.hash) errors.push(`${new URL(url).pathname}：${state.pages[url]?.lastError || '等待首次采集'}`);
-        health.lastAttemptAt = startedAt; health.lastDurationMs = now() - startedAt;
-        health.failedPages = errors.length; health.completePages = urls.length - errors.length;
-        health.lastError = errors.join('；').slice(0, 2500);
-        if (errors.length) {
-          health.firstFailureAt ??= startedAt; health.healthySince = 0;
-          if (now() - health.firstFailureAt >= 60000 && !health.alerted) {
-            health.alerted = true;
-            notices.push(notice('Four.meme 页面渲染核验异常', `${cardStatus('warning', `渲染核验异常 / 影响 ${errors.length} 页`)}\n${health.lastError}\n保留旧基线，静态抓取和渲染重试继续。\n${cardTime(now())}`, 'yellow'));
-          }
-        } else {
-          health.lastSuccessAt = now(); health.firstFailureAt = null;
-          if (health.alerted) {
-            health.healthySince ||= now();
-            if (now() - health.healthySince >= 30000) {
-              health.alerted = false;
-              notices.push(notice('Four.meme 页面渲染核验恢复', `${cardStatus('healthy', '核心页面已持续完整采集30秒')}\n继续比较旧基线。\n${cardTime(now())}`, 'green'));
-            }
-          }
-        }
+        state.health.lastAttemptAt = startedAt;
+        state.health.lastDurationMs = now() - startedAt;
+        notices.push(...assess(state, targets));
         store.state._frontendRendered = state;
         for (const n of notices) await store.enqueue(n);
       });
@@ -906,13 +742,13 @@ export function createFrontendRenderMonitor({ store, client, now = Date.now, url
       return true;
     } finally { busy.delete(lane); }
   }
-  return { poll, close: () => { closed = true; client.close(); }, summary: () => {
+  return { poll, checkHealth, close: () => { closed = true; client.close(); }, summary: () => {
     const state = read();
     const pages = [...urls, ...optionalUrls, ...renderDetails(state.pages, optionalUrls)].map(url => {
       const item = state.pages[url];
       return [url, { lastSuccessAt: item?.lastSuccessAt || 0, lastError: item?.lastError || '',
-        initialized: !!item?.hash, timing: item?.timing, components: item?.components, observedAt: item?.observedAt, waitingSignals: item?.signalCandidates?.length || 0, ...(item?.filterUnverified?.length ? { filterUnverified: item.filterUnverified } : {}) }];
+        initialized: !!item?.hash, timing: item?.timing, components: item?.components, observedAt: item?.observedAt, waitingSignals: item?.signalCandidates?.length || 0 }];
     });
-    return { ...state.health, running: busy.size > 0, targetPages: urls.length, pages: Object.fromEntries(pages) };
+    return { ...state.health, workerRecycles: client.recycles || 0, running: busy.size > 0, targetPages: urls.length, pages: Object.fromEntries(pages) };
   } };
 }

@@ -54,7 +54,7 @@ export function waitForComponent({ ms, search }) {
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const details = new Set(['presets', 'openForm']);
 export async function captureComponents(read, normalize, previous = [], {
-  now = Date.now, sleep = delay, wait = ({ ms }) => sleep(ms), budgetMs = 9000,
+  now = Date.now, sleep = delay, wait = ({ ms }) => sleep(ms), budgetMs = 9000, deadline = Infinity,
 } = {}) {
   const started = now(), samples = new Map(), firstSeen = {};
   let first, waitingSince, reads = 0, prior;
@@ -102,7 +102,7 @@ export async function captureComponents(read, normalize, previous = [], {
     for (const id of samples.keys()) {
       if (!prior.has(id) && !current.has(id) && !raw.componentHints?.expected?.includes(id) && !blocked.has(id)) samples.delete(id);
     }
-    if (stable && (fullWait || (!unstable.length && !missing.length))) {
+    if (stable && (at + 1000 >= deadline || fullWait || (!unstable.length && !missing.length))) {
       if (!Object.values(states).some(status => status !== 'UNKNOWN')) throw Error('页面组件均未就绪，保留旧基线');
       raw.componentCheck = { states, firstSeen, reads, elapsedMs: at - started,
         waitMs: waitingSince == null ? 0 : at - waitingSince, unstable, missing };

@@ -16,8 +16,7 @@ import { deploymentHints } from './deployment-hints.mjs';
 import { createAddressRoundRpc } from './address-rpc.mjs';
 import { discoverCreators } from "./creator-discovery.mjs";
 import { withDeadline, withAbortSignal } from '../shared/request-deadline.mjs';
-import { createRenderClient, createFrontendRenderMonitor, pageContentQuality, isInfrastructureRoute, PUBLIC_RENDER_URLS } from './frontend-render.mjs';
-import { advancedNode } from './frontend-render-node.mjs';
+import { createRenderClient, createFrontendRenderMonitor, pageContentQuality, isInfrastructureRoute, PUBLIC_RENDER_URLS, RENDER_URLS } from './frontend-render.mjs';
 import { createRenderScheduler } from './frontend-render-scheduler.mjs';
 import { renderEvidence } from './frontend-render-policy.mjs';
 import { createFrontendGuard, frontendSignal, assertFrontendActive, frontendStage, frontendRequest } from './frontend-lifecycle.mjs';
@@ -143,7 +142,7 @@ const CONFIG = {
   apiBase: "https://four.meme/meme-api",
   siteUrl: "https://four.meme",
   monitorUrls: ['en', 'zh-TW'].flatMap(locale =>
-    ['', '4stock', 'create-token', 'advanced', 'ranking', 'agentic', 'contract',
+    ['', '4stock', 'create-token', 'ranking', 'agentic', 'contract',
       'contract/collection', 'contract/create', 'contract/profile', 'announcement', 'campaign', 'bridge']
       .map(path => 'https://four.meme/' + locale + (path ? '/' + path : ''))),
   networkCode: "BSC",
@@ -806,6 +805,7 @@ let cachedFrontendDiskSections = null;
 let cachedFrontendDiskSourcePages = null;
 const snapshotWriteMetrics = { writes: 0, actorWrites: 0, lastDurationMs: 0, totalDurationMs: 0 };
 
+const retiredAdvanced = /^https:\/\/four\.meme\/(?:en|zh-TW)\/advanced\/*(?:[?#]|$)/i;
 const REMOVED_FRONTEND_URLS = new Set([
   "https://four.meme",
   "https://four.meme/zh-TW/create-token?entry=X-mode",
@@ -869,23 +869,49 @@ function pruneFrontendSnapshot(data) {
   }
 
   let retained;
+  const retired = {};
   for (const [key, page] of Object.entries(data.frontendPages)) {
     const canonical = page?.originalUrl ? canonicalFrontendUrl(page.originalUrl) : "";
     const configured = CONFIG.monitorUrls.includes(canonical) && isConfiguredFrontendUrl(canonical);
     if (!canonical || (!configured && !isDiscoverableFrontendUrl(canonical))) {
       retained ??= { ...data.frontendPages };
       delete retained[key];
+      if (retiredAdvanced.test(canonical)) retired[key] = page;
       if (data._frontendFailCounts) delete data._frontendFailCounts[key];
       changed = true;
     }
   }
 
   if (retained) data.frontendPages = retained;
+  // Dropping a page is not a site change. Forget only references that
+  // existed exclusively on retired pages, not shared or in-flight removals.
+  if (Object.keys(retired).length && Array.isArray(data._frontendGlobalRoutes)) {
+    const removed = new Set(collectFrontendRouteUnion(retired));
+    for (const route of collectFrontendRouteUnion(retained)) removed.delete(route);
+    data._frontendGlobalRoutes = data._frontendGlobalRoutes.filter(route =>
+      !removed.has(route) || data._frontendGlobalRoutePendingRemovals?.[route]);
+  }
   return changed;
 }
 
 function migrateSnapshot(data) {
   const ver = data._schemaVersion || 1;
+  // Retire queued work, including old source-change and retry entries. Keep
+  // route decisions, notification history and unrelated page baselines intact.
+  for (const section of ['_frontendRendered', '_frontendRenderSchedule']) {
+    const state = data[section];
+    if (!state?.pages) continue;
+    const removed = Object.keys(state.pages).filter(url => retiredAdvanced.test(url));
+    if (!removed.length) continue;
+    const field = section === '_frontendRendered' ? 'lastError' : 'probeError';
+    const hadError = removed.some(url => state.pages[url]?.[field]);
+    for (const url of removed) delete state.pages[url];
+    if (hadError && state.health && !RENDER_URLS.some(url => state.pages[url]?.[field])) {
+      state.health.alerted = false;
+      state.health.firstFailureAt = null;
+      state.health.healthySince = null;
+    }
+  }
   if (ver < 2) {
     // v1 → v2: 前端页面缺少 assets/routes 字段
     if (data.frontendPages) {
@@ -2079,7 +2105,7 @@ function shouldSkipDiscoveredFrontendUrl(url) {
 
 function isConfiguredFrontendUrl(url) {
   const canonical = canonicalFrontendUrl(url);
-  if (!canonical || REMOVED_FRONTEND_URLS.has(canonical)) return false;
+  if (!canonical || retiredAdvanced.test(canonical) || REMOVED_FRONTEND_URLS.has(canonical)) return false;
   try {
     const u = new URL(canonical);
     if (u.origin !== CONFIG.siteUrl) return false;
@@ -2797,7 +2823,7 @@ function compactFrontendSnapshotForDisk(data) {
 function isCreateTokenFrontendUrl(url) {
   try {
     const path = new URL(url, CONFIG.siteUrl).pathname.replace(/\/+$/, "");
-    return /^\/(?:en|zh-TW)\/(?:create-token|advanced)$/i.test(path);
+    return /^\/(?:en|zh-TW)\/create-token$/i.test(path);
   } catch {
     return false;
   }
@@ -10021,7 +10047,7 @@ const frontendRenderMonitor = createRenderScheduler({
   optionalUrls: PUBLIC_RENDER_URLS,
   optionalFallbackUrls: PUBLIC_RENDER_URLS.filter(url => /\/(?:contract|campaign|announcement)$/.test(url)),
   wake: () => { if (!IS_TEST_MODE && !monitorStopping) void monitorStore.drain().catch(error => log(`[前端轻量 推送] ${error.message}`)); },
-  overlapSettle: true, advancedClient: advancedNode(process.env.FOURMEME_ADVANCED_SSH_HOST),
+  overlapSettle: true,
   routeFingerprint: url => renderRouteFingerprint(monitorStore.state.frontendPages?.[urlToKey(url)], url),
   staticFingerprint: (url, target) => {
     const p = monitorStore.state.frontendPages?.[urlToKey(url)];

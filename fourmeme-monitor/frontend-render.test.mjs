@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advancedNode } from './frontend-render-node.mjs';
-import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { parseHTML } from 'linkedom';
 import vm from 'node:vm';
-import { collectRenderedDom, normalizeRenderedDom, pageContentQuality, isInfrastructureRoute, createRenderClient, createFrontendRenderMonitor } from './frontend-render.mjs';
+import { workerPressure } from './frontend-render-health.mjs';
+import { RENDER_URLS, PUBLIC_RENDER_URLS, collectRenderedDom, normalizeRenderedDom, pageContentQuality, isInfrastructureRoute, createRenderClient, createFrontendRenderMonitor } from './frontend-render.mjs';
 import { createTransactionalOutbox } from '../shared/transactional-outbox.mjs';
 import { buildCardJson } from '../shared/feishu-client.mjs';
 import { stableCapture, renderEvidence } from './frontend-render-policy.mjs';
@@ -90,62 +89,6 @@ function harness(target = url, data = raw()) {
   return { store, monitor, client, result: value => { results = value; }, time: value => { time = value; }, persistFailure: value => { failPersist = value; }, notices: () => store.state._notificationOutbox || [] };
 }
 
-test('Advanced 快速购买先加载时不接受采集，市场栏目就绪独立于栏目名字', () => {
-  const u = 'https://four.meme/en/advanced';
-  const nav = '<nav>' + ['advanced', 'contract', 'ranking', '4stock'].map(p => `<a href="/en/${p}">${p}</a>`).join('') + '</nav>';
-  const toolbar = '<input type="text" placeholder="Quick Buy (BNB)"><button>Open Four</button>';
-  const board = '<div class="no-scrollbar"><div class="flex-h"><section class="glass-panel"><header><h2>Verified Market</h2></header><div></div></section></div></div>';
-  const capture = content => {
-    const { document } = parseHTML(`<html><body>${nav}<main>${toolbar}${content}</main></body></html>`);
-    return vm.runInNewContext(`(${collectRenderedDom.toString()})()`, { document, location: { href: u, pathname: '/en/advanced' } });
-  };
-  const partial = capture('');
-  assert.equal(partial.fields.length, 1);
-  assert.throws(() => normalizeRenderedDom(partial, u), /市场栏目/);
-  assert.throws(() => normalizeRenderedDom(capture(board.replace('class="glass-panel"', 'class="glass-panel" hidden')), u), /市场栏目/);
-  assert.ok(normalizeRenderedDom(capture(board), u).signals.includes('标题：Verified Market'));
-  assert.equal(normalizeRenderedDom(capture(board.replace('<h2>Verified Market</h2>', '')), u).advancedBoardVerified, true);
-});
-
-test('中英文 Advanced 旧残缺基线静默补齐，真正新增和连续确认的移除仍及时通知', async () => {
-  for (const [lang, headings, button] of [
-    ['en', ['Newly Created', 'About to Launch', 'Trading Volume', 'Graduated', 'Hot'], ''],
-    ['zh-TW', ['新發行', '即將發射', '交易量', '已發射', '熱度'], '篩選'],
-  ]) {
-    const u = `https://four.meme/${lang}/advanced`;
-    const navigation = ['advanced', 'contract', 'ranking', '4stock'].map(p => ({ text: p, href: `/${lang}/${p}` }));
-    const data = raw({ url: u, advancedBoardReady: true, mainText: 'Market Dashboard', headings, tabs: [], navigation,
-      buttons: ['Open Four', ...(button ? [button] : [])], fields: ['input|text|Quick buy'] });
-    const current = normalizeRenderedDom(data, u);
-    const h = harness(u, data);
-    const { advancedBoardVerified, ...legacy } = current;
-    legacy.signals = current.signals.filter(signal => !signal.startsWith('标题：') && signal !== '按钮：篩選');
-    legacy.hash = 'legacy-toolbar';
-    h.store.state._frontendRendered = { pages: { [u]: legacy } };
-
-    h.result([{ url: u, data: { ...data, advancedBoardReady: false, headings: [] } }]);
-    await h.monitor.poll();
-    assert.equal(h.store.state._frontendRendered.pages[u].hash, 'legacy-toolbar');
-    h.result([{ url: u, data }]);
-    await h.monitor.poll();
-    await h.monitor.poll();
-    assert.equal(h.notices().length, 0);
-    assert.equal(h.store.state._frontendRendered.pages[u].hash, current.hash);
-    assert.equal(h.store.state._frontendRendered.pages[u].advancedBoardVerified, true);
-    assert.ok(h.store.state._frontendRendered.pages[u].signals.includes(`标题：${headings[0]}`));
-
-    h.result([{ url: u, data: { ...data, headings: [...headings, 'New Feature'] } }]);
-    await h.monitor.poll();
-    assert.equal(h.notices().length, 1);
-    assert.match(h.notices()[0].payload.content, /New Feature/);
-    h.result([{ url: u, data: { ...data, headings: [...headings.slice(1), 'New Feature'] } }]);
-    await h.monitor.poll();
-    assert.equal(h.notices().length, 1);
-    await h.monitor.poll();
-    assert.equal(h.notices().length, 2);
-    assert.ok(h.notices()[1].payload.content.includes(headings[0]));
-  }
-});
 test('首次基线一次说明，重启不重复，其他状态保留', async () => {
   const h = harness(); await h.monitor.poll(); await h.monitor.poll();
   assert.equal(h.notices().length, 1);
@@ -258,75 +201,6 @@ test('升级只补齐已知结构维度，两个创建模式与同名字段各�
   assert.doesNotMatch(h.notices()[1].payload.content, /選擇認證合約|\[webUrl\]/);
   const lateChat = { ...updated, openMode: { ...updated.openMode, buttons: [...updated.openMode.buttons, '打開聊天'] } };
   assert.equal(normalizeRenderedDom(lateChat, url).hash, normalizeRenderedDom(updated, url).hash);
-});
-
-test('同批双语栏目匹配为一个变更，两页入口都保留', async () => {
-  const en = 'https://four.meme/en/advanced';
-  const zh = 'https://four.meme/zh-TW/advanced';
-  const page = (url, button, label, controls = []) => raw({ url, advancedBoardReady: true,
-    headings: [label], buttons: [button], columns: [{ label, controls }],
-    navigation: ['4stock', 'advanced', 'contract', 'agentic'].map(path => ({ text: path, href: new URL(path, url).pathname })) });
-  const first = [page(en, 'Filters', 'Hot'), page(zh, '篩選', '熱度')];
-  const h = harness();
-  const monitor = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [en, zh] });
-  h.result(first.map(data => ({ url: data.url, data })));
-  await monitor.poll();
-  assert.ok(h.store.state._frontendRendered.pages[en].signals.includes('按钮：Filters'));
-  h.result(first.map((data, i) => ({ url: data.url, data: { ...data,
-    columns: [{ ...data.columns[0], controls: [i ? '暫停更新' : 'Pause updates'] }] } })));
-  await monitor.poll();
-  const event = h.notices()[1].payload;
-  assert.ok(event.content.includes(en) && event.content.includes(zh));
-  assert.equal((event.content.match(/暂停\/继续更新/g) || []).length, 1);
-  assert.equal(event.template, 'green');
-  assert.ok(event.content.includes(`[英文](${en}) / [繁中](${zh})`));
-});
-
-test('可见功能卡合并同类栏目，保留新增、已确认移除和单一灰色时间', async () => {
-  const u = 'https://four.meme/en/advanced';
-  const initial = raw({ url: u, advancedBoardReady: true, headings: ['Hot'],
-    navigation: ['4stock', 'advanced', 'contract', 'agentic'].map(path => ({ text: path, href: `/en/${path}` })) });
-  const h = harness(u, initial);
-  await h.monitor.poll();
-  h.result([{ url: u, data: { ...initial, headings: ['Graduated', 'Trading Volume'] } }]);
-  await h.monitor.poll();
-  assert.equal(h.notices().length, 1);
-  await h.monitor.poll();
-  const { title, content, template, url, cardOpts } = h.notices()[1].payload;
-  assert.equal(url, u);
-  assert.equal(cardOpts.showDetailLink, false);
-  assert.equal(template, 'orange');
-  const card = JSON.parse(buildCardJson(title, content, template, cardOpts));
-  const [heading, body, time] = card.body.elements;
-  assert.equal(heading.text.content, `📍 [Advanced · 英文](${u})`);
-  assert.equal(heading.text.text_size, 'heading');
-  assert.match(body.content, /<font color="green">🟢 新增 2<\/font>\n栏目 · Graduated \/ Trading Volume/);
-  assert.match(body.content, /<font color="red">🔴 移除 1 · 两次确认<\/font>\n栏目 · Hot/);
-  assert.deepEqual([time.text.content, time.text.text_color], ['更新时间：1970/1/1 08:00:01.000', 'grey']);
-  assert.equal(card.body.elements.length, 3);
-});
-
-test('筛选面板超时独立保留字段，栏目其他变化仍然入队', async () => {
-  const u = 'https://four.meme/en/advanced';
-  const columns = [{ label: 'Hot', controls: ['Filters'], filter: { labels: ['Market Cap(USD)'], controls: [], fields: [] } }];
-  const data = raw({ url: u, captureVersion: 2, advancedBoardReady: true, headings: ['Hot'], columns,
-    navigation: ['4stock', 'advanced', 'contract', 'agentic'].map(path => ({ text: path, href: `/en/${path}` })) });
-  const h = harness(u, data);
-  await h.monitor.poll();
-  h.result([{ url: u, data: { ...data, headings: ['Hot', 'New layout'], filterUnverified: ['Hot'],
-    columns: [{ label: 'Hot', controls: ['Filters'] }] } }]);
-  await h.monitor.poll();
-  await h.monitor.poll();
-  assert.equal(h.notices().length, 2);
-  assert.match(h.notices()[1].payload.content, /New layout/);
-  assert.ok(h.store.state._frontendRendered.pages[u].signals.includes('筛选字段：Hot / Market Cap(USD)'));
-  assert.deepEqual(h.monitor.summary().pages[u].filterUnverified, ['Hot']);
-  h.result([{ url: u, data: { ...data, headings: ['Hot', 'New layout'],
-    columns: [{ ...columns[0], filter: { ...columns[0].filter, labels: ['Liquidity'] } }] } }]);
-  await h.monitor.poll();
-  await h.monitor.poll();
-  assert.equal(h.notices().length, 3);
-  assert.match(h.notices()[2].payload.content, /Liquidity/);
 });
 
 test('活动基线静默建立，详情按实际语言路由跳转，公告保留列表地址', async () => {
@@ -662,46 +536,151 @@ test('代币页分阶段出现交易和气泡图，仍须连续三次一致，�
   await assert.rejects(stableCapture(() => ({ hash: String(time) }), s => s, options), /未稳定/);
 });
 
-test('独立渲染节点只处理匿名 Advanced，拒绝错版结果，断开冷却后可恢复', async () => {
-  const u = 'https://four.meme/en/advanced';
-  let now = 2000, proc;
-  const node = advancedNode('render-host', { now: () => now, spawnFn: () => {
-    proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} });
-    return proc;
-  } });
-  assert.throws(() => advancedNode('-flag'));
-  await assert.rejects(node.scan([homeUrl]), /无效/);
-  const first = node.scan([u]);
-  proc.stdout.write(JSON.stringify({ protocol: 1, id: 10, result: { url: u, data: {} } }) + '\n');
-  await assert.rejects(first, /中断/); assert.equal(node.ready(), false);
-  now += 120001; assert.equal(node.ready(), true);
-  const second = node.scan([u]);
-  proc.stdout.write(JSON.stringify({ protocol: 1, id: 2, result: { url: u, data: {}, observedAt: 999999 } }) + '\n');
-  assert.equal((await second)[0].observedAt, now);
-  const third = node.scan([u]); proc.emit('exit');
-  await assert.rejects(third, /中断/); node.close();
+test('仅保留双语六个核心渲染目标和十四个补充目标', () => {
+  assert.equal(RENDER_URLS.length, 6);
+  assert.equal(PUBLIC_RENDER_URLS.length, 14);
+  assert.ok(![...RENDER_URLS, ...PUBLIC_RENDER_URLS].some(url => url.includes('/advanced')));
 });
 
-test('Advanced 在同一次完整采样核验筛选，并优先补齐上轮未完成栏目', async () => {
-  const html = '<nav>' + '<a href="/en">Nav</a>'.repeat(4) + '</nav><main><input>' +
-    [0, 1, 2, 3, 4].map(i => '<section class="panel"><header><h2>Column ' + i +
-      '</h2><button aria-controls="p' + i + '" aria-expanded="false">Filters</button></header><div>Tokens</div></section>' +
-      '<div id="p' + i + '"><label>Field ' + i + '</label></div>').join('') + '</main>';
-  const { document, window } = parseHTML('<html><body>' + html + '</body></html>');
-  const opened = [];
-  for (const [i, control] of [...document.querySelectorAll('button')].entries()) {
-    control.onclick = () => {
-      const open = control.getAttribute('aria-expanded') !== 'true';
-      control.setAttribute('aria-expanded', String(open));
-      if (open) opened.push(i);
-    };
+test('单次超时从失败完成时计时，其他页面和时钟检查不累计失败次数，自愈无卡', async () => {
+  const h = harness(); await h.monitor.poll();
+  h.client.scan = async () => { h.time(31000); return [{ url, error: 'timeout' }]; };
+  await h.monitor.poll();
+  assert.equal(h.monitor.summary().firstFailureAt, 31000);
+  h.time(150999); await h.monitor.checkHealth();
+  assert.equal(h.monitor.summary().incidents[url].failures, 1);
+  h.client.scan = async () => [{ url, data: raw() }];
+  await h.monitor.poll();
+  h.time(200000); await h.monitor.checkHealth();
+  assert.equal(h.notices().length, 1);
+});
+
+test('两次失败即告警，部分恢复跨重启仍不发恢复卡，完整满30秒仅一次', async () => {
+  const h = harness(); await h.monitor.poll();
+  h.result([{ url, error: 'heap-limit' }]); await h.monitor.poll();
+  h.time(12000); await h.monitor.poll();
+  assert.equal(h.notices().length, 2);
+  h.result([{ url, data: raw({ componentCheck: { states: { openForm: 'UNKNOWN' } } }) }]);
+  await h.monitor.poll();
+  let at = 55000;
+  const m = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [url], now: () => at });
+  await m.poll(); await m.checkHealth();
+  assert.equal(m.summary().failedPages, 1);
+  assert.match(m.summary().lastError, /openForm/);
+  assert.equal(h.notices().length, 2);
+  h.result([{ url, data: raw() }]); await m.poll();
+  at += 29999; await m.checkHealth(); assert.equal(h.notices().length, 2);
+  at++; await m.checkHealth(); await m.checkHealth();
+  assert.equal(h.notices().length, 3);
+  assert.match(h.notices().at(-1).payload.title, /恢复/);
+});
+
+test('未核验组件持续120秒，即使没有新渲染结果也能告警且不会重复', async () => {
+  const h = harness(); await h.monitor.poll();
+  h.result([{ url, data: raw({ componentCheck: { states: { form: 'UNKNOWN' } } }) }]);
+  await h.monitor.poll();
+  h.time(120999); await h.monitor.checkHealth(); assert.equal(h.notices().length, 1);
+  h.time(121000); await h.monitor.checkHealth(); await h.monitor.checkHealth();
+  assert.equal(h.notices().length, 2);
+  assert.match(h.notices()[1].payload.content, /form/);
+});
+
+test('一分钟内三页同时故障立即告警，未访问目标不算故障', async () => {
+  const h = harness(), urls = RENDER_URLS.slice(0, 4);
+  const m = createFrontendRenderMonitor({ store: h.store, client: h.client, urls, now: () => 1000 });
+  for (const target of urls.slice(0, 3)) {
+    h.result([{ url: target, error: 'offline' }]); await m.poll([target]);
   }
-  const result = await vm.runInNewContext('(' + collectRenderedDom.toString() + ')(options)', {
-    document, MutationObserver: window.MutationObserver, location: { href: 'https://four.meme/en/advanced' },
-    options: { layer: 'advanced-filters', firstFilter: 3, timeoutMs: 10000, panelSelector: '.panel' },
-    setTimeout, clearTimeout, setInterval, clearInterval,
-  });
-  assert.deepEqual(opened, [3, 4, 0, 1, 2]);
-  assert.equal(result.filterDurations.length, 5);
-  assert.ok(result.columns.every((c, i) => c.filter.labels[0] === 'Field ' + i));
+  assert.equal(h.notices().length, 1);
+  assert.match(h.notices()[0].payload.content, /影响 3 页/);
+  assert.equal(m.summary().completePages, 0);
+});
+
+test('工作器按空闲堆趋势回收，普通单次峰值不触发，历史有界', () => {
+  const history = [];
+  const sample = (old, heap = old + 6) => workerPressure(history, {
+    heapUsed: heap * 1048576, oldUsed: old * 1048576, rss: 180 * 1048576 });
+  assert.equal(sample(85).recycle, false);
+  for (let i = 0; i < 12; i++) assert.equal(sample(45).recycle, false);
+  assert.equal(history.length, 8);
+  assert.equal(sample(77).recycle, true);
+  history.length = 0;
+  assert.equal(sample(85).recycle, false);
+  assert.equal(sample(86).recycle, true);
+  assert.equal(sample(95).recycle, true);
+});
+
+test('批内空闲回收保留已采集结果，下一页由新进程接手，丢弃迟到消息', async () => {
+  const children = [];
+  const client = createRenderClient({ forkFn: () => {
+    const child = new EventEmitter();
+    children.push(child);
+    child.kill = () => { child.killed = true; };
+    child.send = ({ id, url: target, deadline }) => {
+      assert.ok(deadline <= Date.now() + 23000);
+      child.emit('message', { id, type: 'page', result: { url: target, data: raw({ url: target }) } });
+      child.emit('message', { id, worker: { recycle: children.length === 1 } });
+    };
+    return child;
+  } });
+  try {
+    const results = await client.scan([url, stock]);
+    assert.deepEqual(results.map(r => r.url), [url, stock]);
+    assert.equal(children.length, 2);
+    assert.ok(children[0].killed);
+    assert.equal(client.recycles, 1);
+    assert.ok(results[0].timing.worker.recycle);
+  } finally { client.close(); }
+});
+
+test('首个工作器崩溃不丢弃同批另一语言，重建后仍核验', async () => {
+  let n = 0;
+  const client = createRenderClient({ forkFn: () => {
+    const child = new EventEmitter(); child.kill = () => {};
+    child.send = ({ id, url }) => ++n === 1 ? child.emit('exit', null, 'SIGABRT')
+      : child.emit('message', { id, results: [{ url, data: raw({ url }) }] });
+    return child;
+  } });
+  try {
+    const results = await client.scan([url, homeUrl]);
+    assert.match(results[0].error, /SIGABRT/);
+    assert.equal(results[1].data.url, homeUrl);
+  } finally { client.close(); }
+});
+
+test('创建页双语相同改动只发一张卡，标题增删归组并保留两个链接和更新时间', async () => {
+  const en = 'https://four.meme/en/create-token';
+  const h = harness();
+  const monitor = createFrontendRenderMonitor({ store: h.store, client: h.client, urls: [url, en], now: () => 1000 });
+  const sample = headings => [url, en].map(target => ({ url: target, data: raw({ url: target, headings }) }));
+  h.result(sample(['Original'])); await monitor.poll();
+  h.result(sample(['New name', 'New label'])); await monitor.poll(); await monitor.poll();
+  assert.equal(h.notices().length, 2);
+  const { title, content, template, cardOpts } = h.notices().at(-1).payload;
+  assert.equal(template, 'orange');
+  const card = JSON.parse(buildCardJson(title, content, template, cardOpts));
+  const [heading, body, time] = card.body.elements;
+  assert.ok(heading.text.content.includes(en) && heading.text.content.includes(url));
+  assert.equal(heading.text.text_size, 'heading');
+  assert.match(body.content, /新增 2/);
+  assert.match(body.content, /标题 · New label \/ New name/);
+  assert.match(body.content, /移除 1 · 两次确认/);
+  assert.deepEqual([time.text.content, time.text.text_color], ['更新时间：1970/1/1 08:00:01.000', 'grey']);
+  assert.equal(card.body.elements.length, 3);
+});
+
+test('首个页面超时以自身失败时刻计时，另一页晚完成不会延后告警', async () => {
+  const h = harness();
+  let at = 1000;
+  const monitor = createFrontendRenderMonitor({ store: h.store, client: {
+    scan: async () => { at = 50000; return [
+      { url, error: 'timeout', finishedAt: 31000 },
+      { url: homeUrl, data: home(), attemptAt: 31001, finishedAt: 49999 },
+    ]; },
+  }, urls: [url, homeUrl], now: () => at });
+  await monitor.poll();
+  assert.equal(monitor.summary().firstFailureAt, 31000);
+  assert.equal(monitor.summary().pages[homeUrl].lastSuccessAt, 49999);
+  at = 151000; await monitor.checkHealth();
+  assert.equal(h.notices().filter(n => n.payload.title.endsWith('异常')).length, 1);
 });

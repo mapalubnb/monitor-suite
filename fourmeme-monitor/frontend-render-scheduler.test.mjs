@@ -338,27 +338,6 @@ test('工具控件候选仅在原周期到期提权，重启和其他页面积�
   assert.equal(s.summary().pages[url].nextAuditAt, 121000);
 });
 
-test('独立 Advanced 通道不会堵塞普通任务，离线后同一目标只能由本机一次接管', async () => {
-  const h = harness(), u = 'https://four.meme/en/advanced', normal = urls[0];
-  let release, ready = true;
-  const advancedClient = { ready: () => ready, close() {} };
-  const renderer = { ...h.renderer, async poll(targets, lane) {
-    if (lane) { await new Promise(resolve => release = resolve); throw Error('offline'); }
-    return h.renderer.poll(targets);
-  } };
-  const s = createRenderScheduler({ ...h.options, urls: [normal, u], advancedClient, renderer });
-  await s.poll();
-  const task = s.runNext(1);
-  ready = false;
-  await s.runNext(); assert.equal(await s.runNext(), false);
-  release(); await task;
-  assert.equal(await s.runNext(), false);
-  h.time(11000); await s.runNext();
-  assert.deepEqual(h.calls, [[normal], [u]]);
-  assert.equal(s.summary().pages[u].pending, false);
-  s.close();
-});
-
 test('串行通道仅抵扣实际稳定等待，保留启动间隔及失败冷却', async () => {
   const h = harness();
   const s = createRenderScheduler({ ...h.options, overlapSettle: true, minGapMs: 1500 });
@@ -381,4 +360,46 @@ test('候选到期无需等待下一次轻量探测，关闭后不再重复调�
   assert.deepEqual(h.calls, [[u]]);
   assert.equal(s.summary().pages[u].lastCompletedReason, 'confirm-signal');
   assert.ok(s.summary().pages[u].lastRenderAt >= at + 50);
+});
+
+test('到期重试优先于积压巡检，真实变更和确认仍先行', async () => {
+  const h = harness();
+  const a = urls[0], b = urls[1], c = 'https://four.meme/en', d = 'https://four.meme/zh-TW';
+  const s = createRenderScheduler({ ...h.options, urls: [a, b, c, d] });
+  h.store.state._frontendRenderSchedule = { pages: {
+    [a]: { pending: true, reason: 'audit', queuedAt: 1 },
+    [b]: { pending: true, reason: 'retry', queuedAt: 500, retryAt: 1000 },
+    [c]: { pending: true, reason: 'source-change', queuedAt: 900 },
+    [d]: { pending: true, reason: 'confirm-signal', queuedAt: 800 },
+  } };
+  for (let count = 0; count < 4; count++) await s.runNext();
+  assert.deepEqual(h.calls, [[c], [d], [b], [a]]);
+});
+
+test('部分核验保留首次补采，冷却前不启动，持续未知不紧密重试', async () => {
+  const h = harness(), u = urls[0];
+  const renderer = { ...h.renderer, async poll(targets) {
+    await h.renderer.poll(targets);
+    h.store.state._frontendRendered.pages[u].components = { states: { panel: 'UNKNOWN' } };
+  } };
+  const s = createRenderScheduler({ ...h.options, renderer, urls: [u] });
+  await s.poll(); await s.runNext();
+  assert.equal(s.summary().pages[u].reason, 'retry');
+  h.time(10999); assert.equal(await s.runNext(), false);
+  h.time(11000); assert.equal(await s.runNext(), true);
+  assert.equal(s.summary().pendingPages, 0);
+  assert.deepEqual(h.calls, [[u], [u]]);
+});
+
+test('单独等待的重试到期时自动唤醒，不依赖轻量探测', async t => {
+  const h = harness(), u = urls[0];
+  const s = createRenderScheduler({ ...h.options, urls: [u], now: Date.now, autoRun: true });
+  t.after(() => s.close());
+  h.store.state._frontendRenderSchedule = { pages: {
+    [u]: { pending: true, reason: 'retry', retryAt: Date.now() + 80, queuedAt: Date.now() },
+  } };
+  await s.poll();
+  for (let i = 0; i < 50 && !h.calls.length; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(h.calls, [[u]]);
+  assert.equal(s.summary().checkCount, 1);
 });

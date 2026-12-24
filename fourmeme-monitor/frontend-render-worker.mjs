@@ -1,11 +1,14 @@
+import { getHeapSpaceStatistics } from 'node:v8';
+import { workerPressure } from './frontend-render-health.mjs';
+import { withDeadline } from '../shared/request-deadline.mjs';
 import { chromium } from 'playwright-core';
 import { existsSync, readFileSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { captureComponents, componentOf, waitForComponent } from './frontend-components.mjs';
-import { ADVANCED_FILTER, ADVANCED_PANEL, CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS, publicDetail } from './frontend-render.mjs';
+import { CREATE_OPEN_MODE, collectRenderedDom, normalizeRenderedDom, PUBLIC_RENDER_URLS, RENDER_URLS, publicDetail } from './frontend-render.mjs';
 
 let server, browser, context, page, busy = false;
-const firstFilter = new Map();
+const heapHistory = [];
 let health = {}, pressure = 0, lastHealth = 0, lastRecycle = 0, recycle = '';
 function pssKiB(pid) {
   if (process.platform !== 'linux') return 0;
@@ -71,7 +74,19 @@ async function openPage() {
   return target;
 }
 
-async function readInteractiveDetails(page, data, url, deadline, timing, baseline) {
+// Chromium's event loop can stall, so enforce the remaining wall time
+// from Node as well. Navigating away in finally cancels the in-page work.
+function evaluateUntil(target, deadline, fn, arg) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw Error('页面核验预算已用尽');
+  return withDeadline(() => target.evaluate(fn, arg), remaining, undefined, '页面核验预算已用尽');
+}
+
+async function readInteractiveDetails(page, data, url, pageDeadline, baseline) {
+  // Allow the last sample to return after its wait timer. Racing both
+  // timers at exactly 8.5 s would make a genuine removal always UNKNOWN.
+  const deadline = Math.min(pageDeadline, Date.now() + 8500);
+  const readBy = Math.min(pageDeadline, deadline + 500);
   const timeLeft = () => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('公开控件核验超过页面时限');
@@ -88,7 +103,7 @@ async function readInteractiveDetails(page, data, url, deadline, timing, baselin
     const started = Date.now();
     let openMode, usable, missing;
     for (;;) {
-      openMode = await page.evaluate(collectRenderedDom, { layer: 'open-form' });
+      openMode = await evaluateUntil(page, readBy, collectRenderedDom, { layer: 'open-form' });
       usable = CREATE_OPEN_MODE.test(openMode.selectedTab) && openMode.detailFields.length >= 3 && openMode.headings.length;
       if (usable) {
         data.openMode = openMode;
@@ -98,8 +113,11 @@ async function readInteractiveDetails(page, data, url, deadline, timing, baselin
       }
       const beforeWait = Date.now();
       const ms = Math.min(550, deadline - beforeWait);
-      if (ms <= 0) break;
-      await page.evaluate(waitForComponent, { ms });
+      if (ms <= 0) {
+        if (deadline === pageDeadline) throw Error('开放模式等待预算不足');
+        break;
+      }
+      await evaluateUntil(page, readBy, waitForComponent, { ms });
       const remaining = Math.min(200, ms) - (Date.now() - beforeWait);
       if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
     }
@@ -117,126 +135,84 @@ async function readInteractiveDetails(page, data, url, deadline, timing, baselin
       data.openMode = { selectedTab, headings, tabs, labels, buttons, detailFields, switches, templates };
     }
   }
-  if (/\/advanced$/.test(url)) {
-    if (!data.filterDurations) throw Error('Advanced 筛选尚未核验');
-    timing.filters = data.filterDurations;
-    // The in-page audit is included in the preceding evaluate call.
-    const elapsed = Math.min(timing.structure, data.filterElapsed);
-    timing.structure -= elapsed;
-    timing.filterElapsed = elapsed;
-    delete data.filterElapsed;
-    delete data.filterDurations;
-    const unverified = column => !column.filter && column.controls.some(name => ADVANCED_FILTER.test(name));
-    firstFilter.set(url, Math.max(0, data.columns.findIndex(unverified)));
-    data.filterUnverified = data.columns.filter(unverified).map(column => column.label);
-    const observed = normalizeRenderedDom(data, url).signals;
-    const states = {}, firstSeen = {};
-    for (const signal of baseline) states[componentOf(signal, 'advanced')] = 'ABSENT';
-    for (const signal of observed) {
-      const id = componentOf(signal, 'advanced');
-      states[id] = 'PRESENT';
-      firstSeen[id] = timing.structure + (id.startsWith('filter:') ? elapsed : 0);
-    }
-    if (data.componentHints.loading) {
-      for (const signal of baseline) if (!observed.includes(signal)) states[componentOf(signal, 'advanced')] = 'UNKNOWN';
-    }
-    for (const label of data.filterUnverified) states['filter:' + label] = 'UNKNOWN';
-    for (const id of data.componentHints.unknown) states[id] = 'UNKNOWN';
-    data.componentCheck = { states, firstSeen, waitMs: elapsed, elapsedMs: timing.structure + elapsed };
-  }
   data.captureVersion = 2;
 }
 
-async function scan(urls, id, baselines) {
-  if (urls.some(url => !RENDER_URLS.includes(url) && !PUBLIC_RENDER_URLS.includes(url) && !publicDetail.test(url))) throw Error('拒绝非公开监控目标');
+async function scan(url, id, baseline, deadline) {
+  if (!RENDER_URLS.includes(url) && !PUBLIC_RENDER_URLS.includes(url) && !publicDetail.test(url)) throw Error('拒绝非公开监控目标');
+  const started = Date.now();
   await launch();
-  // Reuse only this worker's anonymous context and normal HTTP cache. Routing
-  // every request disables Chromium's cache and repeatedly cold-loads ~50 JS
-  // chunks/page. HTML/API freshness remains controlled by the origin.
-  const results = [], queue = [...urls];
-  while (queue.length) {
-    const url = queue.shift();
-    const baseline = baselines?.[url] || [];
-    const timing = { idle: health };
-    let previous, last = Date.now();
-    const stage = phase => {
-      const at = Date.now();
-      if (previous) timing[previous] = at - last;
-      previous = phase; last = at;
-      const { rss, heapUsed } = process.memoryUsage();
-      process.send?.({ type: 'progress', id, url, phase, rss, heapUsed });
-    };
-    stage('navigate');
+  const timing = { idle: health, launch: Date.now() - started };
+  let result;
+  let previous, last = Date.now();
+  const stage = phase => {
+    const at = Date.now();
+    if (previous) timing[previous] = at - last;
+    previous = phase; last = at;
+    const { rss, heapUsed } = process.memoryUsage();
+    process.send?.({ type: 'progress', id, url, phase, rss, heapUsed });
+  };
+  stage('navigate');
+  try {
+    if (!page || page.isClosed()) page = await openPage();
+    if (deadline <= Date.now()) throw Error('页面核验预算已用尽');
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.max(1, Math.min(8000, deadline - Date.now())) });
+    if (!response?.ok()) throw Error(`页面HTTP ${response?.status() || 0}`);
+    stage('structure');
+    const data = await captureComponents(() => evaluateUntil(page, deadline, collectRenderedDom),
+      sample => normalizeRenderedDom(sample, url), baseline,
+      { deadline, wait: options => evaluateUntil(page, deadline, waitForComponent, options) });
+    data.stableCapture = true;
+    stage('details');
     try {
-      if (!page || page.isClosed()) page = await openPage();
-      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
-      if (!response?.ok()) throw Error(`页面HTTP ${response?.status() || 0}`);
-      stage('structure');
-      let data;
-      if (url.endsWith('/advanced')) {
-        // Read the complete board before the live market feed fills in.
-        // Column stability is checked during the popup audit below.
-        const deadline = Date.now() + 10000;
-        for (;;) {
-          data = await page.evaluate(collectRenderedDom, { layer: 'advanced-filters', panelSelector: ADVANCED_PANEL,
-            firstFilter: firstFilter.get(url) || 0, timeoutMs: 10000 });
-          try { normalizeRenderedDom(data, url); break; }
-          catch (error) { if (Date.now() >= deadline) throw error; }
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
-      } else {
-        data = await captureComponents(() => page.evaluate(collectRenderedDom),
-          sample => normalizeRenderedDom(sample, url), baseline,
-          { wait: options => page.evaluate(waitForComponent, options) });
-      }
-      data.stableCapture = true;
-      stage('details');
-      try {
-        await readInteractiveDetails(page, data, url, Date.now() + 8500, timing, baseline);
-      } catch (error) {
-        if (!url.endsWith('/create-token') || page.isClosed() || page.url() !== data.url) throw error;
-        // An inaccessible secondary tab cannot erase the verified primary form.
-        delete data.openMode;
-        data.componentCheck.states.openForm = data.componentCheck.states.presets = 'UNKNOWN';
-        data.componentCheck.openFormError = true;
-        data.captureVersion = 2;
-      }
-      stage('complete');
-      if (timing.filterElapsed) timing.details += timing.filterElapsed;
-      const quality = data.componentCheck;
-      if (quality) {
-        if (data.tabs?.some(name => CREATE_OPEN_MODE.test(name)) === false && url.endsWith('/create-token')) {
-          const state = quality.states.tabs === 'UNKNOWN' || data.componentHints.loading ? 'UNKNOWN' : 'ABSENT';
-          quality.states.openForm = quality.states.presets = state;
-        }
-        quality.elapsedMs = timing.structure + timing.details;
-        const values = Object.values(quality.states);
-        quality.checked = values.length - values.filter(s => s === 'UNKNOWN').length;
-        quality.total = values.length;
-      }
-      results.push({ url, data, timing, observedAt: Date.now() });
+      await readInteractiveDetails(page, data, url, deadline, baseline);
     } catch (error) {
-      timing[previous] = Date.now() - last;
-      timing.failure = /页面HTTP/.test(error.message) ? 'http' : previous;
-      results.push({ url, timing, error: error.message.split('\n')[0].slice(0, 300) });
+      if (!url.endsWith('/create-token') || page.isClosed() || page.url() !== data.url) throw error;
+      // An inaccessible secondary tab cannot erase the verified primary form.
+      delete data.openMode;
+      data.componentCheck.states.openForm = data.componentCheck.states.presets = 'UNKNOWN';
+      data.componentCheck.openFormError = true;
+      data.captureVersion = 2;
     }
-    finally {
-      const result = results.find(r => r.url === url);
-      if (result) process.send?.({ id, type: 'page', result });
-      // Stop market timers/WebSockets between jobs without discarding HTTP cache.
-      if (page && !page.isClosed()) {
-        await page.goto('about:blank', { timeout: 2000 }).catch(async () => { await page.close().catch(() => {}); });
-        await inspectIdle().catch(() => {});
+    stage('complete');
+    const quality = data.componentCheck;
+    if (quality) {
+      if (data.tabs?.some(name => CREATE_OPEN_MODE.test(name)) === false && url.endsWith('/create-token')) {
+        const state = quality.states.tabs === 'UNKNOWN' || data.componentHints.loading ? 'UNKNOWN' : 'ABSENT';
+        quality.states.openForm = quality.states.presets = state;
       }
+      quality.elapsedMs = timing.structure + timing.details;
+      const values = Object.values(quality.states);
+      quality.checked = values.length - values.filter(s => s === 'UNKNOWN').length;
+      quality.total = values.length;
+    }
+    result = { url, data, timing, observedAt: Date.now() };
+  } catch (error) {
+    timing[previous] = Date.now() - last;
+    timing.failure = /页面HTTP/.test(error.message) ? 'http' : previous;
+    result = { url, timing, error: error.message.split('\n')[0].slice(0, 300) };
+  }
+  finally {
+    if (result) process.send?.({ id, type: 'page', result });
+    // Stop market timers/WebSockets between jobs without discarding HTTP cache.
+    if (page && !page.isClosed()) {
+      await page.goto('about:blank', { timeout: 2000 }).catch(async () => { await page.close().catch(() => {}); });
+      await inspectIdle().catch(() => {});
     }
   }
-  return results;
 }
 
-process.on('message', async ({ id, urls, baselines }) => {
+process.on('message', async ({ id, url, baseline, deadline }) => {
   if (busy) { process.send?.({ id, error: '渲染工作器忙碌' }); return; }
   busy = true;
-  try { process.send?.({ id, results: await scan(urls, id, baselines) }); }
+  try {
+    await scan(url, id, baseline, deadline);
+    const oldUsed = getHeapSpaceStatistics()
+      .filter(space => ['old_space', 'large_object_space'].includes(space.space_name))
+      .reduce((sum, space) => sum + space.space_used_size, 0);
+    const worker = workerPressure(heapHistory, { ...process.memoryUsage(), oldUsed });
+    process.send?.({ id, worker });
+  }
   catch (error) { process.send?.({ id, error: error.message.split('\n')[0].slice(0, 300) }); }
   finally { busy = false; }
 });
